@@ -1,12 +1,12 @@
 import { CHANNEL_LABEL, type Channel } from "./fees";
 
 /**
- * Pure core for Flock's Gemini Computer Use pixel-clicking browser agent.
+ * Pure core for Flock's Gemini Interactions API Computer Use pixel-clicking agent.
  *
  * Zero DOM scripts, zero hardcoded CSS selectors. Every marketplace interaction
  * (listing, sold-comp reading, buyer inbox scanning, replying, delisting) runs
- * as a 1440x900 screenshot -> Gemini Computer Use (`0..999` normalized grid) ->
- * real mouse/keyboard pixel action loop.
+ * as a 1440x900 screenshot -> Gemini Computer Use (`0..999` normalized grid via
+ * `ai.interactions.create`) -> real Playwright mouse/keyboard pixel action loop.
  */
 
 export const PIXEL_VIEWPORT = { width: 1440, height: 900 } as const;
@@ -61,28 +61,44 @@ export function denormalizePoint(
   const cx = Math.min(999, Math.max(0, Number.isFinite(normX) ? normX : 0));
   const cy = Math.min(999, Math.max(0, Number.isFinite(normY) ? normY : 0));
   return {
-    x: Math.round((cx / 999) * viewport.width),
-    y: Math.round((cy / 999) * viewport.height),
+    x: Math.floor((cx / 1000) * viewport.width),
+    y: Math.floor((cy / 1000) * viewport.height),
   };
 }
 
 export type PixelAction =
-  | { type: "click"; x: number; y: number }
+  | { type: "click"; x: number; y: number; button: "left" | "right" | "middle"; clickCount: number }
+  | { type: "mouse_down"; x: number; y: number }
+  | { type: "mouse_up"; x: number; y: number }
+  | { type: "long_press"; x: number; y: number; ms: number }
   | { type: "hover"; x: number; y: number }
-  | { type: "type"; x: number; y: number; text: string; pressEnter: boolean; clearBeforeTyping: boolean }
+  | {
+      type: "type";
+      x: number | null;
+      y: number | null;
+      text: string;
+      pressEnter: boolean;
+      clearBeforeTyping: boolean;
+    }
   | { type: "key"; keys: string }
+  | { type: "key_down"; key: string }
+  | { type: "key_up"; key: string }
   | { type: "scroll"; x: number; y: number; dx: number; dy: number }
   | { type: "drag"; fromX: number; fromY: number; toX: number; toY: number }
   | { type: "navigate"; url: string }
   | { type: "back" }
   | { type: "forward" }
+  | { type: "screenshot" }
   | { type: "wait"; ms: number }
   | { type: "noop"; reason: string };
 
 /**
- * Translate a Gemini Computer Use `functionCall` (`click_at`, `type_text_at`,
- * `scroll_document`, `scroll_at`, `key_combination`, `navigate`, etc.) into a
- * clamped pixel action for Playwright.
+ * Translate a Gemini 4 / 3.x Interactions API Computer Use `function_call`
+ * (`click`, `double_click`, `triple_click`, `right_click`, `middle_click`,
+ * `mouse_down`, `mouse_up`, `move`, `long_press`, `type`, `drag_and_drop`,
+ * `wait`, `press_key`, `key_down`, `key_up`, `hotkey`, `take_screenshot`,
+ * `scroll`, `navigate`, `go_back`, `go_forward`, plus legacy aliases) into
+ * a clamped pixel action for Playwright.
  */
 export function normalizeComputerUseCall(
   name: string,
@@ -93,54 +109,111 @@ export function normalizeComputerUseCall(
     const n = typeof v === "number" ? v : Number(v);
     return Number.isFinite(n) ? n : fallback;
   };
+  const hasCoord = (v: unknown) => v !== undefined && v !== null && Number.isFinite(Number(v));
 
   switch (name) {
+    case "click":
     case "click_at": {
       const p = denormalizePoint(num(args.x), num(args.y), viewport);
-      return { type: "click", x: p.x, y: p.y };
+      return { type: "click", x: p.x, y: p.y, button: "left", clickCount: 1 };
     }
+    case "double_click": {
+      const p = denormalizePoint(num(args.x), num(args.y), viewport);
+      return { type: "click", x: p.x, y: p.y, button: "left", clickCount: 2 };
+    }
+    case "triple_click": {
+      const p = denormalizePoint(num(args.x), num(args.y), viewport);
+      return { type: "click", x: p.x, y: p.y, button: "left", clickCount: 3 };
+    }
+    case "right_click": {
+      const p = denormalizePoint(num(args.x), num(args.y), viewport);
+      return { type: "click", x: p.x, y: p.y, button: "right", clickCount: 1 };
+    }
+    case "middle_click": {
+      const p = denormalizePoint(num(args.x), num(args.y), viewport);
+      return { type: "click", x: p.x, y: p.y, button: "middle", clickCount: 1 };
+    }
+    case "mouse_down": {
+      const p = denormalizePoint(num(args.x), num(args.y), viewport);
+      return { type: "mouse_down", x: p.x, y: p.y };
+    }
+    case "mouse_up": {
+      const p = denormalizePoint(num(args.x), num(args.y), viewport);
+      return { type: "mouse_up", x: p.x, y: p.y };
+    }
+    case "long_press": {
+      const p = denormalizePoint(num(args.x), num(args.y), viewport);
+      return { type: "long_press", x: p.x, y: p.y, ms: 700 };
+    }
+    case "move":
     case "hover_at": {
       const p = denormalizePoint(num(args.x), num(args.y), viewport);
       return { type: "hover", x: p.x, y: p.y };
     }
+    case "type":
     case "type_text_at": {
-      const p = denormalizePoint(num(args.x), num(args.y), viewport);
+      const withPos = hasCoord(args.x) && hasCoord(args.y);
+      const p = withPos ? denormalizePoint(num(args.x), num(args.y), viewport) : null;
       return {
         type: "type",
-        x: p.x,
-        y: p.y,
+        x: p ? p.x : null,
+        y: p ? p.y : null,
         text: String(args.text ?? ""),
         pressEnter: Boolean(args.press_enter),
-        clearBeforeTyping: args.clear_before_typing !== false,
+        clearBeforeTyping:
+          args.clear_before_typing !== undefined ? Boolean(args.clear_before_typing) : withPos,
       };
+    }
+    case "press_key": {
+      return { type: "key", keys: String(args.key ?? "Enter") };
+    }
+    case "key_down": {
+      return { type: "key_down", key: String(args.key ?? "") };
+    }
+    case "key_up": {
+      return { type: "key_up", key: String(args.key ?? "") };
+    }
+    case "hotkey": {
+      const list = Array.isArray(args.keys)
+        ? args.keys.map((k) => String(k)).filter(Boolean)
+        : String(args.keys ?? "Enter")
+            .split("+")
+            .map((k) => k.trim())
+            .filter(Boolean);
+      return { type: "key", keys: list.join("+") || "Enter" };
     }
     case "key_combination": {
       return { type: "key", keys: String(args.keys ?? "Enter") };
     }
-    case "scroll_document": {
-      const dir = String(args.direction ?? "down").toLowerCase();
-      const mag = num(args.magnitude, 600);
-      const dx = dir === "left" ? -mag : dir === "right" ? mag : 0;
-      const dy = dir === "up" ? -mag : dir === "down" ? mag : 0;
-      return {
-        type: "scroll",
-        x: Math.round(viewport.width / 2),
-        y: Math.round(viewport.height / 2),
-        dx,
-        dy,
-      };
-    }
+    case "scroll":
     case "scroll_at": {
       const p = denormalizePoint(num(args.x, 500), num(args.y, 500), viewport);
       const dir = String(args.direction ?? "down").toLowerCase();
-      const mag = num(args.magnitude, 500);
+      const mag = num(args.magnitude_in_pixels ?? args.magnitude, 300);
       const dx = dir === "left" ? -mag : dir === "right" ? mag : 0;
       const dy = dir === "up" ? -mag : dir === "down" ? mag : 0;
       return { type: "scroll", x: p.x, y: p.y, dx, dy };
     }
+    case "scroll_document": {
+      const dir = String(args.direction ?? "down").toLowerCase();
+      const mag = num(args.magnitude_in_pixels ?? args.magnitude, 600);
+      const dx = dir === "left" ? -mag : dir === "right" ? mag : 0;
+      const dy = dir === "up" ? -mag : dir === "down" ? mag : 0;
+      return {
+        type: "scroll",
+        x: Math.floor(viewport.width / 2),
+        y: Math.floor(viewport.height / 2),
+        dx,
+        dy,
+      };
+    }
     case "drag_and_drop": {
-      const from = denormalizePoint(num(args.x), num(args.y), viewport);
-      const to = denormalizePoint(num(args.destination_x), num(args.destination_y), viewport);
+      const from = denormalizePoint(num(args.start_x ?? args.x), num(args.start_y ?? args.y), viewport);
+      const to = denormalizePoint(
+        num(args.end_x ?? args.destination_x),
+        num(args.end_y ?? args.destination_y),
+        viewport
+      );
       return { type: "drag", fromX: from.x, fromY: from.y, toX: to.x, toY: to.y };
     }
     case "navigate": {
@@ -154,8 +227,15 @@ export function normalizeComputerUseCall(
       return { type: "back" };
     case "go_forward":
       return { type: "forward" };
+    case "take_screenshot":
+      return { type: "screenshot" };
+    case "wait": {
+      const sec = Math.min(15, Math.max(0.25, num(args.seconds, 1)));
+      return { type: "wait", ms: Math.round(sec * 1000) };
+    }
     case "wait_5_seconds":
       return { type: "wait", ms: 5000 };
+    case "open_app":
     case "open_web_browser":
       return { type: "wait", ms: 500 };
     default:

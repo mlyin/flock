@@ -24,17 +24,32 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
-import { Environment, GoogleGenAI } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 
 const API_BASE = (process.env.FLOCK_API_BASE || "https://www.sellonflock.com").replace(/\/$/, "");
 const NODE_TOKEN = (process.env.FLOCK_NODE_TOKEN || "").trim();
 const GEMINI_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
 const MODEL = process.env.GEMINI_COMPUTER_USE_MODEL || "gemini-3.8-flash";
+const THINKING_LEVEL = process.env.GEMINI_COMPUTER_USE_THINKING || "low";
 const CDP_URL = process.env.CDP_URL || "http://127.0.0.1:9222";
 const POLL_MS = Math.max(5000, Number(process.env.POLL_MS || 15000));
 const MAX_STEPS = Math.max(5, Math.min(60, Number(process.env.MAX_PIXEL_STEPS || 35)));
 
 const VIEWPORT = { width: 1440, height: 900 };
+
+const COMPUTER_USE_TOOLS = [
+  {
+    type: "computer_use",
+    environment: "browser",
+    enable_prompt_injection_detection: true,
+  },
+];
+
+const PIXEL_SYSTEM_INSTRUCTION = [
+  "You operate a signed-in reseller browser visually using only pixel actions.",
+  "Never bypass logins, 2FA, CAPTCHAs, cookie/legal consent gates, or payment screens — stop immediately and reply BLOCKED: <reason>.",
+  "Never invent item facts, brands, sizes, or prices not present in the task prompt.",
+].join("\n");
 
 if (!NODE_TOKEN) throw new Error("FLOCK_NODE_TOKEN is required.");
 if (!GEMINI_KEY) throw new Error("GEMINI_API_KEY is required.");
@@ -84,8 +99,8 @@ function denorm(nx, ny) {
   const cx = Math.min(999, Math.max(0, Number(nx) || 0));
   const cy = Math.min(999, Math.max(0, Number(ny) || 0));
   return {
-    x: Math.round((cx / 999) * VIEWPORT.width),
-    y: Math.round((cy / 999) * VIEWPORT.height),
+    x: Math.floor((cx / 1000) * VIEWPORT.width),
+    y: Math.floor((cy / 1000) * VIEWPORT.height),
   };
 }
 
@@ -125,23 +140,73 @@ async function stagePhotos(photoUrls) {
   };
 }
 
-/** Execute one Gemini Computer Use function call purely via Playwright mouse/keyboard pixels. */
+/**
+ * Execute one Gemini 4 / 3.8 Interactions API Computer Use `function_call`
+ * purely via Playwright mouse/keyboard pixels (supports all 20 Browser
+ * Environment actions plus legacy aliases).
+ */
 async function executePixelCall(page, name, args = {}) {
   switch (name) {
+    case "click":
     case "click_at": {
       const { x, y } = denorm(args.x, args.y);
       await page.mouse.click(x, y);
       break;
     }
+    case "double_click": {
+      const { x, y } = denorm(args.x, args.y);
+      await page.mouse.dblclick(x, y);
+      break;
+    }
+    case "triple_click": {
+      const { x, y } = denorm(args.x, args.y);
+      await page.mouse.click(x, y, { clickCount: 3 });
+      break;
+    }
+    case "right_click": {
+      const { x, y } = denorm(args.x, args.y);
+      await page.mouse.click(x, y, { button: "right" });
+      break;
+    }
+    case "middle_click": {
+      const { x, y } = denorm(args.x, args.y);
+      await page.mouse.click(x, y, { button: "middle" });
+      break;
+    }
+    case "mouse_down": {
+      const { x, y } = denorm(args.x, args.y);
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      break;
+    }
+    case "mouse_up": {
+      const { x, y } = denorm(args.x, args.y);
+      await page.mouse.move(x, y);
+      await page.mouse.up();
+      break;
+    }
+    case "long_press": {
+      const { x, y } = denorm(args.x, args.y);
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.waitForTimeout(700);
+      await page.mouse.up();
+      break;
+    }
+    case "move":
     case "hover_at": {
       const { x, y } = denorm(args.x, args.y);
       await page.mouse.move(x, y);
       break;
     }
+    case "type":
     case "type_text_at": {
-      const { x, y } = denorm(args.x, args.y);
-      await page.mouse.click(x, y);
-      if (args.clear_before_typing !== false) {
+      const hasCoords = args.x !== undefined && args.y !== undefined;
+      if (hasCoords) {
+        const { x, y } = denorm(args.x, args.y);
+        await page.mouse.click(x, y);
+      }
+      if (args.clear_before_typing === true || (hasCoords && args.clear_before_typing !== false)) {
         await page.keyboard.press("Control+A").catch(() => {});
         await page.keyboard.press("Backspace").catch(() => {});
       }
@@ -153,33 +218,50 @@ async function executePixelCall(page, name, args = {}) {
       }
       break;
     }
+    case "press_key": {
+      if (args.key) await page.keyboard.press(String(args.key));
+      break;
+    }
+    case "key_down": {
+      if (args.key) await page.keyboard.down(String(args.key));
+      break;
+    }
+    case "key_up": {
+      if (args.key) await page.keyboard.up(String(args.key));
+      break;
+    }
+    case "hotkey": {
+      const combo = Array.isArray(args.keys) ? args.keys.join("+") : String(args.keys || "Enter");
+      await page.keyboard.press(combo);
+      break;
+    }
     case "key_combination": {
-      const keys = String(args.keys || "Enter");
-      await page.keyboard.press(keys);
+      await page.keyboard.press(String(args.keys || "Enter"));
       break;
     }
-    case "scroll_document": {
-      const dir = String(args.direction || "down").toLowerCase();
-      const mag = Number(args.magnitude) || 600;
-      const dx = dir === "left" ? -mag : dir === "right" ? mag : 0;
-      const dy = dir === "up" ? -mag : dir === "down" ? mag : 0;
-      await page.mouse.move(VIEWPORT.width / 2, VIEWPORT.height / 2);
-      await page.mouse.wheel(dx, dy);
-      break;
-    }
+    case "scroll":
     case "scroll_at": {
       const { x, y } = denorm(args.x ?? 500, args.y ?? 500);
       const dir = String(args.direction || "down").toLowerCase();
-      const mag = Number(args.magnitude) || 500;
+      const mag = Number(args.magnitude_in_pixels ?? args.magnitude) || 300;
       const dx = dir === "left" ? -mag : dir === "right" ? mag : 0;
       const dy = dir === "up" ? -mag : dir === "down" ? mag : 0;
       await page.mouse.move(x, y);
       await page.mouse.wheel(dx, dy);
       break;
     }
+    case "scroll_document": {
+      const dir = String(args.direction || "down").toLowerCase();
+      const mag = Number(args.magnitude_in_pixels ?? args.magnitude) || 600;
+      const dx = dir === "left" ? -mag : dir === "right" ? mag : 0;
+      const dy = dir === "up" ? -mag : dir === "down" ? mag : 0;
+      await page.mouse.move(VIEWPORT.width / 2, VIEWPORT.height / 2);
+      await page.mouse.wheel(dx, dy);
+      break;
+    }
     case "drag_and_drop": {
-      const from = denorm(args.x, args.y);
-      const to = denorm(args.destination_x, args.destination_y);
+      const from = denorm(args.start_x ?? args.x, args.start_y ?? args.y);
+      const to = denorm(args.end_x ?? args.destination_x, args.end_y ?? args.destination_y);
       await page.mouse.move(from.x, from.y);
       await page.mouse.down();
       await page.mouse.move(to.x, to.y, { steps: 10 });
@@ -199,48 +281,45 @@ async function executePixelCall(page, name, args = {}) {
     case "go_forward":
       await page.goForward({ waitUntil: "domcontentloaded", timeout: 15_000 }).catch(() => {});
       break;
+    case "take_screenshot":
+    case "open_app":
+    case "open_web_browser":
+      break;
+    case "wait": {
+      const sec = Math.min(15, Math.max(0.25, Number(args.seconds) || 1));
+      await page.waitForTimeout(Math.round(sec * 1000));
+      return;
+    }
     case "wait_5_seconds":
       await page.waitForTimeout(5000);
-      break;
+      return;
     default:
+      console.warn(`[pixel-worker] unhandled Computer Use action: ${name}`);
       break;
   }
-  await page.waitForTimeout(900);
+  await page.waitForLoadState("load", { timeout: 4000 }).catch(() => {});
+  await page.waitForTimeout(800);
 }
 
-/**
- * Keep at most the latest 4 inline screenshots in conversation history so
- * multi-step loops stay fast and inexpensive on image tokens.
- */
-function pruneOldScreenshots(contents, keepLatest = 4) {
-  const imageRefs = [];
-  for (let i = 0; i < contents.length; i++) {
-    const parts = contents[i].parts || [];
-    for (let j = 0; j < parts.length; j++) {
-      if (parts[j]?.inlineData) imageRefs.push([i, j]);
-      const respParts = parts[j]?.functionResponse?.parts;
-      if (Array.isArray(respParts)) {
-        for (let k = 0; k < respParts.length; k++) {
-          if (respParts[k]?.inlineData) imageRefs.push([i, j, k]);
-        }
+function extractInteractionText(interaction) {
+  if (typeof interaction?.output_text === "string" && interaction.output_text.trim()) {
+    return interaction.output_text.trim();
+  }
+  const chunks = [];
+  for (const step of interaction?.steps || []) {
+    if (step.type === "model_output") {
+      for (const block of step.content || []) {
+        if (block.type === "text" && block.text) chunks.push(block.text);
       }
     }
   }
-  const dropCount = Math.max(0, imageRefs.length - keepLatest);
-  for (let d = 0; d < dropCount; d++) {
-    const ref = imageRefs[d];
-    if (ref.length === 2) {
-      contents[ref[0]].parts[ref[1]] = { text: "[earlier screenshot omitted]" };
-    } else if (ref.length === 3) {
-      contents[ref[0]].parts[ref[1]].functionResponse.parts[ref[2]] = {
-        text: "[earlier screenshot omitted]",
-      };
-    }
-  }
+  return chunks.join("\n").trim();
 }
 
 /**
- * Pure pixel-clicking loop: screenshot -> Gemini Computer Use -> mouse/keyboard -> repeat.
+ * Pure pixel-clicking loop via the Gemini Interactions API:
+ * screenshot -> `ai.interactions.create` (`computer_use` browser tool) ->
+ * Playwright mouse/keyboard -> `function_result` + `previous_interaction_id`.
  */
 async function runPixelLoop(page, { startUrl, prompt, stagedFiles = [], channel = null }) {
   await page.setViewportSize(VIEWPORT);
@@ -263,39 +342,25 @@ async function runPixelLoop(page, { startUrl, prompt, stagedFiles = [], channel 
     await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
     await page.waitForTimeout(2500);
 
-    const firstShot = (await page.screenshot({ type: "jpeg", quality: 80 })).toString("base64");
-    const contents = [
-      {
-        role: "user",
-        parts: [
-          { text: `${prompt}\n\nCurrent URL: ${page.url()}` },
-          { inlineData: { mimeType: "image/jpeg", data: firstShot } },
-        ],
-      },
-    ];
-
+    const firstShot = (await page.screenshot({ type: "png" })).toString("base64");
     const trace = [];
 
+    let interaction = await ai.interactions.create({
+      model: MODEL,
+      system_instruction: PIXEL_SYSTEM_INSTRUCTION,
+      input: [
+        { type: "text", text: `${prompt}\n\nCurrent URL: ${page.url()}` },
+        { type: "image", data: firstShot, mime_type: "image/png" },
+      ],
+      tools: COMPUTER_USE_TOOLS,
+      generation_config: { thinking_level: THINKING_LEVEL },
+    });
+
     for (let step = 0; step < MAX_STEPS; step++) {
-      pruneOldScreenshots(contents, 4);
-
-      const response = await ai.models.generateContent({
-        model: MODEL,
-        contents,
-        config: {
-          tools: [{ computerUse: { environment: Environment.ENVIRONMENT_BROWSER } }],
-          temperature: 0.1,
-        },
-      });
-
-      const candidate = response.candidates?.[0];
-      const parts = candidate?.content?.parts || [];
-      if (candidate?.content) contents.push(candidate.content);
-
-      const calls = parts.filter((p) => p.functionCall).map((p) => p.functionCall);
-      const texts = parts.filter((p) => typeof p.text === "string").map((p) => p.text).join("\n").trim();
+      const calls = (interaction.steps || []).filter((s) => s.type === "function_call");
 
       if (calls.length === 0) {
+        const texts = extractInteractionText(interaction);
         const signal = parseTerminal(texts);
         const curUrl = page.url();
         if (channel && PUBLISHED_RE[channel]?.test(curUrl)) {
@@ -309,25 +374,32 @@ async function runPixelLoop(page, { startUrl, prompt, stagedFiles = [], channel 
         };
       }
 
-      const responseParts = [];
+      const functionResponses = [];
       for (const call of calls) {
-        trace.push(`${call.name}(${JSON.stringify(call.args || {}).slice(0, 80)})`);
+        const args = call.arguments || {};
+        const safety = args.safety_decision;
+        if (safety?.decision === "require_confirmation") {
+          const reason = safety.explanation || `Safety confirmation required for ${call.name}`;
+          trace.push(`safety_pause:${reason.slice(0, 80)}`);
+          return {
+            signal: { kind: "blocked", reason: `Needs human confirmation: ${reason}` },
+            trace,
+            currentUrl: page.url(),
+            photosAttached,
+          };
+        }
+
+        const intent = args.intent ? ` (${String(args.intent).slice(0, 50)})` : "";
+        trace.push(`${call.name}${intent}`);
+        const actionResult = {};
         try {
-          await executePixelCall(page, call.name, call.args || {});
+          await executePixelCall(page, call.name, args);
         } catch (err) {
+          actionResult.error = err.message;
           trace.push(`error:${err.message}`);
         }
-        const shot = (await page.screenshot({ type: "jpeg", quality: 80 })).toString("base64");
-        const curUrl = page.url();
-        responseParts.push({
-          functionResponse: {
-            id: call.id,
-            name: call.name,
-            response: { url: curUrl, photosAttached },
-            parts: [{ inlineData: { mimeType: "image/jpeg", data: shot } }],
-          },
-        });
 
+        const curUrl = page.url();
         // Early win: if we just published and landed on the live listing URL, return immediately.
         if (channel && PUBLISHED_RE[channel]?.test(curUrl)) {
           return {
@@ -337,9 +409,36 @@ async function runPixelLoop(page, { startUrl, prompt, stagedFiles = [], channel 
             photosAttached,
           };
         }
+
+        const shot = (await page.screenshot({ type: "png" })).toString("base64");
+        functionResponses.push({
+          type: "function_result",
+          name: call.name,
+          call_id: call.id,
+          result: [
+            {
+              type: "text",
+              text: JSON.stringify({ url: curUrl, photosAttached, ...actionResult }),
+            },
+            {
+              type: "image",
+              data: shot,
+              mime_type: "image/png",
+            },
+          ],
+        });
       }
 
-      contents.push({ role: "user", parts: responseParts });
+      // `tools`, `system_instruction`, and `generation_config` are interaction-scoped,
+      // so re-specify them alongside `previous_interaction_id` on every turn.
+      interaction = await ai.interactions.create({
+        model: MODEL,
+        previous_interaction_id: interaction.id,
+        system_instruction: PIXEL_SYSTEM_INSTRUCTION,
+        input: functionResponses,
+        tools: COMPUTER_USE_TOOLS,
+        generation_config: { thinking_level: THINKING_LEVEL },
+      });
     }
 
     return {

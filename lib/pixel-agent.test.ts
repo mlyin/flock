@@ -14,21 +14,101 @@ import {
 describe("denormalizePoint", () => {
   it("maps 0..999 normalized coordinates cleanly onto 1440x900 pixels", () => {
     expect(denormalizePoint(0, 0)).toEqual({ x: 0, y: 0 });
-    expect(denormalizePoint(999, 999)).toEqual({ x: 1440, y: 900 });
-    expect(denormalizePoint(500, 500)).toEqual({ x: 721, y: 450 });
+    expect(denormalizePoint(999, 999)).toEqual({ x: 1438, y: 899 });
+    expect(denormalizePoint(500, 500)).toEqual({ x: 720, y: 450 });
   });
 
   it("clamps out-of-range coordinates safely", () => {
-    expect(denormalizePoint(-50, 2000, PIXEL_VIEWPORT)).toEqual({ x: 0, y: 900 });
+    expect(denormalizePoint(-50, 2000, PIXEL_VIEWPORT)).toEqual({ x: 0, y: 899 });
   });
 });
 
 describe("normalizeComputerUseCall", () => {
-  it("translates click_at and type_text_at to pixel coordinates", () => {
+  it("translates modern Gemini 4 / 3.8 Interactions API browser actions", () => {
+    expect(normalizeComputerUseCall("click", { x: 500, y: 500, intent: "Click title" })).toEqual({
+      type: "click",
+      x: 720,
+      y: 450,
+      button: "left",
+      clickCount: 1,
+    });
+    expect(normalizeComputerUseCall("double_click", { x: 250, y: 250 })).toEqual({
+      type: "click",
+      x: 360,
+      y: 225,
+      button: "left",
+      clickCount: 2,
+    });
+    expect(normalizeComputerUseCall("right_click", { x: 100, y: 100 })).toEqual({
+      type: "click",
+      x: 144,
+      y: 90,
+      button: "right",
+      clickCount: 1,
+    });
+    expect(
+      normalizeComputerUseCall("type", {
+        text: "Alo Pullover",
+        press_enter: true,
+      })
+    ).toEqual({
+      type: "type",
+      x: null,
+      y: null,
+      text: "Alo Pullover",
+      pressEnter: true,
+      clearBeforeTyping: false,
+    });
+    expect(
+      normalizeComputerUseCall("scroll", {
+        x: 500,
+        y: 500,
+        direction: "down",
+        magnitude_in_pixels: 420,
+      })
+    ).toEqual({
+      type: "scroll",
+      x: 720,
+      y: 450,
+      dx: 0,
+      dy: 420,
+    });
+    expect(
+      normalizeComputerUseCall("drag_and_drop", {
+        start_x: 100,
+        start_y: 200,
+        end_x: 500,
+        end_y: 600,
+      })
+    ).toEqual({
+      type: "drag",
+      fromX: 144,
+      fromY: 180,
+      toX: 720,
+      toY: 540,
+    });
+    expect(normalizeComputerUseCall("hotkey", { keys: ["Control", "a"] })).toEqual({
+      type: "key",
+      keys: "Control+a",
+    });
+    expect(normalizeComputerUseCall("press_key", { key: "Tab" })).toEqual({
+      type: "key",
+      keys: "Tab",
+    });
+    expect(normalizeComputerUseCall("wait", { seconds: 3 })).toEqual({
+      type: "wait",
+      ms: 3000,
+    });
+    expect(normalizeComputerUseCall("take_screenshot", {})).toEqual({ type: "screenshot" });
+  });
+
+  it("still supports legacy click_at / type_text_at aliases", () => {
     expect(normalizeComputerUseCall("click_at", { x: 500, y: 500 })).toEqual({
       type: "click",
-      x: 721,
+      x: 720,
       y: 450,
+      button: "left",
+      clickCount: 1,
     });
     expect(
       normalizeComputerUseCall("type_text_at", {

@@ -4,11 +4,11 @@ Text a photo of an item to your Twilio number -> Flock identifies it with **Gemi
 
 ## Architecture
 
-1. **All AI on Gemini (`@google/genai`):**
-   - Photo vision ID (`lib/inference.ts`): `gemini-3.8-flash` fast pass -> `gemini-4-hydrogen` careful pass if brand/size/condition confidence < 0.7.
+1. **All AI on the Gemini Interactions API (`@google/genai` >= 3.8.0):**
+   - Photo vision ID (`lib/inference.ts`): `gemini-3.8-flash` fast pass -> `gemini-4-hydrogen` careful pass if brand/size/condition confidence < 0.7 (`store: false`, `response_format` JSON Schema).
    - Listing copy (`lib/listing.ts`): `gemini-4-hydrogen`.
    - Buyer negotiation phrasing (`lib/negotiate-reply.ts`), note tidying (`lib/notes.ts`), SMS detail extraction & factual Q&A (`lib/sms-server.ts`): `gemini-3.8-flash`.
-   - Browser pixel clicking (`ops/nodes/pixel-worker/worker.mjs`): `gemini-3.8-flash` with native `computerUse` browser tool (`0..999` normalized grid -> `1440x900` pixels).
+   - Browser pixel clicking (`ops/nodes/pixel-worker/worker.mjs`): `ai.interactions.create` with `{ type: "computer_use", environment: "browser", enable_prompt_injection_detection: true }`, `previous_interaction_id`, `thinking_level: "low"`, all 20 browser pixel actions (`0..999` grid -> `1440x900`), and `safety_decision` pause-for-human handling.
 2. **Zero DOM scripts:** Each VPS Chromium container exposes loopback-only CDP (`127.0.0.1:<cdp_port>`) to its paired `flock-pixel-worker@<slug>` systemd unit. Photos attach natively via Playwright's `filechooser` event when Gemini clicks the marketplace's Upload button. Works across **Depop, Facebook Marketplace, eBay, Poshmark, Mercari, Grailed, Vinted, Vestiaire, StockX**.
 3. **House browser node by default + optional personal node per user:** Friends text photos with zero signup (items tagged with `items.sms_seller_phone`). Text `CONNECT MY ACCOUNTS` to spin up an isolated personal container; `USE HOUSE` to switch back.
 4. **Deterministic money math:** `lib/negotiate.ts` decides accept/counter/decline in code (never the LLM). Auto-counters stay strictly `>= floor` and `<= ask`; floor-clearing offers and unknown buyer questions escalate to the seller via SMS.
