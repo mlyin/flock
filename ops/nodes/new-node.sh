@@ -116,8 +116,9 @@ docker run -d --name "node-$slug" --restart unless-stopped \
   -e CHROME_CLI="$flags" \
   -v "$base/$slug/config:/config" \
   -v "$base/$slug/policies:/etc/chromium/policies/managed:ro" \
+  -v "$base/cdp-service:/custom-services.d:ro" \
   -p "127.0.0.1:$port:3000" \
-  -p "127.0.0.1:$cdp_port:9222" \
+  -p "127.0.0.1:$cdp_port:9223" \
   "$image" >/dev/null
 
 if [ "$token" != "-" ] && systemctl list-unit-files flock-pixel-worker@.service >/dev/null 2>&1; then

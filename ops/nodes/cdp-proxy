@@ -1,0 +1,42 @@
+#!/lsiopy/bin/python3
+"""Loopback-to-container TCP bridge for Chromium CDP (0.0.0.0:9223 -> 127.0.0.1:9222).
+
+Chromium 136+ binds --remote-debugging-port strictly to 127.0.0.1 inside the
+container. Docker publishes container port 9223 ONLY to host loopback
+(127.0.0.1:<cdp_port>), so this bridge lets the host-side pixel worker reach
+CDP without exposing debugging to any external network.
+"""
+import asyncio
+
+
+async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def handle(c_reader: asyncio.StreamReader, c_writer: asyncio.StreamWriter) -> None:
+    try:
+        u_reader, u_writer = await asyncio.open_connection("127.0.0.1", 9222)
+    except Exception:
+        c_writer.close()
+        return
+    await asyncio.gather(pipe(c_reader, u_writer), pipe(u_reader, c_writer))
+
+
+async def main() -> None:
+    server = await asyncio.start_server(handle, "0.0.0.0", 9223)
+    async with server:
+        await server.serve_forever()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

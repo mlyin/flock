@@ -41,6 +41,9 @@ systemctl reload caddy
 install -m 0755 "$here/new-node.sh" "$base/new-node.sh"
 install -m 0755 "$here/refresh-extension.sh" "$base/refresh-extension.sh"
 install -m 0755 "$here/provisioner.py" "$base/provisioner.py"
+mkdir -p "$base/cdp-service"
+install -m 0755 "$here/cdp-proxy" "$base/cdp-service/cdp-proxy"
+chmod 755 "$base/cdp-service"
 chmod 750 "$base"
 
 # Install Node 22 + the Gemini Computer Use pixel-clicking worker.
