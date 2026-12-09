@@ -1,7 +1,11 @@
+import Link from "next/link";
 import SignIn from "@/components/SignIn";
 import { supabaseConfigured } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
+
+const IMESSAGE_NUMBER = "+1 (929) 364-9402";
+const IMESSAGE_HREF = "sms:+19293649402?&body=WEB";
 
 export default async function LoginPage({
   searchParams,
@@ -13,16 +17,20 @@ export default async function LoginPage({
   const error = typeof sp.error === "string" ? sp.error : null;
 
   return (
-    <div className="gate">
-      <div className="gate-card">
-        <div className="gate-brand">
-          <strong>Flock</strong>
-          <span>Resale operations</span>
-        </div>
+    <div className="gate gate-modern">
+      <div className="gate-card gate-card-modern">
+        <Link href="/" className="gate-brand-link">
+          <img src="/brand/icon-lime.svg" alt="" width={30} height={30} />
+          <div>
+            <strong>Flock</strong>
+            <span>iMessage &amp; Web Reselling Studio</span>
+          </div>
+        </Link>
 
+        <h1 className="gate-title">Open your Flock closet</h1>
         <p className="gate-pitch">
-          Photograph a garment once. It gets identified, priced, and listed everywhere you
-          sell — with an honest answer to what you actually netted.
+          Upload iPhone HEIC or JPEG photos, edit AI drafts and floors, open your cloud
+          browser, and manage all 9 marketplaces from any screen.
         </p>
 
         {error && (
@@ -38,15 +46,30 @@ export default async function LoginPage({
           <div className="notice notice-warn">
             <strong>Not configured yet</strong>
             <p>
-              Supabase environment variables are missing, so there&apos;s nothing to sign in
-              to. See <code>.env.example</code>.
+              Supabase environment variables are missing. See <code>.env.example</code>.
             </p>
           </div>
         )}
 
+        <div className="gate-imessage">
+          <span className="gate-imessage-dot" aria-hidden />
+          <div>
+            <strong>Already texting Flock on iMessage?</strong>
+            <p>
+              Text <code>WEB</code> to{" "}
+              <a href={IMESSAGE_HREF} className="link">
+                {IMESSAGE_NUMBER}
+              </a>{" "}
+              for a 1-click sign-in link straight to your closet.
+            </p>
+          </div>
+        </div>
+
         <p className="gate-fine">
-          We only read your name and email from Google. Flock never receives your Google
-          password.
+          <Link href="/" className="link">
+            ← Back to sellonflock.com
+          </Link>{" "}
+          · <Link href="/privacy" className="link">Privacy</Link>
         </p>
       </div>
     </div>

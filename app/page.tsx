@@ -50,14 +50,66 @@ export default async function Inventory({
     [...heroes.values()].filter(Boolean).map((p) => p!.storage_path)
   );
 
+  const node = await getNode();
+  const hasNode = Boolean(
+    node && (node.status === "ready" || node.status === "paused") && !node.tokenRevoked
+  );
+
   if (all.length === 0) {
     return (
-      <div className="notice">
-        <strong>Your closet is empty</strong>
-        <p>
-          Head to <Link href="/add" className="link">Add</Link>, upload a garment and its
-          brand tag, and let it identify the piece. Everything here fills in from there.
-        </p>
+      <div className="empty-studio">
+        <div className="empty-studio-head">
+          <span className="l2-kicker">Closet synced with iMessage</span>
+          <h1>Your Flock closet is ready</h1>
+          <p>
+            Text any photo to Flock in blue bubbles or upload iPhone HEIC/JPEG photos right
+            here. Gemini identifies the piece, pulls eBay sold comps, and cross-lists via your
+            cloud browser.
+          </p>
+        </div>
+
+        <div className="empty-studio-grid">
+          <div className="empty-studio-card">
+            <span className="empty-studio-tag empty-studio-tag-blue">iMessage · Blue bubbles</span>
+            <strong>Text a photo from your iPhone</strong>
+            <p>
+              Send any garment photo (HEIC supported) to <code>+1 (929) 364-9402</code>, then
+              reply <code>YES</code> to list everywhere.
+            </p>
+            <a href="sms:+19293649402?&body=hey" className="l2-btn l2-btn-blue">
+              Text +1 (929) 364-9402
+            </a>
+          </div>
+
+          <div className="empty-studio-card">
+            <span className="empty-studio-tag empty-studio-tag-lime">Web Studio</span>
+            <strong>Upload photos in your browser</strong>
+            <p>
+              Drop HEIC, JPEG, PNG, or WebP photos from your desktop or phone to review AI
+              drafts, prices, and fees before posting.
+            </p>
+            <Link href="/add" className="button">
+              Upload photos →
+            </Link>
+          </div>
+        </div>
+
+        {node?.url && (
+          <div className="syncbar">
+            <div>
+              <strong>Cloud browser online ({node.status})</strong>
+              <p>Sign into Depop, Poshmark, eBay, FB Marketplace, Mercari, Grailed &amp; Vinted once inside your cloud browser.</p>
+            </div>
+            <div className="syncbar-actions">
+              <a href={node.url} target="_blank" rel="noreferrer" className="button button-sm">
+                Open Cloud Browser ↗
+              </a>
+              <Link href="/settings" className="button button-sm button-quiet">
+                Reveal password
+              </Link>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -87,17 +139,41 @@ export default async function Inventory({
   const drifts = await priceDrift();
   const unverifiedRates = unverifiedChannels();
   const health = await syncHealth();
-  // The seller's always-on browser, if they have one, and what it is doing.
-  const node = await getNode();
   // Jobs outlive a node (a retired browser leaves its rows), so read them
   // whenever the seller has ever had one rather than only while it is usable.
   const fillJobs = node ? await openFillJobs() : [];
-  const hasNode = Boolean(
-    node && (node.status === "ready" || node.status === "paused") && !node.tokenRevoked
-  );
 
   return (
     <>
+      <div className="syncbar">
+        <div>
+          <strong>
+            iMessage &amp; Cloud Browser{" "}
+            <span className={hasNode ? "syncbar-pill syncbar-pill-ok" : "syncbar-pill"}>
+              {hasNode ? `Node ${node?.status}` : "No personal node"}
+            </span>
+          </strong>
+          <p>
+            Text HEIC/JPEG photos to <code>+1 (929) 364-9402</code> or upload here — both sync
+            live to your closet and Gemini pixel worker.
+          </p>
+        </div>
+        <div className="syncbar-actions">
+          {node?.url ? (
+            <a href={node.url} target="_blank" rel="noreferrer" className="button button-sm">
+              Open Cloud Browser ↗
+            </a>
+          ) : (
+            <Link href="/settings" className="button button-sm button-quiet">
+              Set up Cloud Browser
+            </Link>
+          )}
+          <Link href="/add" className="button button-sm button-quiet">
+            Upload HEIC/JPEG
+          </Link>
+        </div>
+      </div>
+
       {/* Above the queues: a queue you can't see because nothing is syncing is
           worse than an empty one. */}
       <SyncHealth health={health} />

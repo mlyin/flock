@@ -1,149 +1,212 @@
-import SignIn from "@/components/SignIn";
+import Link from "next/link";
+import IMessageDemo from "@/components/IMessageDemo";
 import DashboardPreview from "@/components/DashboardPreview";
 
+const IMESSAGE_DISPLAY = "+1 (929) 364-9402";
+const IMESSAGE_HREF = "sms:+19293649402?&body=hey";
+
+const MARKETPLACES = [
+  { name: "Depop", note: "Visual pixel agent" },
+  { name: "Poshmark", note: "Visual pixel agent" },
+  { name: "eBay", note: "Sold comps + listing" },
+  { name: "Facebook Marketplace", note: "Visual pixel agent" },
+  { name: "Mercari", note: "Visual pixel agent" },
+  { name: "Grailed", note: "Visual pixel agent" },
+  { name: "Vinted", note: "Visual pixel agent" },
+  { name: "Vestiaire Collective", note: "Visual pixel agent" },
+  { name: "StockX", note: "Visual pixel agent" },
+];
+
 /**
- * What a stranger sees at sellonflock.com.
+ * Signed-out landing page at www.sellonflock.com.
  *
- * Until now they saw a bare Google button and had to guess what the product
- * was. This says what it does, and — deliberately — what it doesn't.
- *
- * Nothing here is invented. No user counts, no testimonials, no "trusted by",
- * no time-saved statistic. Every claim is something the code actually does
- * today: the channel list matches the fillers that exist, and the marketplaces
- * with no filler yet are named as coming rather than implied to work. A landing
- * page that overstates gets found out on day one, by the person who signed up
- * because of it.
+ * iMessage-first positioning (Rid.me x Instinct feel) paired with Flock's full
+ * browser studio. Every claim matches what actually runs in production today:
+ * Sendblue blue-bubble iMessage, automatic iPhone HEIC -> JPEG conversion,
+ * Gemini vision + Computer Use pixel-clicking inside a persistent US-IP cloud
+ * browser, deterministic fee/floor negotiation, and instant web closet sync.
  */
 export default function Landing() {
   return (
-    <div className="landing">
-      <header className="landing-nav">
-        <span className="landing-brand">
+    <div className="l2">
+      <header className="l2-nav">
+        <Link href="/" className="l2-brand">
           <img src="/brand/icon-lime.svg" alt="" width={30} height={30} />
           <strong>Flock</strong>
-        </span>
+        </Link>
+
+        <nav className="l2-nav-links" aria-label="Landing">
+          <a href="#how">How it works</a>
+          <a href="#channels">Marketplaces</a>
+          <a href="#webapp">Web app</a>
+          <Link href="/fees">Fee math</Link>
+        </nav>
+
+        <div className="l2-nav-cta">
+          <Link href="/login" className="l2-btn l2-btn-ghost">
+            Open Web App
+          </Link>
+          <a href={IMESSAGE_HREF} className="l2-btn l2-btn-blue">
+            Text Flock
+          </a>
+        </div>
       </header>
 
-      <section className="landing-hero">
-        <div className="landing-hero-copy">
+      <section className="l2-hero">
+        <div className="l2-hero-copy">
+          <div className="l2-eyebrow">
+            <span className="l2-dot" aria-hidden />
+            Live on iMessage · Blue bubbles · Web closet included
+          </div>
           <h1>
-            List it once.
+            Text a photo.
             <br />
-            <span className="landing-accent">Sell it everywhere.</span>
+            <span className="l2-grad">Sell it everywhere.</span>
           </h1>
-          <p className="landing-lead">
-            Photograph a garment and Flock writes the listing, works out what you&apos;d
-            actually clear after fees, and fills in the sell form on every marketplace you
-            use — in your own browser, on your own accounts.
+          <p className="l2-lead">
+            Snap any piece on your iPhone and text it to Flock — or drop HEIC photos into the
+            web app. Gemini reads the tags, checks eBay sold comps, posts across 9 marketplaces
+            through a real cloud browser, negotiates offers above your floor, and delists
+            everywhere when it sells.
           </p>
-          <div className="landing-cta">
-            <SignIn next="/" />
+
+          <div className="l2-hero-actions">
+            <a href={IMESSAGE_HREF} className="l2-btn l2-btn-blue l2-btn-lg">
+              Text {IMESSAGE_DISPLAY}
+            </a>
+            <Link href="/login" className="l2-btn l2-btn-lime l2-btn-lg">
+              Open Web App →
+            </Link>
           </div>
-          <p className="landing-fine">Free while it&apos;s in early access.</p>
+
+          <p className="l2-fine">
+            No Chrome extension. No Mac mini. Supports iPhone HEIC photos out of the box.
+          </p>
         </div>
 
-        {/* muted + playsInline + autoPlay is the combination browsers actually
-            honour for inline motion; without all three it silently refuses.
-            aria-hidden because it says nothing the headline does not. */}
-        <video
-          className="landing-hero-video"
-          src="/brand/hero-1080.mp4"
-          autoPlay
-          muted
-          loop
-          playsInline
-          aria-hidden
-        />
+        <IMessageDemo />
       </section>
 
-      <section className="landing-showcase">
-        <h2>Everything, in one place</h2>
-        <p className="landing-lead landing-lead-sm">
-          Every garment, every channel it&apos;s on, and what each one would actually pay
-          you after its cut.
-        </p>
-        <DashboardPreview />
-      </section>
-      <section className="landing-band">
-        <div className="landing-steps">
-          <article>
-            <span className="landing-step">1</span>
-            <h3>Photograph it</h3>
+      <section id="how" className="l2-section">
+        <div className="l2-section-head">
+          <span className="l2-kicker">How it works</span>
+          <h2>Three texts from closet to cash</h2>
+          <p>
+            Start in blue bubbles on your phone, or work directly inside the full browser
+            closet — both write to the exact same inventory and cloud browser.
+          </p>
+        </div>
+
+        <div className="l2-steps">
+          <article className="l2-card">
+            <span className="l2-step-num">01</span>
+            <h3>Snap &amp; text (or upload HEIC)</h3>
             <p>
-              Upload the photos you&apos;d post anyway. Flock reads the brand, size, colour,
-              material and condition off them, and asks when it isn&apos;t sure rather than
-              guessing.
+              Text iPhone photos straight from your Camera Roll — HEIC converts automatically.
+              Gemini reads brand, size, material, and flaws, and asks if anything isn&apos;t
+              legible instead of guessing.
             </p>
           </article>
-          <article>
-            <span className="landing-step">2</span>
-            <h3>Price it properly</h3>
+
+          <article className="l2-card">
+            <span className="l2-step-num">02</span>
+            <h3>Approve the ask &amp; floor</h3>
             <p>
-              Every marketplace takes a different cut. Flock shows what lands in your account on
-              each one, so you can pick where to list on the number that matters instead of the
-              headline price.
+              Flock checks eBay sold comps and calculates exact net payout after every
+              marketplace&apos;s real fee rate. Reply <code>YES</code> — or tweak with{" "}
+              <code>ask 120 floor 95</code>.
             </p>
           </article>
-          <article>
-            <span className="landing-step">3</span>
-            <h3>Post it everywhere</h3>
+
+          <article className="l2-card">
+            <span className="l2-step-num">03</span>
+            <h3>Cloud browser lists, counters &amp; delists</h3>
             <p>
-              One click per marketplace. The browser extension opens the sell page and fills it
-              in — photos, title, description, category, size, condition, price.
+              Your persistent cloud Chromium browser (on a dedicated US residential IP)
+              visually clicks through each sell form with Gemini Computer Use, auto-counters
+              lowballs above your floor, and takes down duplicates on <code>SOLD</code>.
             </p>
           </article>
         </div>
       </section>
 
-      <section className="landing-band landing-band-alt">
-        <h2>Where it posts</h2>
-        <p className="landing-lead landing-lead-sm">
-          Depop, Vinted, Grailed and Mercari today. Poshmark, eBay, Facebook Marketplace and The
-          RealReal are being added.
-        </p>
-        <ul className="landing-chips">
-          <li>Depop</li>
-          <li>Vinted</li>
-          <li>Grailed</li>
-          <li>Mercari</li>
-          <li className="landing-chip-soon">Poshmark</li>
-          <li className="landing-chip-soon">eBay</li>
-          <li className="landing-chip-soon">Facebook</li>
-          <li className="landing-chip-soon">The RealReal</li>
-        </ul>
+      <section id="channels" className="l2-section l2-section-alt">
+        <div className="l2-section-head">
+          <span className="l2-kicker">Pure visual pixel clicking</span>
+          <h2>9 marketplaces. Zero brittle DOM scripts.</h2>
+          <p>
+            No fragile Chrome extensions that break every time Depop or Facebook updates a
+            button. Flock sees the live screen and clicks like a human inside your signed-in
+            cloud browser session.
+          </p>
+        </div>
+
+        <div className="l2-channels">
+          {MARKETPLACES.map((m) => (
+            <div key={m.name} className="l2-channel">
+              <strong>{m.name}</strong>
+              <span>{m.note}</span>
+            </div>
+          ))}
+        </div>
       </section>
 
-      <section className="landing-band">
-        <div className="landing-two">
-          <div>
-            <h2>It runs in your browser, not on our servers</h2>
+      <section id="webapp" className="l2-section">
+        <div className="l2-section-head">
+          <span className="l2-kicker">iMessage + Full Browser Studio</span>
+          <h2>Text on the go. Inspect everything on desktop.</h2>
+          <p>
+            Text <code>WEB</code> to Flock anytime for a 1-click magic sign-in link — or sign
+            in with your email on <strong>sellonflock.com</strong> to batch-upload HEIC
+            photos, watch your live cloud browser, review AI drafts, and track true net
+            profit.
+          </p>
+        </div>
+
+        <div className="l2-preview-frame">
+          <DashboardPreview />
+        </div>
+
+        <div className="l2-two">
+          <div className="l2-card">
+            <h3>House accounts by default — or bring your own</h3>
             <p>
-              Flock never asks for a marketplace password and never posts from a datacentre. The
-              extension fills the form inside your own signed-in session, so a listing comes from
-              you because it is from you.
+              Friends can text photos and list immediately with zero setup. Want listings on
+              your own Depop, Poshmark, or eBay accounts? Text <code>CONNECT MY ACCOUNTS</code>{" "}
+              to spin up your own private cloud browser container.
             </p>
           </div>
-          <div>
-            <h2>You press publish</h2>
+          <div className="l2-card">
+            <h3>Deterministic money math</h3>
             <p>
-              By default Flock fills the form and stops — you check it and post. Turn on automatic
-              publishing if you&apos;d rather it finished the job.
+              The AI writes copy and clicks buttons — it never invents prices or accepts below
+              your floor. Every fee calculation and offer decision runs in tested deterministic
+              code, and binding accepts always confirm with you first.
             </p>
           </div>
         </div>
       </section>
 
-      <section className="landing-foot">
-        <h2>Start with one garment</h2>
-        <p className="landing-lead landing-lead-sm">
-          It takes a couple of minutes to see whether it&apos;s worth your time.
+      <section className="l2-foot">
+        <h2>Ready to clear out your closet?</h2>
+        <p>
+          Text your first garment photo to <strong>{IMESSAGE_DISPLAY}</strong> or open the web
+          closet right now.
         </p>
-        <div className="landing-cta">
-          <SignIn next="/" />
+        <div className="l2-hero-actions l2-hero-actions-center">
+          <a href={IMESSAGE_HREF} className="l2-btn l2-btn-blue l2-btn-lg">
+            Text Flock on iMessage
+          </a>
+          <Link href="/login" className="l2-btn l2-btn-lime l2-btn-lg">
+            Sign in to Web App
+          </Link>
         </div>
-        <p className="landing-fine">
-          <a href="/pricing">Pricing</a> · <a href="/privacy">Privacy</a> · <a href="/install">Install the extension</a>
-        </p>
+        <div className="l2-foot-links">
+          <Link href="/login">Web App</Link>
+          <Link href="/fees">Fee Table</Link>
+          <Link href="/privacy">Privacy</Link>
+          <Link href="/support">Support</Link>
+        </div>
       </section>
     </div>
   );

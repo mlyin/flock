@@ -1,68 +1,32 @@
-import PairExtension from "@/components/PairExtension";
-import PairedDevices from "@/components/PairedDevices";
-import ExtensionSettings from "@/components/ExtensionSettings";
-import ExtensionVersion from "@/components/ExtensionVersion";
-import { EXTENSION_VERSION } from "@/lib/extension";
-import ProbeForm from "@/components/ProbeForm";
-import { supabaseServer } from "@/lib/supabase/server";
+import Link from "next/link";
 
 export const dynamic = "force-dynamic";
 
-export default async function ConnectPage() {
-  const supabase = await supabaseServer();
-  const { data: allTokens } = await supabase
-    .from("extension_tokens")
-    .select("id, label, created_at, last_used_at")
-    .is("revoked_at", null)
-    .order("created_at", { ascending: false });
-
-  // The browser node's own pairing is not a device to revoke from here:
-  // revoking it silently kills the node, and its card in Settings owns its
-  // lifecycle. Hidden by the node's token id, not by label.
-  const { data: node } = await supabase.from("nodes").select("token_id").maybeSingle();
-  const tokens = (allTokens ?? []).filter((t) => t.id !== node?.token_id);
-
+export default function ConnectPage() {
   return (
-    <>
-      <div className="sectionhead">
-        <h2>Browser extension</h2>
-        <p>For Depop and Mercari, which have no listing API</p>
-      </div>
-
-      <div className="notice">
-        <strong>How this works</strong>
-        <p>
-          The extension fills the sell form on Depop or Mercari inside your own browser
-          session, then stops — <strong>you click submit yourself</strong>. Flock never sees
-          your Depop or Mercari password, and nothing posts from our servers. That&apos;s
-          deliberate: a listing that comes from your real browser looks like you, because it is.
-        </p>
-      </div>
-
-      <p>
-        Don&apos;t have the extension yet? <a href="/install">Install it</a> — it&apos;s a
-        one-minute manual install until the Chrome Web Store listing is approved.
+    <div className="prose">
+      <h1>No Chrome extension needed</h1>
+      <p className="prose-lead">
+        Flock has moved off browser extensions. Every marketplace listing, buyer reply, and
+        delist now runs inside your dedicated <strong>Cloud Browser</strong> using Gemini
+        Computer Use visual pixel-clicking behind a static US residential IP.
       </p>
-
-      <ExtensionVersion current={EXTENSION_VERSION} />
-
-      <PairExtension existing={tokens.length} />
-
-      {/* Behaviour settings used to hide in the toolbar popup. They belong
-          here, next to the pairing they depend on. Renders nothing until the
-          extension is actually installed. */}
-      <ExtensionSettings />
-
-      <ProbeForm />
-
-      {tokens.length > 0 && (
-        <>
-          <div className="sectionhead">
-            <h2>Paired devices</h2>
-          </div>
-          <PairedDevices tokens={tokens} />
-        </>
-      )}
-    </>
+      <p>
+        Manage or open your live cloud browser from{" "}
+        <Link href="/settings" className="link">
+          Settings → Your Cloud Browser
+        </Link>
+        , or text <code>CONNECT MY ACCOUNTS</code> to <strong>+1 (929) 364-9402</strong> on
+        iMessage.
+      </p>
+      <div className="l2-hero-actions" style={{ marginTop: 20 }}>
+        <Link href="/settings" className="button">
+          Open Cloud Browser Settings
+        </Link>
+        <a href="sms:+19293649402?&body=hey" className="l2-btn l2-btn-blue">
+          Text Flock on iMessage
+        </a>
+      </div>
+    </div>
   );
 }

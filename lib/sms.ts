@@ -28,6 +28,7 @@ export type SmsCommand =
   | { kind: "decline_offer" }
   | { kind: "mark_sold"; channel?: Channel; price?: number }
   | { kind: "status" }
+  | { kind: "web_login" }
   | { kind: "connect_own" }
   | { kind: "use_house" }
   | { kind: "cancel" }
@@ -100,9 +101,10 @@ export function parseSmsCommand(
 
   if (!text) return { kind: "help" };
 
-  // Explicit help / status / account-mode switches
+  // Explicit help / status / web login / account-mode switches
   if (/^(help|\?|commands|how)$/i.test(lower)) return { kind: "help" };
   if (/^(status|items|listings|active|what'?s live|update)$/i.test(lower)) return { kind: "status" };
+  if (/^(web|login|sign\s*in|dashboard|app|open\s+web|browser)$/i.test(lower)) return { kind: "web_login" };
   if (/^(connect|link|setup|use)\s+(my|own)\s+(accounts?|browser|node)|^personal\s+node$/i.test(lower)) {
     return { kind: "connect_own" };
   }
@@ -354,7 +356,7 @@ export function formatOfferSms(input: {
 
 export function formatHelpSms(): string {
   return [
-    "Text a photo (or photos) of any item to list it across Depop, FB, eBay, Mercari, Vinted & Grailed.",
-    "Commands: YES (list it), ask 90 floor 70, only depop ebay, ACCEPT / COUNTER 75 / PASS, SOLD, STATUS, CONNECT MY ACCOUNTS, CANCEL.",
+    "Text a photo (HEIC or JPEG) of any item to list it across Depop, FB, eBay, Poshmark, Mercari, Vinted & Grailed.",
+    "Commands: YES (list it), ask 90 floor 70, only depop poshmark, ACCEPT / COUNTER 75 / PASS, SOLD, STATUS, WEB (1-click browser closet), CONNECT MY ACCOUNTS, CANCEL.",
   ].join("\n");
 }

@@ -6,8 +6,9 @@ import { standing } from "@/lib/plan";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Flock",
-  description: "Inventory, listings, and what you actually netted.",
+  title: "Flock — Text a photo. Sell it everywhere.",
+  description:
+    "Text a garment photo on iMessage or upload HEIC/JPEG on the web. Gemini identifies, prices, cross-lists across 9 marketplaces via cloud browser, negotiates offers, and auto-delists.",
   manifest: "/manifest.webmanifest",
   icons: {
     icon: [

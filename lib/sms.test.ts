@@ -150,4 +150,10 @@ describe("SMS formatting", () => {
     expect(msg).toContain("nets $52.74 vs $64 floor");
     expect(msg).toContain("COUNTER 68");
   });
+
+  it("parses WEB / LOGIN / DASHBOARD into web_login command", () => {
+    expect(parseSmsCommand("WEB")).toEqual({ kind: "web_login" });
+    expect(parseSmsCommand("login")).toEqual({ kind: "web_login" });
+    expect(parseSmsCommand("open web")).toEqual({ kind: "web_login" });
+  });
 });

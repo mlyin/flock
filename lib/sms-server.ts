@@ -655,6 +655,12 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
     return { immediateReply: reply };
   }
 
+  if (cmd.kind === "web_login") {
+    const reply = await handleWebLogin(contact);
+    await logSms({ userId: contact.user_id, sessionId: activeSession?.id, phone: contact.phone, direction: "outbound", body: reply });
+    return { immediateReply: reply };
+  }
+
   if (cmd.kind === "use_house") {
     const houseUserId = await resolveHouseUserId();
     if (!houseUserId) {
@@ -1159,6 +1165,58 @@ async function processSellerDetails(
   });
 
   await sendAndLogSms(contact.user_id, contact.phone, reply, session.id);
+}
+
+/**
+ * Generate a 1-click first-party magic link straight into the seller's Flock
+ * browser closet (`https://www.sellonflock.com/auth/callback?token_hash=...`).
+ *
+ * Security: friends sharing the house account never receive a login link to the
+ * house owner's admin account — only personal-account contacts or the explicit
+ * house owner phone (`FLOCK_OWNER_PHONE`, or sole contact if unset) get a link.
+ */
+async function handleWebLogin(contact: ContactRow): Promise<string> {
+  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://www.sellonflock.com").replace(/\/$/, "");
+  const admin = supabaseAdmin();
+
+  const houseUserId = await resolveHouseUserId();
+  const isHouseContact = Boolean(contact.use_house_node && houseUserId && contact.user_id === houseUserId);
+
+  if (isHouseContact) {
+    const ownerPhone = normalizePhone(process.env.FLOCK_OWNER_PHONE);
+    let allowedOwner = Boolean(ownerPhone && ownerPhone === contact.phone);
+    if (!ownerPhone) {
+      // Single-owner bootstrap fallback: permit if this phone is the only contact on the house account.
+      const { count } = await admin
+        .from("sms_contacts")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", contact.user_id);
+      allowedOwner = (count ?? 0) <= 1;
+    }
+    if (!allowedOwner) {
+      return `Open the web app at ${siteUrl}/login with your email — or text CONNECT MY ACCOUNTS first to get your own private Flock closet & browser.`;
+    }
+  }
+
+  const { data: userRes, error: userErr } = await admin.auth.admin.getUserById(contact.user_id);
+  const email = userRes?.user?.email;
+  if (userErr || !email) {
+    return `Open the Flock web app anytime at ${siteUrl}/login.`;
+  }
+
+  const { data: linkData, error: linkErr } = await admin.auth.admin.generateLink({
+    type: "magiclink",
+    email,
+    options: { redirectTo: `${siteUrl}/auth/callback?next=/` },
+  });
+
+  const hashedToken = linkData?.properties?.hashed_token;
+  if (linkErr || !hashedToken) {
+    return `Couldn't mint a 1-click link right now — sign in with ${email} at ${siteUrl}/login.`;
+  }
+
+  const magicUrl = `${siteUrl}/auth/callback?token_hash=${encodeURIComponent(hashedToken)}&type=magiclink&next=/`;
+  return `Open your Flock browser closet (1-click sign-in, valid once):\n${magicUrl}`;
 }
 
 async function handleOfferResponse(

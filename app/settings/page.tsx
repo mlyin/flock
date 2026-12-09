@@ -1,6 +1,5 @@
 import Link from "next/link";
 import AddressBook from "@/components/AddressBook";
-import BillingCard from "@/components/BillingCard";
 import ListingDefaultsForm from "@/components/ListingDefaultsForm";
 import { getCalendarFeeds, getListingDefaults } from "@/app/actions";
 import CalendarFeed from "@/components/CalendarFeed";
@@ -33,71 +32,73 @@ export default async function SettingsPage() {
     <>
       <div className="pagehead">
         <h1>Settings</h1>
-        <p>Addresses, the browser extension, and the fee table every net figure rests on.</p>
+        <p>iMessage blue-bubble intake, your Gemini pixel-clicking cloud browser, and reseller defaults.</p>
       </div>
 
-      {where && <BillingCard planLabel={where.plan.label} paid={where.plan.monthly > 0} />}
-
-      {/* The always-on browser (docs/NODES.md). Above the extension link
-          because, for a seller who has one, it replaces the laptop as the
-          place fills happen. */}
       <div className="sectionhead">
-        <h2>Your Flock browser</h2>
-        <p>A browser Flock runs for you, signed in to your marketplaces, that fills forms while your laptop is shut</p>
+        <h2>iMessage Blue Bubbles</h2>
+        <p>Text photos from your iPhone (HEIC supported) to list, negotiate, and delist without opening a laptop</p>
+      </div>
+      <div className="imsg-settings-card">
+        <div>
+          <span className="empty-studio-tag empty-studio-tag-blue">Active · Sendblue iMessage</span>
+          <strong>+1 (929) 364-9402</strong>
+          <p>
+            Commands: <code>YES</code> (list everywhere) · <code>ASK 95 FLOOR 75</code> ·{" "}
+            <code>ONLY DEPOP POSHMARK</code> · <code>SOLD $85</code> · <code>STATUS</code> ·{" "}
+            <code>WEB</code> (1-click login) · <code>CONNECT MY ACCOUNTS</code>
+          </p>
+        </div>
+        <a href="sms:+19293649402?&body=STATUS" className="l2-btn l2-btn-blue">
+          Open in Messages
+        </a>
+      </div>
+
+      <div className="sectionhead">
+        <h2>Your Cloud Browser</h2>
+        <p>Persistent Chromium behind a dedicated US residential IP — Gemini Computer Use clicks through all 9 marketplaces visually</p>
       </div>
       <NodeCard node={node} eligibility={eligibility} />
 
-      {/* Fees and the extension used to be top-level nav items. They're
-          reference and one-time setup, so they live here now. */}
       <div className="settingslinks">
-        <Link href="/connect" className="settingslink">
-          <strong>Browser extension</strong>
-          <span>Pair Chrome so Flock can fill marketplace forms for you</span>
-        </Link>
-        <Link href="/import" className="settingslink">
-          <strong>Bring your closet in</strong>
-          <span>Read what you already have live on Depop and adopt it</span>
-        </Link>
         <a href="/api/export" className="settingslink">
-          <strong>Export everything (CSV)</strong>
+          <strong>Export closet (CSV)</strong>
           <span>Every garment, listing and sale — fee-adjusted, for bookkeeping</span>
         </a>
         <Link href="/fees" className="settingslink">
           <strong>Fee table</strong>
           <span>
-            What each channel takes.{" "}
+            What each marketplace actually keeps.{" "}
             {unverified.length === 0
-              ? "Every rate read off the marketplace's own fee page"
+              ? "Every rate verified directly"
               : `${unverified.length} of ${CHANNELS.length} rates still unverified`}
           </span>
         </Link>
       </div>
+
       <div className="sectionhead">
         <h2>Standing listing text</h2>
-        <p>Written once, added to every listing you draft</p>
+        <p>Written once, appended to every listing Gemini drafts</p>
       </div>
       <ListingDefaultsForm defaults={listingDefaults} />
 
-
       <div className="sectionhead">
         <h2>Calendar</h2>
-        <p>Subscribe your Mac or phone to the deadlines that cost money if you miss them</p>
+        <p>Subscribe your Mac or iPhone to shipping and offer deadlines</p>
       </div>
       <CalendarFeed feeds={calendarFeeds} />
 
       <div className="sectionhead">
         <h2>Ship-from addresses</h2>
-        <p>Every marketplace asks for one — store them here</p>
+        <p>Stored once for marketplaces that ask for your origin ZIP or city</p>
       </div>
-
       <AddressBook addresses={(data ?? []) as AddressRow[]} />
-    
+
       <div className="sectionhead">
         <h2>Your account</h2>
         <p>Leaving, and taking your data with you</p>
       </div>
       <DeleteAccount hasSubscription={Boolean(where?.plan && where.plan.id !== "lamb")} />
-
     </>
   );
 }
