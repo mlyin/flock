@@ -2,6 +2,7 @@ import { supabaseAdmin } from "@/lib/supabase/server";
 import { notify } from "@/lib/push";
 import { CHANNELS, type Channel } from "@/lib/fees";
 import { CORS, json, unauthorized, verifyToken } from "@/lib/exttoken";
+import { processIncomingMessagesForSms } from "@/lib/sms-server";
 
 export const dynamic = "force-dynamic";
 
@@ -187,10 +188,15 @@ async function notifyNewMessages(userId: string): Promise<number> {
     });
   }
 
+  // Run deterministic offer negotiation + SMS escalation for SMS-owned items
+  // before stamping notified_at so each fresh incoming message is evaluated once.
+  const freshIds = fresh.map((m) => m.id as string);
+  await processIncomingMessagesForSms(userId, freshIds).catch(() => {});
+
   await admin
     .from("messages")
     .update({ notified_at: new Date().toISOString() })
-    .in("id", fresh.map((m) => m.id));
+    .in("id", freshIds);
 
   return byThread.size;
 }

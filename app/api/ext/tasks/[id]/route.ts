@@ -1,0 +1,180 @@
+import { supabaseAdmin } from "@/lib/supabase/server";
+import { CORS, json, unauthorized, verifyTokenDetailed } from "@/lib/exttoken";
+import { summarise } from "@/lib/comps";
+import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
+import { notifySmsCompsReady } from "@/lib/sms-server";
+import { sendSms } from "@/lib/twilio";
+
+export const dynamic = "force-dynamic";
+
+export function OPTIONS() {
+  return new Response(null, { status: 204, headers: CORS });
+}
+
+/**
+ * Node reports completion of one non-fill task (`comps`, `reply`, `delist`,
+ * `sync_inbox`). Scoped by hand to who.userId like every /api/ext route.
+ */
+export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  const who = await verifyTokenDetailed(request.headers.get("authorization"));
+  if (!who) return unauthorized();
+
+  const { id } = await params;
+  const body = (await request.json().catch(() => null)) as {
+    ok?: boolean;
+    status?: "done" | "needs_seller" | "failed";
+    result?: Record<string, unknown>;
+    error?: string;
+  } | null;
+
+  if (!body || typeof body.ok !== "boolean") {
+    return json({ error: "ok (boolean) is required." }, 400);
+  }
+
+  const admin = supabaseAdmin();
+  const { data: task } = await admin
+    .from("node_tasks")
+    .select("id, kind, channel, item_id, listing_id, message_id, payload, status")
+    .eq("id", id)
+    .eq("user_id", who.userId)
+    .maybeSingle();
+
+  if (!task) return json({ error: "Not found." }, 404);
+  if (task.status === "done" || task.status === "cancelled") {
+    return json({ ok: true, status: task.status });
+  }
+
+  const nextStatus: "done" | "needs_seller" | "failed" =
+    body.status && ["done", "needs_seller", "failed"].includes(body.status)
+      ? body.status
+      : body.ok
+        ? "done"
+        : "failed";
+
+  const errorText = typeof body.error === "string" ? body.error.slice(0, 500) : null;
+  const now = new Date().toISOString();
+
+  const { error: upErr } = await admin
+    .from("node_tasks")
+    .update({
+      status: nextStatus,
+      result: body.result ?? null,
+      error: errorText,
+      finished_at: now,
+    })
+    .eq("id", id)
+    .eq("user_id", who.userId);
+
+  if (upErr) return json({ error: upErr.message }, 500);
+
+  // Side effects per task kind (all best-effort after task state is recorded).
+  try {
+    if (task.kind === "comps" && nextStatus === "done" && task.item_id) {
+      const rawComps = Array.isArray(body.result?.comps) ? body.result!.comps : [];
+      const prices = rawComps
+        .map((c) => {
+          if (typeof c === "number") return c;
+          if (c && typeof c === "object" && "price" in c) return Number((c as { price: unknown }).price);
+          return NaN;
+        })
+        .filter((n) => Number.isFinite(n) && n > 0);
+
+      const stats = summarise(prices);
+      if (stats) {
+        const payload = (task.payload ?? {}) as { query?: string };
+        await admin
+          .from("items")
+          .update({
+            comps: {
+              ...stats,
+              query: payload.query ?? null,
+              reportedTotal:
+                typeof body.result?.reportedTotal === "number" ? body.result.reportedTotal : null,
+            },
+            comps_at: now,
+          })
+          .eq("id", task.item_id)
+          .eq("user_id", who.userId);
+
+        await notifySmsCompsReady(who.userId, task.item_id as string, stats);
+      }
+    }
+
+    if (task.kind === "reply" && task.message_id) {
+      const payload = (task.payload ?? {}) as { replyText?: string; threadId?: string; buyerHandle?: string };
+      if (nextStatus === "done") {
+        await admin
+          .from("messages")
+          .update({ responded_at: now })
+          .eq("id", task.message_id)
+          .eq("user_id", who.userId);
+
+        if (payload.replyText && task.channel) {
+          await admin.from("messages").insert({
+            user_id: who.userId,
+            channel: task.channel,
+            external_id: `reply-${id}`,
+            thread_id: payload.threadId ?? null,
+            sender: "me",
+            buyer_handle: payload.buyerHandle ?? null,
+            body: payload.replyText,
+            kind: "message",
+            direction: "outgoing",
+            item_id: task.item_id ?? null,
+            received_at: now,
+            read_at: now,
+          });
+        }
+      } else if (nextStatus === "needs_seller" && task.item_id) {
+        const { data: item } = await admin
+          .from("items")
+          .select("title, sms_seller_phone")
+          .eq("id", task.item_id)
+          .eq("user_id", who.userId)
+          .maybeSingle();
+        if (item?.sms_seller_phone) {
+          const ch = (task.channel as Channel) ?? "depop";
+          await sendSms(
+            item.sms_seller_phone as string,
+            `Couldn't auto-send reply on ${CHANNEL_LABEL[ch]} for ${item.title}${errorText ? ` (${errorText})` : ""}. Suggested reply: "${(payload.replyText ?? "").slice(0, 180)}"`
+          );
+        }
+      }
+    }
+
+    if (task.kind === "delist" && task.listing_id) {
+      if (nextStatus === "done") {
+        await admin
+          .from("delist_tasks")
+          .update({ state: "gone", resolved_at: now })
+          .eq("listing_id", task.listing_id)
+          .eq("user_id", who.userId);
+        await admin
+          .from("listings")
+          .update({ status: "ended" })
+          .eq("id", task.listing_id)
+          .eq("user_id", who.userId);
+      } else if (nextStatus === "needs_seller" && task.item_id) {
+        const { data: item } = await admin
+          .from("items")
+          .select("title, sms_seller_phone")
+          .eq("id", task.item_id)
+          .eq("user_id", who.userId)
+          .maybeSingle();
+        const payload = (task.payload ?? {}) as { url?: string };
+        if (item?.sms_seller_phone) {
+          const ch = (task.channel as Channel) ?? "depop";
+          const link = payload.url ? ` ${payload.url}` : "";
+          await sendSms(
+            item.sms_seller_phone as string,
+            `Heads up: please take down ${item.title} on ${CHANNEL_LABEL[ch]} so it doesn't double-sell.${link}`
+          );
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("[flock/tasks] post-update hook failed:", err);
+  }
+
+  return json({ ok: true, status: nextStatus });
+}

@@ -1,6 +1,7 @@
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { CORS, json, unauthorized, verifyToken } from "@/lib/exttoken";
 import { closeOpenJobsForListing } from "@/lib/nodes-server";
+import { notifySmsListingPublished } from "@/lib/sms-server";
 
 export const dynamic = "force-dynamic";
 
@@ -159,6 +160,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       .eq("id", listing.item_id)
       .eq("user_id", userId);
   }
+
+  await notifySmsListingPublished(userId, id, url);
 
   return json({ ok: true });
 }

@@ -1,6 +1,7 @@
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { CORS, json, unauthorized, verifyTokenDetailed } from "@/lib/exttoken";
 import { classifyOutcome, type FillResult } from "@/lib/nodes";
+import { notifySmsJobOutcome } from "@/lib/sms-server";
 import type { Channel } from "@/lib/fees";
 
 export const dynamic = "force-dynamic";
@@ -133,6 +134,14 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     .eq("id", id)
     .eq("user_id", who.userId);
   if (error) return json({ error: error.message }, 500);
+
+  await notifySmsJobOutcome({
+    userId: who.userId,
+    listingId: job.listing_id as string,
+    channel: job.channel as Channel,
+    status,
+    detail: result.error,
+  });
 
   return json({ ok: true, status });
 }

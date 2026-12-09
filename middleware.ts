@@ -30,7 +30,7 @@ export async function middleware(request: NextRequest) {
   const path = request.nextUrl.pathname;
   // These routes verify their own bearer token/signature. A browser session is
   // unrelated to their authorization and must not delay them.
-  const independent = ["/api/ext", "/api/stripe", "/api/calendar", "/auth"].some((root) => atPath(path, root));
+  const independent = ["/api/ext", "/api/stripe", "/api/calendar", "/api/sms", "/auth"].some((root) => atPath(path, root));
   const asset = path === "/sw.js" || path === "/manifest.webmanifest" || atPath(path, "/brand") || atPath(path, "/icons") || atPath(path, "/channels");
   if (independent || asset) return NextResponse.next({ request });
 

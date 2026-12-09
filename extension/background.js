@@ -949,10 +949,23 @@ async function runQueuedJobs() {
     for (const job of jobs) {
       await runOneJob(job);
     }
+
+    // Run one non-fill node task (sold comps, buyer reply, delist, inbox sync)
+    // under the exact same single-tab lock so a node never opens overlapping tabs.
+    let tasks = [];
+    try {
+      tasks = (await api("/api/ext/tasks"))?.tasks ?? [];
+    } catch (taskErr) {
+      console.warn("[flock] task poll failed:", taskErr.message);
+    }
+    for (const task of tasks) {
+      await runOneNodeTask(task);
+    }
+
     await chrome.storage.local.set({
       lastJobsAt: Date.now(),
       lastJobsError: null,
-      lastJobsCount: jobs.length,
+      lastJobsCount: jobs.length + tasks.length,
     });
   } finally {
     jobsInFlight = false;
@@ -1027,6 +1040,91 @@ async function runOneJob(job) {
 
   await reportJob(job.id, report);
   await chrome.storage.local.remove("activeJob");
+}
+
+async function reportNodeTask(taskId, report) {
+  try {
+    await api(`/api/ext/tasks/${taskId}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(report),
+    });
+  } catch (error) {
+    console.warn("[flock] node task result not delivered:", error.message);
+  }
+}
+
+async function runOneNodeTask(task) {
+  try {
+    if (task.kind === "comps") {
+      const url = task.payload?.url;
+      const result = await readSoldComps(url);
+      await reportNodeTask(task.id, { ok: true, status: "done", result });
+      return;
+    }
+
+    if (task.kind === "sync_inbox") {
+      const result = await syncDepopMessages();
+      await reportNodeTask(task.id, { ok: true, status: "done", result });
+      return;
+    }
+
+    if (task.kind === "reply") {
+      const threadUrl = task.payload?.threadUrl;
+      const replyText = task.payload?.replyText;
+      if (task.channel === "depop" && threadUrl && replyText) {
+        const tab = await chrome.tabs.create({ url: threadUrl, active: false });
+        try {
+          await whenLoaded(tab.id).catch(() => {});
+          await new Promise((r) => setTimeout(r, 2500));
+          await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["reply-depop.js"] });
+          const res = await chrome.tabs.sendMessage(tab.id, { type: "depop-send-reply", text: replyText });
+          if (res?.ok) {
+            await chrome.tabs.remove(tab.id).catch(() => {});
+            await reportNodeTask(task.id, { ok: true, status: "done", result: { sent: true } });
+          } else {
+            // Keep the tab open so the operator/seller can click Send in the node screen.
+            await reportNodeTask(task.id, {
+              ok: false,
+              status: res?.status === "failed" ? "failed" : "needs_seller",
+              error: res?.error ?? "Couldn't confirm Depop reply send.",
+            });
+          }
+          return;
+        } catch (err) {
+          await reportNodeTask(task.id, { ok: false, status: "needs_seller", error: err.message });
+          return;
+        }
+      }
+
+      await reportNodeTask(task.id, {
+        ok: false,
+        status: "needs_seller",
+        error: `Auto-reply composer isn't verified for ${task.channel ?? "this channel"} yet.`,
+      });
+      return;
+    }
+
+    if (task.kind === "delist") {
+      // Never blindly click unverified destructive buttons. Open the listing URL
+      // inside the node's tab strip and hand off cleanly as needs_seller so the
+      // seller gets an SMS alert with the direct link.
+      const url = task.payload?.url;
+      if (url && /^https:\/\//.test(url)) {
+        await chrome.tabs.create({ url, active: false }).catch(() => {});
+      }
+      await reportNodeTask(task.id, {
+        ok: false,
+        status: "needs_seller",
+        error: "Opened listing tab on the browser node for confirmation before delisting.",
+      });
+      return;
+    }
+
+    await reportNodeTask(task.id, { ok: false, status: "failed", error: `Unknown task kind: ${task.kind}` });
+  } catch (error) {
+    await reportNodeTask(task.id, { ok: false, status: "failed", error: error.message });
+  }
 }
 
 /* --------------------------------------------------------------------------

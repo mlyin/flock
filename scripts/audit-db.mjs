@@ -159,6 +159,26 @@ if (!nodeTables[0].nodes || !nodeTables[0].jobs) {
     "select id from public.fill_jobs where user_id = $1 limit 1", [seller]);
 }
 
+const { rows: smsTables } = await client.query(
+  `select to_regclass('public.sms_contacts') is not null as contacts,
+          to_regclass('public.node_tasks') is not null as tasks`
+);
+if (!smsTables[0].contacts || !smsTables[0].tasks) {
+  notes.push("sms_contacts / node_tasks not migrated yet — SMS/node-task checks skipped");
+  console.log("  --   sms_contacts / node_tasks not migrated yet; skipped");
+} else {
+  await asSeller(seller, "seller cannot designate a house node", "denied",
+    "update public.nodes set is_house = true where user_id = $1 returning 1", [seller]);
+  await asSeller(seller, "seller cannot claim node tasks", "denied",
+    "select * from public.claim_node_tasks($1, null, 1)", [seller]);
+  await asSeller(seller, "seller cannot insert fake node tasks", "denied",
+    "insert into public.node_tasks (user_id, kind) values ($1, 'comps') returning 1", [seller]);
+  await asSeller(seller, "seller reads their own node tasks", "permitted",
+    "select id from public.node_tasks where user_id = $1 limit 1", [seller]);
+  await asSeller(seller, "seller reads their own sms contacts", "permitted",
+    "select id from public.sms_contacts where user_id = $1 limit 1", [seller]);
+}
+
 console.log("\nOrdinary inventory still works");
 await asSeller(seller, "seller reads their own items", "permitted",
   "select id from public.items where user_id = $1 limit 1", [seller]);
