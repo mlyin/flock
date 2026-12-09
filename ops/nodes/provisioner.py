@@ -87,7 +87,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._provision()
         match = re.match(r"^/nodes/([a-z0-9]{4,32})/restart$", self.path)
         if match:
-            return self._docker(["restart", f"node-{match.group(1)}"])
+            slug = match.group(1)
+            return self._docker(
+                ["restart", f"node-{slug}"],
+                then=lambda: subprocess.run(
+                    ["systemctl", "restart", f"flock-pixel-worker@{slug}"], check=False
+                ),
+            )
         self._send(404, {"error": "no such route"})
 
     def do_DELETE(self):
@@ -97,6 +103,7 @@ class Handler(BaseHTTPRequestHandler):
         if not match:
             return self._send(404, {"error": "no such route"})
         slug = match.group(1)
+        subprocess.run(["systemctl", "disable", "--now", f"flock-pixel-worker@{slug}"], check=False)
         self._docker(["rm", "-f", f"node-{slug}"], then=lambda: self._retire_route(slug))
 
     # -- work ---------------------------------------------------------------

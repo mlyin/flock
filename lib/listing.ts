@@ -1,4 +1,4 @@
-import Anthropic from "@anthropic-ai/sdk";
+import { GEMINI_CAREFUL_MODEL, geminiConfigured, generateGeminiJson } from "./ai";
 import type { Channel } from "./fees";
 
 /**
@@ -175,8 +175,8 @@ export async function draftListings(item: ListingItem): Promise<{
   model: string;
   usage: { input: number; output: number };
 }> {
-  if (!process.env.ANTHROPIC_API_KEY) {
-    throw new Error("ANTHROPIC_API_KEY isn't set.");
+  if (!geminiConfigured()) {
+    throw new Error("GEMINI_API_KEY isn't set.");
   }
 
   const facts = [
@@ -193,22 +193,18 @@ export async function draftListings(item: ListingItem): Promise<{
     .filter(Boolean)
     .join("\n");
 
-  const response = await new Anthropic().messages.create({
-    model: "claude-opus-5",
-    max_tokens: 8000,
+  const out = await generateGeminiJson<ListingDraft>({
+    model: GEMINI_CAREFUL_MODEL,
     system: SYSTEM,
-    output_config: { effort: "medium", format: { type: "json_schema", schema: SCHEMA } },
-    messages: [{ role: "user", content: `${facts}\n\nWrite the listings.` }],
+    parts: [{ text: `${facts}\n\nWrite the listings.` }],
+    schema: SCHEMA as unknown as Record<string, unknown>,
+    maxOutputTokens: 4096,
+    temperature: 0.3,
   });
 
-  if (response.stop_reason === "refusal") throw new Error("The model declined to write this listing.");
-
-  const text = response.content.find((b) => b.type === "text");
-  if (!text || text.type !== "text") throw new Error(`No copy came back (stop_reason: ${response.stop_reason}).`);
-
   return {
-    draft: JSON.parse(text.text) as ListingDraft,
-    model: response.model,
-    usage: { input: response.usage.input_tokens, output: response.usage.output_tokens },
+    draft: out.data,
+    model: out.model,
+    usage: out.usage,
   };
 }

@@ -87,7 +87,7 @@ export default function PrivacyPage() {
         </li>
         <li>
           <strong>Model output.</strong> When you use photo identification, the photos are sent
-          to Anthropic&apos;s API to be read, and the structured result is stored against the
+          to Google&apos;s Gemini API to be read, and the structured result is stored against the
           item so you can see what was inferred and correct it.
         </li>
       </ul>

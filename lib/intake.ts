@@ -172,20 +172,20 @@ export async function identifyAndDraft(photoIds: string[]): Promise<IdentifyOutc
     // {"type":"authentication_error",...}}` — which tells a seller nothing and
     // reads like the app is broken. It almost always means one thing: the
     // server this is running on has no key. Say that, and where to put one.
-    if (/authentication_error|401|invalid x-api-key|API key is invalid/i.test(message)) {
+    if (/authentication_error|401|403|API_KEY_INVALID|invalid api key|API key is invalid|GEMINI_API_KEY/i.test(message)) {
       return {
         ok: false,
         error:
-          "This server has no valid Anthropic API key. Locally, set ANTHROPIC_API_KEY in .env.local and restart the dev server — Next only reads it at boot. On sellonflock.com, add it in Vercel under Settings → Environment Variables and redeploy.",
+          "This server has no valid Gemini API key. Locally, set GEMINI_API_KEY in .env.local and restart the dev server — Next only reads it at boot. On sellonflock.com, add it in Vercel under Settings → Environment Variables and redeploy.",
       };
     }
 
-    if (/rate_limit|429/i.test(message)) {
-      return { ok: false, error: "Rate limited by the model. Wait a moment and try again." };
+    if (/rate_limit|429|RESOURCE_EXHAUSTED/i.test(message)) {
+      return { ok: false, error: "Rate limited by Gemini. Wait a moment and try again." };
     }
 
     if (/credit|billing|quota/i.test(message)) {
-      return { ok: false, error: "The Anthropic account is out of credit, or its spend limit is reached." };
+      return { ok: false, error: "The Gemini API account is out of quota or billing needs attention." };
     }
 
     return { ok: false, error: message };

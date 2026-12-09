@@ -1,5 +1,4 @@
-import Anthropic from "@anthropic-ai/sdk";
-import { MODEL_FAST } from "./inference";
+import { GEMINI_FAST_MODEL, generateGeminiJson } from "./ai";
 import { CHANNEL_LABEL } from "./fees";
 import type { ScoredOffer } from "./offers";
 import type { Verdict } from "./negotiate";
@@ -72,18 +71,14 @@ export async function draftReply(
     .filter(Boolean)
     .join("\n");
 
-  const response = await new Anthropic().messages.create({
-    model: MODEL_FAST,
-    max_tokens: 400,
+  const out = await generateGeminiJson<{ reply: string }>({
+    model: GEMINI_FAST_MODEL,
     system: SYSTEM,
-    output_config: { format: { type: "json_schema", schema: SCHEMA } },
-    messages: [{ role: "user", content: `${context}\n\nYour move: ${move}.\n\nWrite the reply.` }],
+    parts: [{ text: `${context}\n\nYour move: ${move}.\n\nWrite the reply.` }],
+    schema: SCHEMA as unknown as Record<string, unknown>,
+    maxOutputTokens: 400,
+    temperature: 0.3,
   });
 
-  if (response.stop_reason === "refusal") throw new Error("The model declined to write this reply.");
-
-  const text = response.content.find((b) => b.type === "text");
-  if (!text || text.type !== "text") throw new Error("No reply came back.");
-
-  return { reply: (JSON.parse(text.text) as { reply: string }).reply, model: response.model };
+  return { reply: out.data.reply, model: out.model };
 }

@@ -1,12 +1,11 @@
-import Anthropic from "@anthropic-ai/sdk";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { supabaseAdmin } from "./supabase/server";
+import { GEMINI_FAST_MODEL, geminiConfigured, generateGeminiJson } from "./ai";
 import {
   CATEGORIES,
   CONDITIONS,
   DEPARTMENTS,
   identifyGarment,
-  MODEL_FAST,
   type GarmentPhoto,
 } from "./inference";
 import { draftListings, type ListingDraft } from "./listing";
@@ -15,7 +14,6 @@ import { applyDefaults, parseDefaults } from "./defaults";
 import {
   CHANNEL_LABEL,
   computeFees,
-  FILLABLE,
   isConsignment,
   projectedNet,
   type Channel,
@@ -310,7 +308,7 @@ async function extractSellerCorrections(
 }> {
   const prices = extractPrices(sellerText);
 
-  if (!process.env.ANTHROPIC_API_KEY) {
+  if (!geminiConfigured()) {
     return {
       notes: sellerText,
       askPrice: prices.ask,
@@ -359,30 +357,7 @@ async function extractSellerCorrections(
   } as const;
 
   try {
-    const res = await new Anthropic().messages.create({
-      model: MODEL_FAST,
-      max_tokens: 600,
-      system:
-        "Extract ONLY facts explicitly stated in the seller's text message to update a resale garment listing. Leave every unmentioned field empty or 0. Never guess or invent facts.",
-      output_config: { format: { type: "json_schema", schema } },
-      messages: [
-        {
-          role: "user",
-          content: [
-            `Current item: ${item.title} | brand: ${item.brand ?? "unknown"} | size: ${item.size ?? "unknown"} | condition: ${item.condition}`,
-            questions.length ? `Questions asked: ${questions.join(" ; ")}` : null,
-            `Seller replied: "${sellerText}"`,
-          ]
-            .filter(Boolean)
-            .join("\n"),
-        },
-      ],
-    });
-    const block = res.content.find((b) => b.type === "text");
-    if (!block || block.type !== "text") {
-      return { notes: sellerText, askPrice: prices.ask, floorPrice: prices.floor };
-    }
-    const parsed = JSON.parse(block.text) as {
+    const out = await generateGeminiJson<{
       brand: string;
       size: string;
       condition: string;
@@ -395,7 +370,26 @@ async function extractSellerCorrections(
       notes: string;
       askPrice: number;
       floorPrice: number;
-    };
+    }>({
+      model: GEMINI_FAST_MODEL,
+      system:
+        "Extract ONLY facts explicitly stated in the seller's text message to update a resale garment listing. Leave every unmentioned field empty or 0. Never guess or invent facts.",
+      parts: [
+        {
+          text: [
+            `Current item: ${item.title} | brand: ${item.brand ?? "unknown"} | size: ${item.size ?? "unknown"} | condition: ${item.condition}`,
+            questions.length ? `Questions asked: ${questions.join(" ; ")}` : null,
+            `Seller replied: "${sellerText}"`,
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        },
+      ],
+      schema: schema as unknown as Record<string, unknown>,
+      maxOutputTokens: 600,
+      temperature: 0.1,
+    });
+    const parsed = out.data;
     return {
       brand: parsed.brand.trim() || undefined,
       size: parsed.size.trim() || undefined,
@@ -444,7 +438,7 @@ async function draftAndQueueChannels(
   askPrice: number
 ): Promise<{ queued: Channel[]; skipped: Channel[]; hasNode: boolean }> {
   const admin = supabaseAdmin();
-  const targetChannels = channels.filter((c) => FILLABLE.includes(c) && !isConsignment(c));
+  const targetChannels = channels.filter((c) => !isConsignment(c));
   const finalChannels = targetChannels.length > 0 ? targetChannels : DEFAULT_SMS_CHANNELS;
 
   let draft: ListingDraft | null = null;
@@ -1204,7 +1198,7 @@ async function handleOfferResponse(
         ? `I could do $${counterAt.toFixed(0)} if that works for you.`
         : "Thanks for the offer, going to pass at that price.";
 
-  if (scored && process.env.ANTHROPIC_API_KEY) {
+  if (scored && geminiConfigured()) {
     try {
       const drafted = await draftReply(scored, syntheticVerdict);
       replyText = drafted.reply;
@@ -1674,7 +1668,7 @@ async function tryAnswerBuyerQuestion(
   item: ItemRow,
   buyerText: string
 ): Promise<{ canAnswer: boolean; reply: string | null }> {
-  if (!process.env.ANTHROPIC_API_KEY || !buyerText.trim()) {
+  if (!geminiConfigured() || !buyerText.trim()) {
     return { canAnswer: false, reply: null };
   }
 
@@ -1710,19 +1704,16 @@ async function tryAnswerBuyerQuestion(
   ].join("\n");
 
   try {
-    const res = await new Anthropic().messages.create({
-      model: MODEL_FAST,
-      max_tokens: 300,
+    const out = await generateGeminiJson<{ canAnswer: boolean; reply: string }>({
+      model: GEMINI_FAST_MODEL,
       system:
         "You answer buyer questions on a clothing resale marketplace using ONLY facts explicitly present in the item record. Never invent measurements, provenance, smoke/pet status, or condition claims. If anything asked is not in the record, set canAnswer to false.",
-      output_config: { format: { type: "json_schema", schema } },
-      messages: [
-        { role: "user", content: `${facts}\n\nBuyer message: "${buyerText.slice(0, 400)}"` },
-      ],
+      parts: [{ text: `${facts}\n\nBuyer message: "${buyerText.slice(0, 400)}"` }],
+      schema: schema as unknown as Record<string, unknown>,
+      maxOutputTokens: 300,
+      temperature: 0.1,
     });
-    const block = res.content.find((b) => b.type === "text");
-    if (!block || block.type !== "text") return { canAnswer: false, reply: null };
-    const parsed = JSON.parse(block.text) as { canAnswer: boolean; reply: string };
+    const parsed = out.data;
     return {
       canAnswer: Boolean(parsed.canAnswer && parsed.reply.trim()),
       reply: parsed.reply.trim() || null,
@@ -1791,7 +1782,7 @@ export async function processIncomingMessagesForSms(
       // loop the seller in via SMS so binding sales never happen silently.
       if (autoNegotiate && verdict.move === "counter" && verdict.counterAt != null) {
         let replyText = `I can do $${verdict.counterAt.toFixed(0)} if that works for you.`;
-        if (process.env.ANTHROPIC_API_KEY) {
+        if (geminiConfigured()) {
           try {
             const drafted = await draftReply(scored, verdict);
             replyText = drafted.reply;

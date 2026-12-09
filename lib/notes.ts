@@ -1,5 +1,4 @@
-import Anthropic from "@anthropic-ai/sdk";
-import { MODEL_FAST } from "./inference";
+import { GEMINI_FAST_MODEL, generateGeminiJson } from "./ai";
 
 /**
  * Tidy the seller's own words. Never add to them.
@@ -88,27 +87,22 @@ export async function tidyNotes(input: {
     .filter(Boolean)
     .join("\n");
 
-  const response = await new Anthropic().messages.create({
-    model: MODEL_FAST,
-    max_tokens: 1500,
+  const out = await generateGeminiJson<TidiedNotes>({
+    model: GEMINI_FAST_MODEL,
     system: SYSTEM,
-    output_config: { format: { type: "json_schema", schema: SCHEMA } },
-    messages: [
+    parts: [
       {
-        role: "user",
-        content: `${facts ? `For reference only, do not write from these:\n${facts}\n\n` : ""}${raw}\n\nCopy-edit the seller's words.`,
+        text: `${facts ? `For reference only, do not write from these:\n${facts}\n\n` : ""}${raw}\n\nCopy-edit the seller's words.`,
       },
     ],
+    schema: SCHEMA as unknown as Record<string, unknown>,
+    maxOutputTokens: 1500,
+    temperature: 0.1,
   });
 
-  if (response.stop_reason === "refusal") throw new Error("The model declined to edit these notes.");
-
-  const text = response.content.find((b) => b.type === "text");
-  if (!text || text.type !== "text") throw new Error("Nothing came back from the edit.");
-
-  const parsed = JSON.parse(text.text) as TidiedNotes;
+  const parsed = out.data;
   return {
     result: { notes: parsed.notes ?? "", flaws: Array.isArray(parsed.flaws) ? parsed.flaws : [] },
-    model: response.model,
+    model: out.model,
   };
 }

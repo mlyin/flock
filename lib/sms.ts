@@ -1,4 +1,4 @@
-import { CHANNEL_LABEL, FILLABLE, isConsignment, projectedNet, type Channel } from "./fees";
+import { CHANNEL_LABEL, CHANNELS, isConsignment, projectedNet, type Channel } from "./fees";
 import { priceFromComps, trustworthy, type CompStats } from "./comps";
 import type { FillJobStatus } from "./nodes";
 
@@ -8,8 +8,16 @@ import type { FillJobStatus } from "./nodes";
  * to unit-test.
  */
 
-/** Default cross-list channels for SMS intake (all fillable non-consignment channels). */
-export const DEFAULT_SMS_CHANNELS: Channel[] = FILLABLE.filter((c) => !isConsignment(c));
+/** Default cross-list channels for SMS intake (driven by the Gemini pixel-clicking worker). */
+export const DEFAULT_SMS_CHANNELS: Channel[] = [
+  "depop",
+  "facebook",
+  "ebay",
+  "poshmark",
+  "mercari",
+  "vinted",
+  "grailed",
+];
 
 export type SmsCommand =
   | { kind: "confirm"; ask?: number; floor?: number }
@@ -137,9 +145,9 @@ export function parseSmsCommand(
     };
   }
 
-  // Channel selection ("only depop and ebay", "channels depop, fb", "skip mercari")
+  // Channel selection ("only depop and ebay", "channels depop, fb, poshmark", "skip mercari")
   if (/^(only|channels?|list on|post on)\b/i.test(lower)) {
-    const picked = extractChannels(text).filter((c) => FILLABLE.includes(c) && !isConsignment(c));
+    const picked = extractChannels(text).filter((c) => CHANNELS.includes(c) && !isConsignment(c));
     if (picked.length > 0) return { kind: "set_channels", channels: picked };
   }
   if (/^(skip|no|without|drop)\s+/i.test(lower)) {

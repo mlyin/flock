@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# One browser node: a Chromium container with a persistent profile, the Flock
-# extension loaded from a path that never moves, and a web screen (Selkies)
-# behind a password. Called by provisioner.py; runnable by hand.
+# One browser node: a Chromium container with a persistent profile, loopback-only
+# CDP for the Gemini Computer Use pixel-clicking worker (zero DOM scripts), and a
+# web screen (Selkies) behind a password. Called by provisioner.py; runnable by hand.
 #
 #   new-node.sh SLUG [TZ] [PROXY|-] [TOKEN|-] [API_BASE]
 #
@@ -10,12 +10,6 @@
 # are set. Prints, as its LAST line, one JSON object:
 #   {"url","host","port","password"}
 # Everything else goes to stderr.
-#
-# Why Chromium and not Chrome: Google removed --load-extension from
-# Chrome-branded builds in 137. Chromium keeps it, and the extension id of an
-# unpacked extension is derived from its absolute path — so the copy lives at
-# /config/flock-extension inside the container and is never moved (the Mac
-# mini runbook §3.3 has the silent failure that follows if it is).
 set -euo pipefail
 # Everything this script creates holds a live session or a pairing token.
 umask 077
@@ -34,10 +28,6 @@ routes=${FLOCK_NODES_ROUTES:-/etc/caddy/routes}
 
 [[ "$slug" =~ ^[a-z0-9]{4,32}$ ]] || { echo "bad slug: $slug" >&2; exit 2; }
 [[ "$token" = "-" || "$token" =~ ^[A-Z0-9-]{10,64}$ ]] || { echo "bad token" >&2; exit 2; }
-[ -d "$base/extension" ] || {
-  echo "no extension build at $base/extension — run 'npm run pack:ext' and rsync dist/extension/ there" >&2
-  exit 2
-}
 
 # One provision at a time. Port allocation below is read-then-bind, and two
 # concurrent provisions would otherwise pick the same port and the loser
@@ -49,24 +39,21 @@ flock 9
 [ -e "$base/$slug" ] && { echo "node $slug already exists" >&2; exit 3; }
 
 mkdir -p "$base/$slug/config"
-cp -r "$base/extension" "$base/$slug/config/flock-extension"
 
-# Zero-click pairing: background.js adopts this on first start if unpaired.
-if [ "$token" != "-" ]; then
-  printf '{"apiBase":"%s","token":"%s"}\n' "$api_base" "$token" \
-    > "$base/$slug/config/flock-extension/node.json"
-fi
-
-# Next port. nodes.txt is the ledger, one line per node ever created, so
-# ports are never reused while a retired node's profile is still on disk.
+# Next port pair: Selkies web screen on 31000+, loopback-only CDP on port+1000
+# for the Gemini Computer Use pixel-clicking worker (no DOM extension loaded).
 port=$(( 31000 + $( [ -f "$base/nodes.txt" ] && wc -l < "$base/nodes.txt" || echo 0 ) ))
 if command -v ss >/dev/null; then
   while ss -ltn "sport = :$port" 2>/dev/null | grep -q LISTEN; do port=$((port + 1)); done
 fi
+cdp_port=$((port + 1000))
+if command -v ss >/dev/null; then
+  while ss -ltn "sport = :$cdp_port" 2>/dev/null | grep -q LISTEN; do cdp_port=$((cdp_port + 1)); done
+fi
 
 password=$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-20)
 
-flags="--load-extension=/config/flock-extension --profile-directory=Default --no-first-run --no-default-browser-check about:blank"
+flags="--remote-debugging-port=9222 --remote-debugging-address=0.0.0.0 --window-size=1440,900 --profile-directory=Default --no-first-run --no-default-browser-check about:blank"
 if [ "$proxy" != "-" ]; then
   # A residential exit for this seller. Flock and Supabase traffic bypasses
   # it so the metered address only carries marketplace traffic. Chromium
@@ -75,9 +62,16 @@ if [ "$proxy" != "-" ]; then
   flags="$flags --proxy-server=http://$proxy --proxy-bypass-list=*.sellonflock.com;*.supabase.co;127.0.0.1"
 fi
 
-# The container runs as uid 1000 (PUID) and must read the profile; nobody
-# else on the host needs to. The docker daemon, as root, bind-mounts fine.
-chown -R 1000:1000 "$base/$slug"
+# Per-node env for flock-pixel-worker@<slug>.service (root-only).
+if [ "$token" != "-" ]; then
+  printf 'FLOCK_API_BASE=%s\nFLOCK_NODE_TOKEN=%s\nCDP_URL=http://127.0.0.1:%s\n' \
+    "$api_base" "$token" "$cdp_port" > "$base/$slug/worker.env"
+  chmod 600 "$base/$slug/worker.env"
+fi
+
+# The container runs as uid 1000 (PUID) and must read the profile; worker.env
+# stays root:root 600 for flock-pixel-worker@<slug>.service.
+chown -R 1000:1000 "$base/$slug/config"
 chmod 700 "$base/$slug"
 
 # The image should already be present (host-setup.sh pulls it), so this is a
@@ -123,7 +117,12 @@ docker run -d --name "node-$slug" --restart unless-stopped \
   -v "$base/$slug/config:/config" \
   -v "$base/$slug/policies:/etc/chromium/policies/managed:ro" \
   -p "127.0.0.1:$port:3000" \
+  -p "127.0.0.1:$cdp_port:9222" \
   "$image" >/dev/null
+
+if [ "$token" != "-" ] && systemctl list-unit-files flock-pixel-worker@.service >/dev/null 2>&1; then
+  systemctl enable --now "flock-pixel-worker@$slug" >&2 || echo "pixel worker start failed; check journalctl" >&2
+fi
 
 printf 'handle /n/%s/* {\n\treverse_proxy 127.0.0.1:%s\n}\n' "$slug" "$port" > "$routes/$slug.caddy"
 chmod 644 "$routes/$slug.caddy"

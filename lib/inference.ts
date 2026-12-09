@@ -1,7 +1,12 @@
-import Anthropic from "@anthropic-ai/sdk";
-import fs from "node:fs/promises";
+import type { Part } from "@google/genai";
 import path from "node:path";
 import sharp from "sharp";
+import {
+  GEMINI_CAREFUL_MODEL,
+  GEMINI_FAST_MODEL,
+  geminiConfigured,
+  generateGeminiJson,
+} from "./ai";
 
 /**
  * Photo → structured garment record.
@@ -26,19 +31,8 @@ import sharp from "sharp";
  * model at full resolution. Easy items cost a fraction; hard ones cost what
  * they always did.
  */
-export const MODEL_FAST = process.env.FLOCK_FAST_MODEL || "claude-haiku-4-5-20251001";
-export const MODEL_CAREFUL = process.env.FLOCK_CAREFUL_MODEL || "claude-opus-5";
-
-/**
- * `effort` is a Claude 5 option. Haiku 4.5 rejects the whole request with
- * 400 "This model does not support the effort parameter" — which surfaced to
- * the seller as a wall of JSON on a photo that was perfectly readable.
- *
- * Structured output (`format`) IS supported on both, verified against the
- * live API: Haiku returned schema-valid JSON for a garment with no effort
- * parameter set. So only the effort hint is conditional, not the schema.
- */
-const SUPPORTS_EFFORT = /-(opus|sonnet)-5/;
+export const MODEL_FAST = GEMINI_FAST_MODEL;
+export const MODEL_CAREFUL = GEMINI_CAREFUL_MODEL;
 
 /** Kept as the historical export; callers that just want a label use this. */
 export const MODEL = MODEL_CAREFUL;
@@ -303,75 +297,55 @@ function needsCarefulRead(x: Extraction): string | null {
 }
 
 async function readOnce(
-  client: Anthropic,
   photos: GarmentPhoto[],
   model: string,
   maxEdge: number
 ): Promise<InferenceResult> {
-  const content: Anthropic.ContentBlockParam[] = [];
+  const parts: Part[] = [];
   for (const photo of photos) {
-    content.push({ type: "text", text: `Photo: ${photo.name}` });
-    content.push({
-      type: "image",
-      source: { type: "base64", media_type: "image/jpeg", data: await encode(photo, maxEdge) },
+    parts.push({ text: `Photo: ${photo.name}` });
+    parts.push({
+      inlineData: { mimeType: "image/jpeg", data: await encode(photo, maxEdge) },
     });
   }
-  content.push({
-    type: "text",
+  parts.push({
     text: "Identify this garment. Leave fields empty rather than guessing, and turn every uncertainty into a question.",
   });
 
-  const response = await client.messages.create({
+  const out = await generateGeminiJson<Extraction>({
     model,
-    max_tokens: 8000,
-    // The system prompt and schema are byte-identical on every call and are
-    // most of the non-image input. Caching them means only the photos are
-    // charged at full rate after the first read.
-    system: [{ type: "text", text: SYSTEM, cache_control: { type: "ephemeral" } }],
-    output_config: {
-      // `medium` is deliberate where it applies: extraction is not
-      // reasoning-heavy and this runs on every garment.
-      ...(SUPPORTS_EFFORT.test(model) ? { effort: "medium" as const } : {}),
-      format: { type: "json_schema", schema: SCHEMA },
-    },
-    messages: [{ role: "user", content }],
+    system: SYSTEM,
+    parts,
+    schema: SCHEMA as unknown as Record<string, unknown>,
+    maxOutputTokens: 4096,
+    temperature: 0.1,
   });
 
-  if (response.stop_reason === "refusal") {
-    throw new Error("The model declined to describe these photos.");
-  }
-
-  const text = response.content.find((b) => b.type === "text");
-  if (!text || text.type !== "text") {
-    throw new Error(`No text came back (stop_reason: ${response.stop_reason}).`);
-  }
-
   return {
-    extraction: JSON.parse(text.text) as Extraction,
-    model: response.model,
-    raw: text.text,
-    usage: { input: response.usage.input_tokens, output: response.usage.output_tokens },
+    extraction: out.data,
+    model: out.model,
+    raw: out.raw,
+    usage: out.usage,
   };
 }
 
 /**
  * Read a garment from its photos, cheaply when that's enough.
  *
- * Pass one is a small model on smaller images. If it comes back confident about
+ * Pass one is Gemini Flash on smaller images. If it comes back confident about
  * brand, size and condition, that's the answer. If it doesn't, the same photos
- * go to the big model at full resolution — the case where the extra cost buys
- * something, rather than paying it on every jumper photographed on a bed.
+ * go to the stronger Gemini model at full resolution — the case where the extra
+ * cost buys something, rather than paying it on every jumper photographed on a bed.
  */
 export async function identifyGarment(photos: GarmentPhoto[]): Promise<InferenceResult> {
-  if (!process.env.ANTHROPIC_API_KEY) {
+  if (!geminiConfigured()) {
     throw new Error(
-      "ANTHROPIC_API_KEY isn't set. Put it in .env.local at the project root and restart the dev server."
+      "GEMINI_API_KEY isn't set. Put it in .env.local at the project root and restart the dev server."
     );
   }
   if (photos.length === 0) throw new Error("No photos to look at.");
 
-  const client = new Anthropic();
-  const fast = await readOnce(client, photos, MODEL_FAST, EDGE_FAST);
+  const fast = await readOnce(photos, MODEL_FAST, EDGE_FAST);
 
   // FLOCK_INFERENCE_TIER=fast pins everything to the cheap model, however
   // unsure it is. Worth having as a switch rather than a code change: it caps
@@ -383,7 +357,7 @@ export async function identifyGarment(photos: GarmentPhoto[]): Promise<Inference
   const reason = needsCarefulRead(fast.extraction);
   if (!reason) return fast;
 
-  const careful = await readOnce(client, photos, MODEL_CAREFUL, EDGE_CAREFUL);
+  const careful = await readOnce(photos, MODEL_CAREFUL, EDGE_CAREFUL);
   return {
     ...careful,
     // Both reads are billed, so report both — a token count that hides half

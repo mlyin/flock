@@ -1,5 +1,6 @@
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { CORS, json, unauthorized, verifyTokenDetailed } from "@/lib/exttoken";
+import { CHANNELS, isConsignment } from "@/lib/fees";
 import { AUTO_SUBMIT_CHANNELS, HUMAN_PUBLISH_CHANNELS } from "@/lib/nodes";
 
 export const dynamic = "force-dynamic";
@@ -50,12 +51,19 @@ export async function GET(request: Request) {
   // lib/nodes.ts — and written by the claim itself, in the same statement,
   // so the evidence of what the node was told cannot disagree with what it
   // was told.
+  // In pixel-clicking mode (Gemini Computer Use driving a real headed Chromium),
+  // any non-consignment marketplace can auto-submit when node.auto_submit is on.
+  const autoChannels =
+    process.env.FLOCK_PIXEL_MODE === "on"
+      ? CHANNELS.filter((c) => !isConsignment(c))
+      : AUTO_SUBMIT_CHANNELS.filter((c) => !HUMAN_PUBLISH_CHANNELS.includes(c));
+
   const { data, error } = await admin.rpc("claim_fill_jobs", {
     p_user: who.userId,
     p_node: node.id,
     p_limit: PER_POLL,
     p_auto_submit: Boolean(node.auto_submit),
-    p_auto_channels: AUTO_SUBMIT_CHANNELS.filter((c) => !HUMAN_PUBLISH_CHANNELS.includes(c)),
+    p_auto_channels: autoChannels,
   });
   if (error) return json({ error: error.message }, 500);
 

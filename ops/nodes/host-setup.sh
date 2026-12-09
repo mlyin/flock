@@ -43,6 +43,33 @@ install -m 0755 "$here/refresh-extension.sh" "$base/refresh-extension.sh"
 install -m 0755 "$here/provisioner.py" "$base/provisioner.py"
 chmod 750 "$base"
 
+# Install Node 22 + the Gemini Computer Use pixel-clicking worker.
+if ! command -v node >/dev/null 2>&1; then
+  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+  apt-get install -y nodejs
+fi
+rm -rf "$base/pixel-worker"
+cp -r "$here/pixel-worker" "$base/pixel-worker"
+(cd "$base/pixel-worker" && npm install --omit=dev)
+
+cat > /etc/systemd/system/flock-pixel-worker@.service <<'PUNIT'
+[Unit]
+Description=Flock Gemini pixel-clicking worker (%i)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/flock-nodes.env
+EnvironmentFile=/srv/flock-nodes/%i/worker.env
+WorkingDirectory=/srv/flock-nodes/pixel-worker
+ExecStart=/usr/bin/node /srv/flock-nodes/pixel-worker/worker.mjs
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+PUNIT
+
 # Pull the image now, outside any provision: a first `docker run` that has to
 # fetch a few hundred megabytes is what turns a two-minute provision timeout
 # in the app into an orphaned container.
@@ -73,33 +100,25 @@ systemctl daemon-reload
 systemctl enable --now flock-provisioner
 systemctl restart flock-provisioner
 
-# Nightly, host time. 03:55 copies the current extension build into every
-# node; 04:00 restarts them, which is what makes Chromium load it and re-arms
-# the extension's alarms from outside (nothing inside a service worker can
-# bring a lost alarm back). A restart does NOT update the container image;
-# that is a `docker rm` and a fresh `docker run`, done by hand when you mean
-# it. The backup is the only copy of ten live marketplace sessions; keep
-# three, and copy one off-host.
+# Nightly, host time. 04:00 restarts every node cleanly; 04:20 backs up each
+# node's persistent browser profile (including `house`). Keep three copies and
+# copy one off-host.
 cat > /etc/cron.d/flock-nodes <<CRON
-55 3 * * * root FLOCK_NODES_BASE=$base $base/refresh-extension.sh >/dev/null 2>&1
 0 4 * * * root docker ps --filter name=node- --format '{{.Names}}' | xargs -r -n1 docker restart >/dev/null 2>&1
-20 4 * * * root for d in $base/n*/; do s=\$(basename "\$d"); tar czf "/srv/backups/\$s-\$(date +\\%F).tgz" -C "\$d" config 2>/dev/null; ls -1t /srv/backups/\$s-*.tgz 2>/dev/null | tail -n +4 | xargs -r rm; done
+20 4 * * * root for d in $base/*/; do [ -d "\$d/config" ] || continue; s=\$(basename "\$d"); tar czf "/srv/backups/\$s-\$(date +\\%F).tgz" -C "\$d" config 2>/dev/null; ls -1t /srv/backups/\$s-*.tgz 2>/dev/null | tail -n +4 | xargs -r rm; done
 CRON
 
 cat <<DONE
 
 Node host ready at https://$host
 
-Put these in Vercel (Settings → Environment Variables) and in .env.local:
-  NODE_PROVISION_URL=https://$host
-  NODE_PROVISION_SECRET=$(grep NODE_PROVISION_SECRET /etc/flock-nodes.env | cut -d= -f2)
+1. Add GEMINI_API_KEY to /etc/flock-nodes.env so pixel workers can run Gemini Computer Use:
+   echo 'GEMINI_API_KEY=YOUR_KEY' >> /etc/flock-nodes.env
 
-Then copy the extension build to $base/extension (rsync with a trailing slash:
-scp -r nests a second copy inside the first on the next deploy):
-  npm run pack:ext && rsync -a --delete dist/extension/ root@$host:$base/extension/
-Existing nodes pick a new build up at the 04:00 restart, or now with:
-  $base/refresh-extension.sh && docker ps --filter name=node- -q | xargs -r docker restart
+2. Put these in Vercel (Settings → Environment Variables) and in .env.local:
+   NODE_PROVISION_URL=https://$host
+   NODE_PROVISION_SECRET=$(grep NODE_PROVISION_SECRET /etc/flock-nodes.env | cut -d= -f2)
 
-First node, by hand, to prove the host:
-  $base/new-node.sh test1 America/Los_Angeles - - https://www.sellonflock.com
+3. First node, by hand, to prove the host:
+   $base/new-node.sh test1 America/New_York - - https://www.sellonflock.com
 DONE
