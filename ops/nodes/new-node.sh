@@ -125,7 +125,7 @@ if [ "$token" != "-" ] && systemctl list-unit-files flock-pixel-worker@.service 
   systemctl enable --now "flock-pixel-worker@$slug" >&2 || echo "pixel worker start failed; check journalctl" >&2
 fi
 
-printf 'handle /n/%s/* {\n\treverse_proxy 127.0.0.1:%s\n}\n' "$slug" "$port" > "$routes/$slug.caddy"
+printf 'redir /n/%s /n/%s/ permanent\nhandle /n/%s/* {\n\treverse_proxy 127.0.0.1:%s\n}\n' "$slug" "$slug" "$slug" "$port" > "$routes/$slug.caddy"
 chmod 644 "$routes/$slug.caddy"
 systemctl reload caddy >&2 || echo "caddy reload failed; run it by hand" >&2
 
