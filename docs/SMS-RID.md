@@ -27,9 +27,10 @@ Text a photo of an item to your Twilio number -> Flock identifies it with **Gemi
    ```
    Add `GEMINI_API_KEY=...` to `/etc/flock-nodes.env` on the VPS so every `flock-pixel-worker@<slug>` service can call Gemini Computer Use.
 4. **Set Vercel env vars** and deploy `main`:
-   - `GEMINI_API_KEY` (plus optional `GEMINI_FAST_MODEL`, `GEMINI_CAREFUL_MODEL`, `GEMINI_COMPUTER_USE_MODEL`)
+   - `GEMINI_API_KEY` (plus optional `GEMINI_FAST_MODEL`, `GEMINI_CAREFUL_MODEL`, `GEMINI_COMPUTER_USE_MODEL`, `GEMINI_COMPUTER_USE_THINKING`)
    - `FLOCK_PIXEL_MODE=on`
-   - `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`
+   - **Sendblue iMessage (blue bubbles — recommended):** `SENDBLUE_API_KEY_ID`, `SENDBLUE_API_SECRET_KEY`, `SENDBLUE_FROM_NUMBER`, optional `SENDBLUE_WEBHOOK_SECRET` (point Sendblue receive webhook to `https://www.sellonflock.com/api/sms/sendblue`)
+   - **Twilio SMS/MMS fallback:** `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`
    - `CHANNEL_TOKEN_KEY` (32-byte base64)
    - `NODE_PROVISION_URL`, `NODE_PROVISION_SECRET`
    - `FLOCK_HOUSE_USER_ID`, `FLOCK_DEFAULT_NODE_PROXY` (`host:port`, IP-whitelisted), `SMS_ALLOWED_PHONES`
