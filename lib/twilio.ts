@@ -190,11 +190,23 @@ export function twilioConfigured(): boolean {
   );
 }
 
-/** Send an outbound SMS via Twilio's REST API. Never throws — returns { ok, sid, error }. */
+/**
+ * Send an outbound message — prefers Sendblue iMessage (blue bubbles) whenever
+ * SENDBLUE_API_KEY_ID + SENDBLUE_API_SECRET_KEY are set, otherwise uses Twilio
+ * SMS REST API. Never throws — returns { ok, sid, error }.
+ */
 export async function sendSms(
   to: string,
   body: string
 ): Promise<{ ok: true; sid: string } | { ok: false; error: string }> {
+  if (
+    (process.env.SENDBLUE_API_KEY_ID ?? "").trim() &&
+    (process.env.SENDBLUE_API_SECRET_KEY ?? "").trim()
+  ) {
+    const { sendSendblueMessage } = await import("./sendblue");
+    return sendSendblueMessage(to, body);
+  }
+
   const sid = process.env.TWILIO_ACCOUNT_SID;
   const token = process.env.TWILIO_AUTH_TOKEN;
   const from = process.env.TWILIO_FROM_NUMBER;
