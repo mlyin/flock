@@ -38,13 +38,13 @@ import {
 } from "./sms";
 import {
   downloadTwilioMedia,
-  extensionForMedia,
   isImageMedia,
   isPhoneAllowed,
   normalizePhone,
   sendSms,
   type InboundTwilioSms,
 } from "./twilio";
+import { normalizeImageUpload } from "./heic";
 
 /**
  * Server-side Rid.me-style SMS/MMS orchestrator.
@@ -846,13 +846,17 @@ async function processMediaIntake(
 
   try {
     for (const m of media.slice(0, 8)) {
-      const { data, contentType } = await downloadTwilioMedia(m.url);
-      const ext = extensionForMedia(contentType || m.contentType);
+      const downloaded = await downloadTwilioMedia(m.url);
+      const { data, contentType, ext } = await normalizeImageUpload(
+        downloaded.data,
+        downloaded.contentType || m.contentType,
+        m.url
+      );
       const filename = `${randomUUID()}${ext}`;
       const storagePath = inboxKey(contact.user_id, filename);
 
       const { error: upErr } = await admin.storage.from(BUCKET).upload(storagePath, data, {
-        contentType: contentType || m.contentType,
+        contentType,
         upsert: false,
       });
       if (upErr) throw new Error(`Photo upload failed: ${upErr.message}`);

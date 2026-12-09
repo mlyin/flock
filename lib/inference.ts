@@ -1,6 +1,7 @@
 import type { Part } from "@google/genai";
 import path from "node:path";
 import sharp from "sharp";
+import { isHeicImage, normalizeImageUpload } from "./heic";
 import {
   GEMINI_CAREFUL_MODEL,
   GEMINI_FAST_MODEL,
@@ -244,18 +245,17 @@ export class UnsupportedPhotoError extends Error {}
 
 async function encode(image: GarmentPhoto, maxEdge: number) {
   const ext = path.extname(image.name).toLowerCase();
-  if (ext === ".heic" || ext === ".heif") {
-    throw new UnsupportedPhotoError(
-      `${image.name} is HEIC. Set your phone camera to "Most Compatible" (JPEG), or convert it first.`
-    );
-  }
-  if (ext && !MEDIA[ext]) {
+  let sourceBytes = image.data;
+  if (isHeicImage(image.data, undefined, image.name)) {
+    const converted = await normalizeImageUpload(image.data, "image/heic", image.name);
+    sourceBytes = converted.data;
+  } else if (ext && !MEDIA[ext]) {
     throw new UnsupportedPhotoError(`${image.name} isn't an image type the model reads (${ext}).`);
   }
 
   // Resize before encoding: keeps us inside the request size limit and stops a
   // 12-megapixel phone photo costing more tokens than the answer is worth.
-  const buffer = await sharp(image.data)
+  const buffer = await sharp(sourceBytes)
     .rotate() // honour EXIF orientation — phone photos are frequently sideways otherwise
     .resize(maxEdge, maxEdge, { fit: "inside", withoutEnlargement: true })
     .jpeg({ quality: 85 })

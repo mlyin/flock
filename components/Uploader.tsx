@@ -12,6 +12,17 @@ const EXT: Record<string, string> = {
   "image/avif": "avif",
 };
 
+function isHeicFile(file: File): boolean {
+  const mime = (file.type || "").toLowerCase();
+  const name = file.name.toLowerCase();
+  return (
+    mime === "image/heic" ||
+    mime === "image/heif" ||
+    name.endsWith(".heic") ||
+    name.endsWith(".heif")
+  );
+}
+
 export default function Uploader({ userId }: { userId: string }) {
   const input = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
@@ -34,13 +45,27 @@ export default function Uploader({ userId }: { userId: string }) {
     setProgress({ done: 0, total: files.length });
 
     for (const file of Array.from(files)) {
+      if (isHeicFile(file)) {
+        const form = new FormData();
+        form.append("file", file);
+        const res = await fetch("/api/photos/upload", { method: "POST", body: form });
+        const body = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          photoId?: string;
+          error?: string;
+        };
+        if (!res.ok || !body.ok) {
+          problems.push(`${file.name}: ${body.error ?? "HEIC upload failed."}`);
+        } else if (body.photoId) {
+          uploaded.push(body.photoId);
+        }
+        setProgress((p) => ({ ...p, done: p.done + 1 }));
+        continue;
+      }
+
       const ext = EXT[file.type];
       if (!ext) {
-        problems.push(
-          file.name.toLowerCase().endsWith(".heic")
-            ? `${file.name} is HEIC — set your camera to "Most Compatible" to shoot JPEG.`
-            : `${file.name} isn't a supported image type.`
-        );
+        problems.push(`${file.name} isn't a supported image type.`);
         setProgress((p) => ({ ...p, done: p.done + 1 }));
         continue;
       }
@@ -136,7 +161,7 @@ export default function Uploader({ userId }: { userId: string }) {
         <input
           ref={input}
           type="file"
-          accept="image/jpeg,image/png,image/webp,image/avif"
+          accept="image/jpeg,image/png,image/webp,image/avif,image/heic,image/heif,.heic,.heif"
           multiple
           hidden
           onChange={(event) => event.target.files?.length && upload(event.target.files)}
