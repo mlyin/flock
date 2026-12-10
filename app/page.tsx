@@ -2,12 +2,26 @@ import Link from "next/link";
 import Landing from "@/components/Landing";
 import { currentUser } from "@/lib/supabase/server";
 import ChannelActions from "@/components/ChannelActions";
+import ClosetAnalytics from "@/components/ClosetAnalytics";
 import Filters from "@/components/Filters";
 import ChannelViewToggle from "@/components/ChannelViewToggle";
-import { CHANNEL_LABEL, unverifiedChannels } from "@/lib/fees";
+import { CHANNEL_LABEL } from "@/lib/fees";
 import ChannelIcon from "@/components/ChannelIcon";
 import { usd, usdShort, pct } from "@/lib/money";
-import { bestProjection, getItems, openDelistTasks, priceDrift, shelfAge, syncHealth, signPhotos, summarize } from "@/lib/data";
+import {
+  AGING_DAYS,
+  bestProjection,
+  filterAndSortItems,
+  getItems,
+  isStaleItem,
+  isUnlistedItem,
+  openDelistTasks,
+  priceDrift,
+  shelfAge,
+  syncHealth,
+  signPhotos,
+  summarize,
+} from "@/lib/data";
 import DelistQueue from "@/components/DelistQueue";
 import PriceDrift from "@/components/PriceDrift";
 import SaleQuestions from "@/components/SaleQuestions";
@@ -21,7 +35,13 @@ import VaultPanel from "@/components/VaultPanel";
 
 export const dynamic = "force-dynamic";
 
-const AGING_DAYS = 45;
+function badgeMeta(status: string, reviewState: string, aging: boolean) {
+  if (aging) return { cls: "badge badge-aging", symbol: "!", label: "stale" };
+  if (reviewState === "unreviewed") return { cls: "badge badge-draft", symbol: "◌", label: "unreviewed" };
+  if (status === "listed") return { cls: "badge badge-listed", symbol: "●", label: "listed" };
+  if (status === "sold") return { cls: "badge badge-sold", symbol: "✓", label: "sold" };
+  return { cls: `badge badge-${status}`, symbol: "○", label: status };
+}
 
 export default async function Inventory({
   searchParams,
@@ -38,11 +58,13 @@ export default async function Inventory({
     status: typeof sp.status === "string" ? sp.status : "all",
     channel: typeof sp.channel === "string" ? sp.channel : "all",
     sort: typeof sp.sort === "string" ? sp.sort : "sku",
+    q: typeof sp.q === "string" ? sp.q : "",
   };
 
+  // Single Postgres round-trip; filter & sort in pure memory via lib/inventory.ts.
   const all = await getItems();
   const summary = summarize(all);
-  const items = await getItems(params);
+  const items = filterAndSortItems(all, params);
 
   // One signing call for the whole page rather than one per row.
   const heroes = new Map(
@@ -114,32 +136,24 @@ export default async function Inventory({
 
   // What actually needs a human, surfaced instead of buried in a status column.
   const unreviewed = all.filter((i) => i.review_state === "unreviewed").length;
-  const unlisted = all.filter(
-    (i) => i.review_state !== "unreviewed" && i.listings.length === 0 && i.status !== "sold"
-  ).length;
-  const stale = all.filter((i) => {
-    const shelf = shelfAge(i);
-    return i.status === "listed" && shelf !== null && shelf.days >= AGING_DAYS;
-  }).length;
+  const unlisted = all.filter((i) => isUnlistedItem(i)).length;
+  const stale = all.filter((i) => isStaleItem(i)).length;
 
   const todo = [
     unreviewed && { href: "/?status=unreviewed", n: unreviewed, label: "to review", tone: "act" },
-    unlisted && { href: "/?status=draft", n: unlisted, label: "not listed anywhere", tone: "act" },
-    stale && { href: `/?status=listed`, n: stale, label: `sitting over ${AGING_DAYS} days`, tone: "warn" },
+    unlisted && { href: "/?status=unlisted", n: unlisted, label: "not listed anywhere", tone: "act" },
+    stale && { href: "/?status=stale", n: stale, label: `sitting over ${AGING_DAYS} days`, tone: "warn" },
   ].filter(Boolean) as { href: string; n: number; label: string; tone: string }[];
 
   // Above everything, including the heading. A listing still up for something
   // that sold is the only thing on this page that gets worse while you read it.
-  const delist = await openDelistTasks();
-  const saleQuestions = await getSaleCandidates();
-  // Below the delist queue on purpose: a wrong price costs margin, a listing
-  // that should be down costs a cancellation.
-  const drifts = await priceDrift();
-  const unverifiedRates = unverifiedChannels();
-  const health = await syncHealth();
-  // Jobs outlive a node (a retired browser leaves its rows), so read them
-  // whenever the seller has ever had one rather than only while it is usable.
-  const fillJobs = node ? await openFillJobs() : [];
+  const [delist, saleQuestions, drifts, health, fillJobs] = await Promise.all([
+    openDelistTasks(),
+    getSaleCandidates(),
+    priceDrift(),
+    syncHealth(),
+    node ? openFillJobs() : Promise.resolve([]),
+  ]);
 
   return (
     <>
@@ -190,9 +204,7 @@ export default async function Inventory({
       {/* Above the queues: a queue you can't see because nothing is syncing is
           worse than an empty one. */}
       <SyncHealth health={health} />
-      {/* What the node filled, what it left for a person, and what failed.
-          Sits under sync health and above the delist queue: it is work in
-          flight, not a listing that is wrong right now. */}
+      {/* What the node filled, what it left for a person, and what failed. */}
       <PendingFills jobs={fillJobs} node={node} />
       <SaleQuestions candidates={saleQuestions} />
       <DelistQueue tasks={delist} />
@@ -207,7 +219,7 @@ export default async function Inventory({
       </div>
 
       {todo.length > 0 && (
-        <div className="todo">
+        <div className="todo" aria-label="Items needing attention">
           {todo.map((t) => (
             <Link key={t.label} href={t.href} className={`todochip todochip-${t.tone}`}>
               <b>{t.n}</b> {t.label}
@@ -216,15 +228,23 @@ export default async function Inventory({
         </div>
       )}
 
-      {/* Three numbers, not five. Gross, fees and cost live as subtext. */}
+      {/* Four calm analytical KPIs (within 3-5 standard): realized profit, live projected net, fees paid, sell-through. */}
       <div className="tiles">
         <div className="tile tile-hero">
-          <span className="tile-label">Profit</span>
+          <span className="tile-label">Realized profit</span>
           <div className={`tile-value ${summary.profit >= 0 ? "tile-value-pos" : "tile-value-neg"}`}>
             {usd(summary.profit)}
           </div>
           <div className="tile-sub">
             {usd(summary.netProceeds)} net less {usdShort(summary.costOfGoodsSold)} cost
+          </div>
+        </div>
+        <div className="tile">
+          <span className="tile-label">Live value (est. net)</span>
+          <div className="tile-value">{usdShort(summary.potentialLiveNet)}</div>
+          <div className="tile-sub">
+            {summary.liveCount} live · {summary.potentialLiveProfit >= 0 ? "+" : ""}
+            {usdShort(summary.potentialLiveProfit)} est. profit
           </div>
         </div>
         <div className="tile">
@@ -242,191 +262,167 @@ export default async function Inventory({
         </div>
       </div>
 
-      <details className="disclose">
-        <summary>Take rate by channel</summary>
-        <div className="channels">
-          {summary.byChannel.map((c) => (
-            <div key={c.channel} className="channelcard">
-              <div className="channelcard-head">
-                <span className="channelcard-name">{CHANNEL_LABEL[c.channel]}</span>
-                <span className="channelcard-net">{usdShort(c.net)}</span>
-              </div>
-              <div className="takebar">
-                <i style={{ width: `${Math.min(100, Math.round(c.takeRate * 100 * 3))}%` }} />
-              </div>
-              <div className="channelcard-meta">
-                <span>{c.sold} sold · {c.live} live</span>
-                <span>{c.gross > 0 ? `${pct(c.takeRate)} take` : "—"}</span>
-              </div>
-            </div>
-          ))}
-        </div>
-        <p className="prose-fine">
-          Take rate is what the platform actually kept, not what it advertises.{" "}
-          {unverifiedRates.length > 0 && (
-            <>
-              {unverifiedRates.length} of these {unverifiedRates.length === 1 ? "rate is" : "rates are"}{" "}
-              unverified —{" "}
-            </>
-          )}
-          see <Link href="/fees" className="link">the fee table</Link>.
-        </p>
-      </details>
+      <ClosetAnalytics summary={summary} />
 
       <div className="filterbar">
-        <Filters params={params} />
+        <Filters params={params} matchCount={items.length} totalCount={all.length} />
         <ChannelViewToggle />
       </div>
 
       {/* Seven columns on a laptop, stacked cards on a phone. Same markup. */}
       <BulkController hasNode={hasNode}>
-      <div className="tablewrap">
-        <table className="grid grid-lean">
-          <thead>
-            <tr>
-              <th style={{ width: 28 }} />
-              <th style={{ width: 64 }} />
-              <th>Item</th>
-              <th>Channels</th>
-              <th className="num">Ask</th>
-              <th className="num">Net</th>
-              <th className="num">Age</th>
-              <th>Status</th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.map((item) => {
-              const shelf = shelfAge(item);
-              const aging = item.status === "listed" && shelf !== null && shelf.days >= AGING_DAYS;
-              const projection = item.sale ? null : bestProjection(item);
-              const net = item.sale ? item.sale.net : projection?.net ?? null;
-              const profit = item.sale ? item.sale.profit : net === null ? null : net - item.cost_basis;
-              const hero = heroes.get(item.id);
-              const url = hero ? signed[hero.storage_path] : undefined;
+        <div className="tablewrap">
+          <table className="grid grid-lean">
+            <thead>
+              <tr>
+                <th scope="col" style={{ width: 32 }}>
+                  <input
+                    type="checkbox"
+                    data-bulk-all="true"
+                    aria-label={`Select all ${items.length} visible items`}
+                  />
+                </th>
+                <th scope="col" style={{ width: 64 }}>
+                  <span className="sr-only">Photo</span>
+                </th>
+                <th scope="col">Item</th>
+                <th scope="col">Channels</th>
+                <th scope="col" className="num">Ask</th>
+                <th scope="col" className="num">Net</th>
+                <th scope="col" className="num">Age</th>
+                <th scope="col">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item) => {
+                const shelf = shelfAge(item);
+                const aging = isStaleItem(item);
+                const projection = item.sale ? null : bestProjection(item);
+                const net = item.sale ? item.sale.net : projection?.net ?? null;
+                const profit = item.sale
+                  ? item.sale.profit
+                  : net === null
+                    ? null
+                    : net - item.cost_basis;
+                const hero = heroes.get(item.id);
+                const url = hero ? signed[hero.storage_path] : undefined;
+                const badge = badgeMeta(item.status, item.review_state, aging);
 
-              return (
-                <tr key={item.id}>
-                  {/* A plain server-rendered checkbox. BulkController reads
-                      these by delegation, so the table stays a server
-                      component and selection costs one client island. */}
-                  <td data-cell="pick">
-                    <input
-                      type="checkbox"
-                      data-bulk-id={item.id}
-                      aria-label={`Select ${item.sku} ${item.title}`}
-                    />
-                  </td>
-                  <td data-cell="thumb">
-                    {url ? (
-                      <Link href={`/items/${item.id}`} className="rowthumb">
-                        <img src={url} alt="" />
-                      </Link>
-                    ) : (
-                      <span
-                        className="rowthumb rowthumb-empty"
-                        style={{ background: item.swatch ?? "var(--rule)" }}
-                        aria-hidden="true"
+                return (
+                  <tr key={item.id}>
+                    <td data-cell="pick">
+                      <input
+                        type="checkbox"
+                        data-bulk-id={item.id}
+                        aria-label={`Select ${item.sku} ${item.title}`}
                       />
-                    )}
-                  </td>
-
-                  <td data-cell="item">
-                    <Link href={`/items/${item.id}`} className="cell-title">
-                      {item.title}
-                    </Link>
-                    <div className="cell-meta">
-                      <span className="cell-sku">{item.sku}</span>
-                      <span>{item.brand ?? "unbranded"}</span>
-                      <span>{item.size}</span>
-                      <span>{item.condition}</span>
-                    </div>
-                  </td>
-
-                  <td data-cell="channels" data-label="Channels">
-                    <ChannelActions
-                      states={item.listings.map((l) => ({
-                        channel: l.channel,
-                        listingId: l.id,
-                        status: l.status,
-                        url: l.url,
-                      }))}
-                      custody={item.custody}
-                      consignedTo={item.consigned_to}
-                    />
-                  </td>
-
-                  <td className="num" data-cell="ask" data-label="Ask">
-                    {item.askingPrice ? usd(item.askingPrice) : <span className="muted">—</span>}
-                    <div className="cell-sub">{usd(item.cost_basis)} cost</div>
-                  </td>
-
-                  <td className="num" data-cell="net" data-label="Net">
-                    {net === null ? (
-                      <span className="muted">—</span>
-                    ) : (
-                      <>
+                    </td>
+                    <td data-cell="thumb">
+                      {url ? (
+                        <Link href={`/items/${item.id}`} className="rowthumb">
+                          <img src={url} alt="" />
+                        </Link>
+                      ) : (
                         <span
-                          title={
-                            projection
-                              ? `Best of the channels it's live on: ${CHANNEL_LABEL[projection.channel]}`
-                              : `Actual, on ${CHANNEL_LABEL[item.sale!.channel]}`
-                          }
-                        >
-                          {projection ? "~" : ""}
-                          {usd(net)}
-                          {projection && (
-                            <ChannelIcon channel={projection.channel} size={13} />
+                          className="rowthumb rowthumb-empty"
+                          style={{ background: item.swatch ?? "var(--rule)" }}
+                          aria-hidden="true"
+                        />
+                      )}
+                    </td>
+
+                    <td data-cell="item">
+                      <Link href={`/items/${item.id}`} className="cell-title">
+                        {item.title}
+                      </Link>
+                      <div className="cell-meta">
+                        <span className="cell-sku">{item.sku}</span>
+                        <span>{item.brand ?? "unbranded"}</span>
+                        <span>{item.size}</span>
+                        <span>{item.condition}</span>
+                      </div>
+                    </td>
+
+                    <td data-cell="channels" data-label="Channels">
+                      <ChannelActions
+                        states={item.listings.map((l) => ({
+                          channel: l.channel,
+                          listingId: l.id,
+                          status: l.status,
+                          url: l.url,
+                        }))}
+                        custody={item.custody}
+                        consignedTo={item.consigned_to}
+                      />
+                    </td>
+
+                    <td className="num" data-cell="ask" data-label="Ask">
+                      {item.askingPrice ? usd(item.askingPrice) : <span className="muted">—</span>}
+                      <div className="cell-sub">{usd(item.cost_basis)} cost</div>
+                    </td>
+
+                    <td className="num" data-cell="net" data-label="Net">
+                      {net === null ? (
+                        <span className="muted">—</span>
+                      ) : (
+                        <>
+                          <span
+                            title={
+                              projection
+                                ? `Best of the channels it's live on: ${CHANNEL_LABEL[projection.channel]}`
+                                : `Actual, on ${CHANNEL_LABEL[item.sale!.channel]}`
+                            }
+                          >
+                            {projection ? "~" : ""}
+                            {usd(net)}
+                            {projection && <ChannelIcon channel={projection.channel} size={13} />}
+                          </span>
+                          {profit !== null && (
+                            <div className={`cell-sub ${profit >= 0 ? "num-pos" : "num-neg"}`}>
+                              {profit >= 0 ? "+" : ""}
+                              {usd(profit)} profit
+                            </div>
                           )}
+                        </>
+                      )}
+                    </td>
+
+                    <td className="num" data-cell="age" data-label="Age">
+                      {shelf === null ? (
+                        <span className="muted">—</span>
+                      ) : (
+                        <span
+                          className={shelf.kind === "to-sell" ? "muted" : undefined}
+                          title={shelf.kind === "to-sell" ? "Days to sell" : "Days listed"}
+                        >
+                          {shelf.days}d
                         </span>
-                        {profit !== null && (
-                          <div className={`cell-sub ${profit >= 0 ? "num-pos" : "num-neg"}`}>
-                            {profit >= 0 ? "+" : ""}
-                            {usd(profit)} profit
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </td>
+                      )}
+                    </td>
 
-                  <td className="num" data-cell="age" data-label="Age">
-                    {shelf === null ? (
-                      <span className="muted">—</span>
-                    ) : (
-                      <span
-                        className={shelf.kind === "to-sell" ? "muted" : undefined}
-                        title={shelf.kind === "to-sell" ? "Days to sell" : "Days listed"}
-                      >
-                        {shelf.days}d
+                    <td data-cell="status">
+                      <span className={badge.cls}>
+                        <span aria-hidden="true">{badge.symbol}</span> {badge.label}
                       </span>
-                    )}
-                  </td>
-
-                  <td data-cell="status">
-                    <span
-                      className={`badge badge-${
-                        aging ? "aging" : item.review_state === "unreviewed" ? "draft" : item.status
-                      }`}
-                    >
-                      {aging
-                        ? "stale"
-                        : item.review_state === "unreviewed"
-                          ? "unreviewed"
-                          : item.status}
-                    </span>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-
-      {items.length === 0 && (
-        <div className="notice">
-          <strong>Nothing matches that filter</strong>
-          <p>Clear a filter above to see the rest of the inventory.</p>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
-      )}
+
+        {items.length === 0 && (
+          <div className="notice" role="status">
+            <strong>Nothing matches that filter</strong>
+            <p>Try clearing your search or status filter to view the rest of your closet.</p>
+            <div style={{ marginTop: 12 }}>
+              <Link href="/" className="button button-sm">
+                Reset all filters
+              </Link>
+            </div>
+          </div>
+        )}
       </BulkController>
     </>
   );
