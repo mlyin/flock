@@ -40,7 +40,7 @@ export default function Landing() {
         </Link>
       </header>
 
-      <main>
+      <div className="l2-main">
         {/* Section 1: Hero + Authentic iMessage Thread */}
         <section className="l2-hero">
           <div className="l2-hero-copy">
@@ -140,7 +140,7 @@ export default function Landing() {
             </Link>
           </div>
         </section>
-      </main>
+      </div>
 
       <footer className="l2-footer">
         <span className="l2-footer-mark">Flock</span>

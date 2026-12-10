@@ -19,6 +19,8 @@ jobs:
         run: npm run typecheck
       - name: Unit tests
         run: npm test
+      - name: UI accessibility & contrast audit
+        run: npm run audit:ui
       - name: Mobile navigation tests
         run: node --test mobile/navigation.check.cjs
       - name: Money-math simulation

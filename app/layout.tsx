@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { Inter } from "next/font/google";
+import CommandPalette from "@/components/CommandPalette";
 import Nav from "@/components/Nav";
 import PushSetup from "@/components/PushSetup";
 import { currentUser } from "@/lib/supabase/server";
@@ -41,8 +42,14 @@ export const viewport: Viewport = {
   // Let the page reach under the notch and home indicator; globals.css pays
   // that back with safe-area padding so nothing lands under the hardware.
   viewportFit: "cover",
-  themeColor: "#FAFAF8",
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#FAFAF8" },
+    { media: "(prefers-color-scheme: dark)", color: "#11130C" },
+  ],
 };
+
+// Runs synchronously before first paint so user-chosen light/dark theme never flashes.
+const THEME_BOOTSTRAP_SCRIPT = `(function(){try{var t=localStorage.getItem('flock-theme');if(t==='light'||t==='dark'){document.documentElement.dataset.theme=t;}}catch(e){}})();`;
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
   const user = await currentUser();
@@ -54,13 +61,16 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   const showShell = Boolean(user);
 
   return (
-    /* suppressHydrationWarning is for our OWN extension: bridge.js stamps
-       data-threader-extension on <html> before React hydrates, so the server
-       markup and the client tree differ by one attribute and React logs a
-       hydration mismatch on every page load. Suppression applies to this
-       element only — a real mismatch anywhere inside still reports. */
-    <html lang="en" data-theme="light" className={inter.variable} suppressHydrationWarning>
+    /* suppressHydrationWarning covers both our extension's data-threader-extension
+       attribute and the pre-hydration theme bootstrap setting data-theme on <html>. */
+    <html lang="en" className={inter.variable} suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_BOOTSTRAP_SCRIPT }} />
+      </head>
       <body>
+        <a href="#main-content" className="skip-link">
+          Skip to main content
+        </a>
         {showShell ? (
           <div className="shell">
             <PushSetup vapidKey={process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY ?? null} />
@@ -90,10 +100,13 @@ export default async function RootLayout({ children }: { children: React.ReactNo
                   : null
               }
             />
-            {children}
+            <CommandPalette />
+            <main id="main-content" className="main-content">
+              {children}
+            </main>
           </div>
         ) : (
-          children
+          <main id="main-content">{children}</main>
         )}
       </body>
     </html>

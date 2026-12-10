@@ -11,6 +11,7 @@
     "migrate": "node scripts/migrate.mjs",
     "pack:ext": "node scripts/pack-extension.mjs",
     "audit:db": "node scripts/audit-db.mjs",
+    "audit:ui": "node scripts/audit-ui.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "simulate": "node scripts/simulate.mjs"

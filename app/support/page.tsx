@@ -8,7 +8,7 @@ export const metadata: Metadata = {
 
 export default function SupportPage() {
   return (
-    <main className="prose">
+    <article className="prose">
       <h1>Flock support</h1>
       <p className="prose-lead">
         Need help with your account, photos, inventory, or listing drafts? Email{" "}
@@ -53,6 +53,6 @@ export default function SupportPage() {
         <Link className="link" href="/privacy">Privacy policy</Link>
         {" · "}<Link className="link" href="/">Back to Flock</Link>
       </p>
-    </main>
+    </article>
   );
 }
