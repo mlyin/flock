@@ -3,20 +3,140 @@
 import { useState, type FormEvent } from "react";
 import { supabaseBrowser } from "@/lib/supabase/client";
 
+type AuthTab = "sms" | "password" | "email-link";
+
 /**
  * Browser sign-in for sellonflock.com:
- *   - Primary: Email Magic Link (works out-of-the-box on Supabase, $0, zero OAuth setup)
- *   - Optional OAuth providers gated on NEXT_PUBLIC_GOOGLE_SIGNIN / NEXT_PUBLIC_APPLE_SIGNIN
- *     so we never show a button that fails with "Unsupported provider".
+ *   1. Text code (default): 6-digit one-time code texted via iMessage/SMS
+ *   2. Email & password: standard password login so Chrome / iCloud Keychain saves it
+ *   3. Email magic link fallback
  */
 export default function SignIn({ next }: { next: string }) {
+  const safeNext = next.startsWith("/") && !next.startsWith("//") ? next : "/";
+
+  const [tab, setTab] = useState<AuthTab>("sms");
+
+  // SMS OTP state
+  const [phone, setPhone] = useState("");
+  const [code, setCode] = useState("");
+  const [maskedPhone, setMaskedPhone] = useState<string | null>(null);
+
+  // Email / password state
   const [email, setEmail] = useState("");
-  const [pending, setPending] = useState<"email" | "google" | "apple" | null>(null);
-  const [sentTo, setSentTo] = useState<string | null>(null);
+  const [password, setPassword] = useState("");
+  const [emailSentTo, setEmailSentTo] = useState<string | null>(null);
+
+  const [pending, setPending] = useState<
+    "sms-send" | "sms-verify" | "password" | "email-link" | "google" | "apple" | null
+  >(null);
   const [error, setError] = useState<string | null>(null);
 
   const googleReady = process.env.NEXT_PUBLIC_GOOGLE_SIGNIN === "on";
   const appleReady = process.env.NEXT_PUBLIC_APPLE_SIGNIN === "on";
+
+  function switchTab(nextTab: AuthTab) {
+    setTab(nextTab);
+    setError(null);
+  }
+
+  async function requestSmsCode(event: FormEvent) {
+    event.preventDefault();
+    const cleaned = phone.trim();
+    if (!cleaned) {
+      setError("Enter your phone number.");
+      return;
+    }
+
+    setPending("sms-send");
+    setError(null);
+
+    try {
+      const res = await fetch("/api/auth/phone-otp/request", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ phone: cleaned }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        maskedPhone?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setError(data.error ?? "Couldn't send a verification code. Try again.");
+        setPending(null);
+        return;
+      }
+      setMaskedPhone(data.maskedPhone ?? cleaned);
+      setCode("");
+    } catch {
+      setError("Network error while sending code. Please try again.");
+    } finally {
+      setPending(null);
+    }
+  }
+
+  async function verifySmsCode(event: FormEvent) {
+    event.preventDefault();
+    const digits = code.replace(/\D/g, "");
+    if (digits.length !== 6) {
+      setError("Enter the 6-digit code we texted you.");
+      return;
+    }
+
+    setPending("sms-verify");
+    setError(null);
+
+    try {
+      const res = await fetch("/api/auth/phone-otp/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ phone: phone.trim(), code: digits, next: safeNext }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        redirectTo?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setError(data.error ?? "Invalid or expired code.");
+        setPending(null);
+        return;
+      }
+      window.location.assign(data.redirectTo ?? safeNext);
+    } catch {
+      setError("Network error while verifying code. Please try again.");
+      setPending(null);
+    }
+  }
+
+  async function signInWithPassword(event: FormEvent) {
+    event.preventDefault();
+    const cleaned = email.trim().toLowerCase();
+    if (!cleaned || !cleaned.includes("@")) {
+      setError("Enter a valid email address.");
+      return;
+    }
+    if (!password) {
+      setError("Enter your password.");
+      return;
+    }
+
+    setPending("password");
+    setError(null);
+
+    const { error: authErr } = await supabaseBrowser().auth.signInWithPassword({
+      email: cleaned,
+      password,
+    });
+
+    if (authErr) {
+      setError(authErr.message);
+      setPending(null);
+      return;
+    }
+
+    window.location.assign(safeNext);
+  }
 
   async function sendMagicLink(event: FormEvent) {
     event.preventDefault();
@@ -26,14 +146,14 @@ export default function SignIn({ next }: { next: string }) {
       return;
     }
 
-    setPending("email");
+    setPending("email-link");
     setError(null);
-    setSentTo(null);
+    setEmailSentTo(null);
 
     const { error: otpError } = await supabaseBrowser().auth.signInWithOtp({
       email: cleaned,
       options: {
-        emailRedirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(next)}`,
+        emailRedirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(safeNext)}`,
       },
     });
 
@@ -42,7 +162,7 @@ export default function SignIn({ next }: { next: string }) {
       setError(otpError.message);
       return;
     }
-    setSentTo(cleaned);
+    setEmailSentTo(cleaned);
   }
 
   async function signInOAuth(provider: "google" | "apple") {
@@ -52,7 +172,7 @@ export default function SignIn({ next }: { next: string }) {
     const { error: oauthErr } = await supabaseBrowser().auth.signInWithOAuth({
       provider,
       options: {
-        redirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(next)}`,
+        redirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(safeNext)}`,
       },
     });
 
@@ -64,31 +184,111 @@ export default function SignIn({ next }: { next: string }) {
 
   return (
     <div className="signin-stack">
-      {sentTo ? (
-        <div className="signin-sent">
-          <strong>Check your inbox</strong>
-          <p>
-            We emailed a 1-click sign-in link to <code>{sentTo}</code>. Open it on this device
-            to enter your Flock closet.
-          </p>
-          <button
-            type="button"
-            className="button button-quiet"
-            onClick={() => {
-              setSentTo(null);
-              setEmail("");
-            }}
-          >
-            Use a different email
-          </button>
-        </div>
-      ) : (
-        <form onSubmit={sendMagicLink} className="signin-form">
+      <div className="signin-tabs" role="tablist" aria-label="Sign-in method">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "sms"}
+          className={`signin-tab${tab === "sms" ? " is-active" : ""}`}
+          onClick={() => switchTab("sms")}
+          disabled={pending !== null}
+        >
+          Text code
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "password" || tab === "email-link"}
+          className={`signin-tab${tab === "password" || tab === "email-link" ? " is-active" : ""}`}
+          onClick={() => switchTab("password")}
+          disabled={pending !== null}
+        >
+          Email &amp; password
+        </button>
+      </div>
+
+      {tab === "sms" &&
+        (maskedPhone ? (
+          <form onSubmit={verifySmsCode} className="signin-form">
+            <p className="signin-hint">
+              Enter the 6-digit code texted to <strong>{maskedPhone}</strong>.
+            </p>
+            <label htmlFor="flock-login-otp" className="sr-only">
+              6-digit verification code
+            </label>
+            <input
+              id="flock-login-otp"
+              name="one-time-code"
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={6}
+              required
+              autoFocus
+              placeholder="123456"
+              value={code}
+              onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+              disabled={pending !== null}
+              className="signin-input signin-code-input"
+            />
+            <button type="submit" className="button signin-submit" disabled={pending !== null}>
+              {pending === "sms-verify" ? "Verifying…" : "Verify & sign in"}
+            </button>
+            <div className="signin-aux-row">
+              <button
+                type="button"
+                className="signin-link-btn"
+                onClick={() => {
+                  setMaskedPhone(null);
+                  setCode("");
+                  setError(null);
+                }}
+                disabled={pending !== null}
+              >
+                Change number
+              </button>
+              <button
+                type="button"
+                className="signin-link-btn"
+                onClick={requestSmsCode}
+                disabled={pending !== null}
+              >
+                {pending === "sms-send" ? "Sending…" : "Resend code"}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <form onSubmit={requestSmsCode} className="signin-form">
+            <label htmlFor="flock-login-phone" className="sr-only">
+              Phone number
+            </label>
+            <input
+              id="flock-login-phone"
+              name="tel"
+              type="tel"
+              inputMode="tel"
+              autoComplete="tel"
+              required
+              placeholder="(555) 123-4567"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              disabled={pending !== null}
+              className="signin-input"
+            />
+            <button type="submit" className="button signin-submit" disabled={pending !== null}>
+              {pending === "sms-send" ? "Texting code…" : "Text me a 6-digit code"}
+            </button>
+          </form>
+        ))}
+
+      {tab === "password" && (
+        <form onSubmit={signInWithPassword} className="signin-form">
           <label htmlFor="flock-login-email" className="sr-only">
             Email address
           </label>
           <input
             id="flock-login-email"
+            name="email"
             type="email"
             inputMode="email"
             autoComplete="email"
@@ -99,11 +299,89 @@ export default function SignIn({ next }: { next: string }) {
             disabled={pending !== null}
             className="signin-input"
           />
+          <label htmlFor="flock-login-password" className="sr-only">
+            Password
+          </label>
+          <input
+            id="flock-login-password"
+            name="password"
+            type="password"
+            autoComplete="current-password"
+            required
+            placeholder="Password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            disabled={pending !== null}
+            className="signin-input"
+          />
           <button type="submit" className="button signin-submit" disabled={pending !== null}>
-            {pending === "email" ? "Sending sign-in link…" : "Continue with email"}
+            {pending === "password" ? "Signing in…" : "Sign in"}
           </button>
+          <div className="signin-aux-row">
+            <button
+              type="button"
+              className="signin-link-btn"
+              onClick={() => switchTab("email-link")}
+              disabled={pending !== null}
+            >
+              No password yet? Email me a sign-in link
+            </button>
+          </div>
         </form>
       )}
+
+      {tab === "email-link" &&
+        (emailSentTo ? (
+          <div className="signin-sent">
+            <strong>Check your inbox</strong>
+            <p>
+              We emailed a 1-click sign-in link to <code>{emailSentTo}</code>. Open it on this
+              device to enter your Flock closet.
+            </p>
+            <button
+              type="button"
+              className="button button-quiet"
+              onClick={() => {
+                setEmailSentTo(null);
+                setEmail("");
+              }}
+            >
+              Use a different email
+            </button>
+          </div>
+        ) : (
+          <form onSubmit={sendMagicLink} className="signin-form">
+            <label htmlFor="flock-magic-email" className="sr-only">
+              Email address
+            </label>
+            <input
+              id="flock-magic-email"
+              name="email"
+              type="email"
+              inputMode="email"
+              autoComplete="email"
+              required
+              placeholder="you@example.com"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              disabled={pending !== null}
+              className="signin-input"
+            />
+            <button type="submit" className="button signin-submit" disabled={pending !== null}>
+              {pending === "email-link" ? "Sending sign-in link…" : "Email me a sign-in link"}
+            </button>
+            <div className="signin-aux-row">
+              <button
+                type="button"
+                className="signin-link-btn"
+                onClick={() => switchTab("password")}
+                disabled={pending !== null}
+              >
+                ← Back to password sign-in
+              </button>
+            </div>
+          </form>
+        ))}
 
       {(googleReady || appleReady) && (
         <div className="signin-divider">
@@ -156,7 +434,7 @@ export default function SignIn({ next }: { next: string }) {
 
       {error && (
         <div className="notice notice-bad">
-          <strong>Couldn&apos;t start sign-in</strong>
+          <strong>Couldn&apos;t sign in</strong>
           <p>{error}</p>
         </div>
       )}

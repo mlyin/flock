@@ -124,3 +124,76 @@ export function nodeTicketSigningSecret(): string | null {
   ).trim();
   return s || null;
 }
+
+/**
+ * Mint a short-lived HMAC-SHA256 web sign-in ticket for iMessage / SMS links.
+ *
+ * Unlike a raw Supabase `token_hash` URL, a GET to `/auth/go?t=<ticket>` does
+ * NOT consume the login — so Apple iMessage rich link previews can't burn the
+ * link before the seller taps it. The real browser POSTs the ticket to exchange
+ * it for a fresh Supabase session cookie.
+ */
+export function signWebLoginTicket(input: {
+  userId: string;
+  next?: string;
+  secret: string;
+  ttlSeconds?: number;
+  nowSec?: number;
+}): string {
+  const now = input.nowSec ?? Math.floor(Date.now() / 1000);
+  const exp = now + (input.ttlSeconds ?? 900);
+  const rawNext = input.next ?? "/";
+  const safeNext = rawNext.startsWith("/") && !rawNext.startsWith("//") ? rawNext : "/";
+  const payload = Buffer.from(
+    JSON.stringify({ k: "web", u: input.userId, n: safeNext, e: exp }),
+    "utf8"
+  ).toString("base64url");
+  const sig = createHmac("sha256", input.secret).update(payload, "utf8").digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+export function verifyWebLoginTicket(
+  ticket: string | null | undefined,
+  secret: string,
+  nowSec = Math.floor(Date.now() / 1000)
+): { valid: true; userId: string; next: string; exp: number } | { valid: false; reason: string } {
+  const raw = (ticket ?? "").trim();
+  if (!raw || !secret) return { valid: false, reason: "missing ticket or secret" };
+
+  const dot = raw.indexOf(".");
+  if (dot <= 0) return { valid: false, reason: "malformed ticket" };
+  const payload = raw.slice(0, dot);
+  const sig = raw.slice(dot + 1);
+
+  const expectedSig = createHmac("sha256", secret).update(payload, "utf8").digest("base64url");
+  const a = Buffer.from(sig, "utf8");
+  const b = Buffer.from(expectedSig, "utf8");
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return { valid: false, reason: "bad signature" };
+  }
+
+  let parsed: { k?: string; u?: string; n?: string; e?: number };
+  try {
+    parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as {
+      k?: string;
+      u?: string;
+      n?: string;
+      e?: number;
+    };
+  } catch {
+    return { valid: false, reason: "bad payload" };
+  }
+
+  if (parsed.k !== "web" || !parsed.u || typeof parsed.e !== "number") {
+    return { valid: false, reason: "incomplete payload" };
+  }
+  if (parsed.e < nowSec) {
+    return { valid: false, reason: "expired" };
+  }
+  const safeNext =
+    typeof parsed.n === "string" && parsed.n.startsWith("/") && !parsed.n.startsWith("//")
+      ? parsed.n
+      : "/";
+
+  return { valid: true, userId: parsed.u, next: safeNext, exp: parsed.e };
+}

@@ -5,6 +5,7 @@ import { getCalendarFeeds, getListingDefaults } from "@/app/actions";
 import CalendarFeed from "@/components/CalendarFeed";
 import DeleteAccount from "@/components/DeleteAccount";
 import NodeCard from "@/components/NodeCard";
+import PasswordSettings from "@/components/PasswordSettings";
 import VaultPanel from "@/components/VaultPanel";
 import { getNode, nodeEligibility } from "@/app/node-actions";
 import { getVaultCredentials } from "@/app/vault-actions";
@@ -17,11 +18,14 @@ export const dynamic = "force-dynamic";
 
 export default async function SettingsPage() {
   const supabase = await supabaseServer();
-  const { data } = await supabase
-    .from("addresses")
-    .select("*")
-    .order("is_default", { ascending: false })
-    .order("created_at");
+  const [{ data }, { data: authData }] = await Promise.all([
+    supabase
+      .from("addresses")
+      .select("*")
+      .order("is_default", { ascending: false })
+      .order("created_at"),
+    supabase.auth.getUser(),
+  ]);
 
   const where = await standing();
   const unverified = unverifiedChannels();
@@ -109,8 +113,9 @@ export default async function SettingsPage() {
 
       <div className="sectionhead">
         <h2>Your account</h2>
-        <p>Leaving, and taking your data with you</p>
+        <p>Password sign-in, or leaving and taking your data with you</p>
       </div>
+      <PasswordSettings email={authData.user?.email ?? null} />
       <DeleteAccount hasSubscription={Boolean(where?.plan && where.plan.id !== "lamb")} />
     </>
   );

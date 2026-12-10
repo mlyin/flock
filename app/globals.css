@@ -3575,6 +3575,122 @@ td[data-cell="pick"] input { cursor: pointer; accent-color: var(--sage); }
   gap: 12px;
 }
 
+.signin-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: #F2F2EE;
+  border: 1px solid #E6E6E0;
+}
+
+.signin-tab {
+  appearance: none;
+  border: 0;
+  border-radius: 7px;
+  padding: 8px 10px;
+  background: transparent;
+  color: #5C5C57;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.signin-tab.is-active {
+  background: #FFFFFF;
+  color: #111111;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(17, 17, 17, 0.06);
+}
+
+.signin-hint {
+  margin: 2px 0 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: #5C5C57;
+}
+
+.signin-code-input {
+  text-align: center;
+  letter-spacing: 0.28em;
+  font-variant-numeric: tabular-nums;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.signin-aux-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-top: 2px;
+}
+
+.signin-link-btn {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: #5C5C57;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.signin-link-btn:hover:not(:disabled) {
+  color: #111111;
+}
+
+.password-card {
+  background: var(--surface, #FFFFFF);
+  border: 1px solid var(--line, #E6E6E0);
+  border-radius: 14px;
+  padding: 20px;
+  margin-bottom: 16px;
+}
+
+.password-card-head strong {
+  display: block;
+  font-size: 15px;
+  color: var(--ink, #111111);
+  margin-bottom: 4px;
+}
+
+.password-card-head p {
+  margin: 0 0 14px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--muted, #5C5C57);
+}
+
+.password-card-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.password-readonly {
+  opacity: 0.72;
+}
+
+.password-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.password-saved-note {
+  font-size: 13px;
+  color: #2E6B3E;
+}
+
 .signin-form {
   display: flex;
   flex-direction: column;

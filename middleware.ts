@@ -36,6 +36,7 @@ export async function middleware(request: NextRequest) {
     "/api/calendar",
     "/api/sms",
     "/api/nodes/verify",
+    "/api/auth",
     "/auth",
   ].some((root) => atPath(path, root));
   const asset = path === "/sw.js" || path === "/manifest.webmanifest" || atPath(path, "/brand") || atPath(path, "/icons") || atPath(path, "/channels");

@@ -40,6 +40,7 @@ import {
   suggestSmsPricing,
 } from "./sms";
 import { extractOnboardingChannels, formatMarketplaceNames } from "./vault";
+import { nodeTicketSigningSecret, signWebLoginTicket } from "./vault-server";
 import {
   runConversationalSmsAgent,
   summarizeNetForChannels,
@@ -1523,6 +1524,19 @@ async function mintFirstPartyLink(contact: ContactRow, nextPath = "/"): Promise<
       allowedOwner = (count ?? 0) <= 1;
     }
     if (!allowedOwner) return null;
+  }
+
+  // Prefer preview-proof HMAC ticket via `/auth/go` so Apple iMessage's rich
+  // link preview crawler cannot burn a single-use Supabase token_hash on GET.
+  const secret = nodeTicketSigningSecret();
+  if (secret) {
+    const ticket = signWebLoginTicket({
+      userId: contact.user_id,
+      next: safeNext,
+      secret,
+      ttlSeconds: 900,
+    });
+    return `${siteUrl}/auth/go?t=${encodeURIComponent(ticket)}`;
   }
 
   const { data: userRes, error: userErr } = await admin.auth.admin.getUserById(contact.user_id);

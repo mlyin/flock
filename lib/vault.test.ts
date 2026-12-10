@@ -10,8 +10,16 @@ import {
 import {
   generateTotpCode,
   signNodeLaunchTicket,
+  signWebLoginTicket,
   verifyNodeLaunchTicket,
+  verifyWebLoginTicket,
 } from "./vault-server";
+import {
+  generateSixDigitCode,
+  hashPhoneAuthCode,
+  maskPhoneDisplay,
+  verifyPhoneAuthCodeHash,
+} from "./phone-auth";
 
 describe("maskLoginIdentifier", () => {
   it("masks email addresses while keeping domain readable", () => {
@@ -107,5 +115,49 @@ describe("conversational onboarding channel extraction", () => {
     expect(formatMarketplaceNames(["depop", "mercari", "therealreal"])).toBe(
       "Depop, Mercari and The RealReal"
     );
+  });
+});
+
+describe("preview-proof web login tickets and SMS OTP hashing", () => {
+  const secret = "test-web-login-secret-32-chars-min";
+
+  it("signs and verifies a web login ticket with safe relative next path", () => {
+    const ticket = signWebLoginTicket({
+      userId: "user-abc",
+      next: "/vault?connect=depop",
+      secret,
+      ttlSeconds: 900,
+      nowSec: 1_700_000_000,
+    });
+    expect(verifyWebLoginTicket(ticket, secret, 1_700_000_100)).toEqual({
+      valid: true,
+      userId: "user-abc",
+      next: "/vault?connect=depop",
+      exp: 1_700_000_900,
+    });
+    expect(verifyWebLoginTicket(ticket, secret, 1_700_001_000).valid).toBe(false);
+    expect(verifyWebLoginTicket(`${ticket}a`, secret, 1_700_000_100).valid).toBe(false);
+  });
+
+  it("rejects open-redirect next paths on web login tickets", () => {
+    const ticket = signWebLoginTicket({
+      userId: "user-abc",
+      next: "https://evil.example/phish",
+      secret,
+      nowSec: 1_700_000_000,
+    });
+    const res = verifyWebLoginTicket(ticket, secret, 1_700_000_010);
+    expect(res.valid).toBe(true);
+    if (res.valid) expect(res.next).toBe("/");
+  });
+
+  it("generates and verifies 6-digit SMS auth codes bound to phone number", () => {
+    const code = generateSixDigitCode();
+    expect(code).toMatch(/^\d{6}$/);
+    const hash = hashPhoneAuthCode("+16015948002", code, secret);
+    expect(verifyPhoneAuthCodeHash("+16015948002", code, hash, secret)).toBe(true);
+    expect(verifyPhoneAuthCodeHash("+16015948002", "000000", hash, secret)).toBe(false);
+    expect(verifyPhoneAuthCodeHash("+19995551234", code, hash, secret)).toBe(false);
+    expect(maskPhoneDisplay("+16015948002")).toBe("•••-•••-8002");
   });
 });
