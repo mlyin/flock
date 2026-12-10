@@ -212,6 +212,11 @@ export default function SignIn({ next }: { next: string }) {
     setPending(provider);
     setError(null);
 
+    if (provider === "google") {
+      window.location.assign(`/auth/google?next=${encodeURIComponent(safeNext)}`);
+      return;
+    }
+
     const { error: oauthErr } = await supabaseBrowser().auth.signInWithOAuth({
       provider,
       options: {
