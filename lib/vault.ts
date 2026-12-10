@@ -5,7 +5,15 @@ import type { Channel } from "./fees";
  * helpers. Server-only crypto (TOTP + HMAC node tickets) lives in `lib/vault-server.ts`.
  */
 
-export type VaultSessionStatus = "saved" | "signing_in" | "connected" | "needs_2fa" | "failed";
+export type VaultAuthMethod = "password" | "browser_session";
+
+export type VaultSessionStatus =
+  | "saved"
+  | "signing_in"
+  | "awaiting_browser"
+  | "connected"
+  | "needs_2fa"
+  | "failed";
 
 export const VAULT_CHANNELS: Channel[] = [
   "depop",

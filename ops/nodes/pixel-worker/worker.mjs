@@ -406,7 +406,15 @@ function extractInteractionText(interaction) {
  */
 async function runPixelLoop(
   page,
-  { startUrl, prompt, stagedFiles = [], channel = null, allowVaultSignIn = false, skipNavigate = false }
+  {
+    startUrl,
+    prompt,
+    stagedFiles = [],
+    channel = null,
+    allowVaultSignIn = false,
+    skipNavigate = false,
+    maxSteps = MAX_STEPS,
+  }
 ) {
   await page.setViewportSize(VIEWPORT);
   const vaultCtx = allowVaultSignIn && channel ? { channel, loaded: false, creds: null } : null;
@@ -445,7 +453,7 @@ async function runPixelLoop(
       generation_config: { thinking_level: THINKING_LEVEL },
     });
 
-    for (let step = 0; step < MAX_STEPS; step++) {
+    for (let step = 0; step < maxSteps; step++) {
       const calls = (interaction.steps || []).filter((s) => s.type === "function_call");
 
       if (calls.length === 0) {
@@ -782,6 +790,91 @@ async function handleNodeTask(context, task) {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ ok: false, status: "failed", error: `Unknown login URL for ${task.channel}` }),
         });
+        return;
+      }
+
+      const mode = typeof task.payload?.mode === "string" ? task.payload.mode : "password";
+
+      // Mode 1: Interactive Google / Apple SSO — open the marketplace's login page
+      // inside the seller's persistent cloud Chrome and leave it untouched in front
+      // so the seller can click Continue with Google/Apple with zero cursor interference.
+      if (mode === "open_login") {
+        const existingTab = context
+          .pages()
+          .find((p) => p !== page && isAllowedVaultOrigin(p.url(), task.channel));
+        let targetPage = page;
+        if (existingTab) {
+          await page.close().catch(() => {});
+          targetPage = existingTab;
+        } else {
+          await targetPage.goto(loginUrl, { waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => {});
+        }
+        await targetPage.bringToFront().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: true,
+            status: "done",
+            result: { opened: true, url: targetPage.url() },
+          }),
+        });
+        return;
+      }
+
+      // Mode 2: Verify an interactive Google / Apple browser session without entering
+      // any credentials. Reuses the seller's open marketplace tab if present.
+      if (mode === "verify_session") {
+        const existingTab = context
+          .pages()
+          .find((p) => p !== page && isAllowedVaultOrigin(p.url(), task.channel));
+        let targetPage = page;
+        let skipNavigate = false;
+        if (existingTab) {
+          await page.close().catch(() => {});
+          targetPage = existingTab;
+          skipNavigate = true;
+        }
+
+        const verifyPrompt = [
+          `Check whether this browser is currently signed in to ${task.channel}.`,
+          "Do NOT type any email or password, and do NOT click login/OAuth buttons.",
+          "If the page shows a signed-in state (account avatar, profile menu, selling dashboard, home feed, inbox, or list-an-item UI — and NOT a sign-in / create-account screen), reply immediately: DONE: signed in.",
+          "If the page is still on a login screen, Google/Apple sign-in prompt, or CAPTCHA, reply immediately: BLOCKED: still on sign-in screen.",
+        ].join("\n");
+
+        const { signal } = await runPixelLoop(targetPage, {
+          startUrl: loginUrl,
+          prompt: verifyPrompt,
+          channel: task.channel,
+          allowVaultSignIn: false,
+          skipNavigate,
+          maxSteps: 4,
+        });
+
+        if (signal.kind === "done") {
+          await api(`/api/ext/tasks/${task.id}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              ok: true,
+              status: "done",
+              result: { signedIn: true, authMethod: "browser_session" },
+            }),
+          });
+        } else {
+          await api(`/api/ext/tasks/${task.id}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              ok: false,
+              status: "needs_seller",
+              error:
+                signal.reason ||
+                `Still on ${task.channel} sign-in screen — finish signing in with Google or Apple in your cloud browser, then tap Verify.`,
+            }),
+          });
+        }
         return;
       }
 

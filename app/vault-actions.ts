@@ -8,6 +8,7 @@ import {
   maskLoginIdentifier,
   parseTotpSecret,
   VAULT_CHANNELS,
+  type VaultAuthMethod,
   type VaultSessionStatus,
 } from "@/lib/vault";
 
@@ -26,6 +27,7 @@ import {
 export type VaultCredentialView = {
   id: string;
   channel: Channel;
+  authMethod: VaultAuthMethod;
   loginIdentifier: string;
   maskedLogin: string;
   hasTotp: boolean;
@@ -110,7 +112,7 @@ export async function getVaultCredentials(): Promise<VaultCredentialView[]> {
   const { data, error } = await supabase
     .from("vault_credentials")
     .select(
-      "id, channel, login_identifier, has_totp, session_status, last_login_at, last_error, updated_at"
+      "id, channel, auth_method, login_identifier, has_totp, session_status, last_login_at, last_error, updated_at"
     )
     .order("updated_at", { ascending: false });
 
@@ -119,29 +121,42 @@ export async function getVaultCredentials(): Promise<VaultCredentialView[]> {
   return (data as unknown as Array<{
     id: string;
     channel: Channel;
+    auth_method?: VaultAuthMethod | null;
     login_identifier: string;
     has_totp: boolean;
     session_status: VaultSessionStatus;
     last_login_at: string | null;
     last_error: string | null;
     updated_at: string;
-  }>).map((row) => ({
-    id: row.id,
-    channel: row.channel,
-    loginIdentifier: row.login_identifier,
-    maskedLogin: maskLoginIdentifier(row.login_identifier),
-    hasTotp: Boolean(row.has_totp),
-    sessionStatus: row.session_status,
-    lastLoginAt: row.last_login_at,
-    lastError: row.last_error,
-    updatedAt: row.updated_at,
-  }));
+  }>).map((row) => {
+    const authMethod: VaultAuthMethod =
+      row.auth_method === "browser_session" ? "browser_session" : "password";
+    return {
+      id: row.id,
+      channel: row.channel,
+      authMethod,
+      loginIdentifier: row.login_identifier,
+      maskedLogin:
+        authMethod === "browser_session"
+          ? "Google / Apple browser session"
+          : maskLoginIdentifier(row.login_identifier),
+      hasTotp: Boolean(row.has_totp),
+      sessionStatus: row.session_status,
+      lastLoginAt: row.last_login_at,
+      lastError: row.last_error,
+      updatedAt: row.updated_at,
+    };
+  });
 }
 
 async function queueOneTimeSignIn(
   userId: string,
   channel: Channel,
-  opts: { verificationCode?: string | null; resume2fa?: boolean } = {}
+  opts: {
+    mode?: "password" | "open_login" | "verify_session";
+    verificationCode?: string | null;
+    resume2fa?: boolean;
+  } = {}
 ): Promise<{ queued: boolean; hasReadyNode: boolean }> {
   const admin = supabaseAdmin();
   const { data: node } = await admin
@@ -167,6 +182,7 @@ async function queueOneTimeSignIn(
     kind: "sign_in",
     channel,
     payload: {
+      mode: opts.mode ?? "password",
       resume2fa: Boolean(opts.resume2fa),
       verificationCode: opts.verificationCode?.trim() || null,
     },
@@ -251,6 +267,7 @@ export async function saveVaultCredential(input: {
     {
       user_id: user.id,
       channel,
+      auth_method: "password",
       login_identifier: loginIdentifier,
       password_enc: passwordEnc,
       totp_secret_enc: totpEnc,
@@ -263,6 +280,101 @@ export async function saveVaultCredential(input: {
   );
 
   if (error) return fail(`Couldn't save ${CHANNEL_LABEL[channel]} login: ${error.message}`);
+
+  revalidatePath("/vault");
+  revalidatePath("/settings");
+  revalidatePath("/");
+  return { ok: true, status: nextStatus, hasReadyNode };
+}
+
+/**
+ * Start a zero-password interactive browser sign-in (Google / Apple SSO / passkey).
+ * Opens the marketplace's login page inside the seller's persistent cloud browser
+ * and returns `/api/nodes/launch` so the seller signs in once with zero password stored.
+ */
+export async function startBrowserSessionSignIn(
+  channelRaw: string
+): Promise<
+  | { ok: true; status: VaultSessionStatus; launchUrl: string; hasReadyNode: boolean }
+  | ActionErr
+> {
+  const { user } = await currentAuthedUser();
+  if (!user) return fail("You're signed out. Sign in and try again.");
+
+  const channel = channelRaw as Channel;
+  if (!CHANNELS.includes(channel) || !VAULT_CHANNELS.includes(channel)) {
+    return fail("Unsupported marketplace channel.");
+  }
+
+  const admin = supabaseAdmin();
+  const now = new Date().toISOString();
+
+  const { queued, hasReadyNode } = await queueOneTimeSignIn(user.id, channel, {
+    mode: "open_login",
+  });
+  const nextStatus: VaultSessionStatus = "awaiting_browser";
+
+  const { error } = await admin.from("vault_credentials").upsert(
+    {
+      user_id: user.id,
+      channel,
+      auth_method: "browser_session",
+      login_identifier: "Google / Apple SSO",
+      password_enc: null,
+      totp_secret_enc: null,
+      has_totp: false,
+      session_status: nextStatus,
+      last_error: null,
+      updated_at: now,
+    },
+    { onConflict: "user_id,channel" }
+  );
+
+  if (error) {
+    return fail(`Couldn't start browser sign-in for ${CHANNEL_LABEL[channel]}: ${error.message}`);
+  }
+
+  revalidatePath("/vault");
+  revalidatePath("/settings");
+  revalidatePath("/");
+  return {
+    ok: true,
+    status: nextStatus,
+    launchUrl: "/api/nodes/launch",
+    hasReadyNode: hasReadyNode && queued,
+  };
+}
+
+/**
+ * Verify that an interactive Google / Apple SSO sign-in completed in the cloud
+ * browser, marking the channel Connected and auto-resuming any waiting listings.
+ */
+export async function verifyBrowserSessionSignIn(
+  channelRaw: string
+): Promise<{ ok: true; status: VaultSessionStatus; hasReadyNode: boolean } | ActionErr> {
+  const { user } = await currentAuthedUser();
+  if (!user) return fail("You're signed out.");
+
+  const channel = channelRaw as Channel;
+  if (!CHANNELS.includes(channel) || !VAULT_CHANNELS.includes(channel)) {
+    return fail("Unknown marketplace.");
+  }
+
+  const admin = supabaseAdmin();
+  const { queued, hasReadyNode } = await queueOneTimeSignIn(user.id, channel, {
+    mode: "verify_session",
+  });
+  const nextStatus: VaultSessionStatus = hasReadyNode && queued ? "signing_in" : "awaiting_browser";
+
+  await admin
+    .from("vault_credentials")
+    .update({
+      session_status: nextStatus,
+      last_error: null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("user_id", user.id)
+    .eq("channel", channel);
 
   revalidatePath("/vault");
   revalidatePath("/settings");
@@ -288,7 +400,7 @@ export async function triggerVaultSignIn(
   const admin = supabaseAdmin();
   const { data: existing } = await admin
     .from("vault_credentials")
-    .select("id")
+    .select("id, auth_method")
     .eq("user_id", user.id)
     .eq("channel", channel)
     .maybeSingle();
@@ -297,11 +409,14 @@ export async function triggerVaultSignIn(
     return fail(`Save your ${CHANNEL_LABEL[channel]} login first.`);
   }
 
+  const isBrowserSession = existing.auth_method === "browser_session" && !cleanCode;
   const { queued, hasReadyNode } = await queueOneTimeSignIn(user.id, channel, {
+    mode: isBrowserSession ? "verify_session" : "password",
     verificationCode: cleanCode || null,
     resume2fa: Boolean(cleanCode),
   });
-  const nextStatus: VaultSessionStatus = hasReadyNode && queued ? "signing_in" : "saved";
+  const nextStatus: VaultSessionStatus =
+    hasReadyNode && queued ? "signing_in" : isBrowserSession ? "awaiting_browser" : "saved";
 
   await admin
     .from("vault_credentials")

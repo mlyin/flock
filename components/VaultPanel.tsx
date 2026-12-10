@@ -5,7 +5,9 @@ import { useRouter } from "next/navigation";
 import {
   deleteVaultCredential,
   saveVaultCredential,
+  startBrowserSessionSignIn,
   triggerVaultSignIn,
+  verifyBrowserSessionSignIn,
   type VaultCredentialView,
 } from "@/app/vault-actions";
 import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
@@ -17,7 +19,8 @@ const STATUS_META: Record<
   { label: string; symbol: string; tone: "ok" | "warn" | "bad" | "muted" }
 > = {
   connected: { label: "Connected", symbol: "✓", tone: "ok" },
-  signing_in: { label: "Signing in…", symbol: "↻", tone: "warn" },
+  signing_in: { label: "Checking…", symbol: "↻", tone: "warn" },
+  awaiting_browser: { label: "Finish in browser", symbol: "↗", tone: "warn" },
   needs_2fa: { label: "Needs 2FA code", symbol: "!", tone: "warn" },
   saved: { label: "Saved in Vault", symbol: "●", tone: "muted" },
   failed: { label: "Sign-in failed", symbol: "✕", tone: "bad" },
@@ -94,12 +97,56 @@ export default function VaultPanel({
     const existing = byChannel.get(ch);
     setEditing(ch);
     setConfirmRemove(null);
-    setIdentifier(existing?.loginIdentifier ?? "");
+    setIdentifier(
+      existing && existing.authMethod !== "browser_session" ? existing.loginIdentifier : ""
+    );
     setPassword("");
     setTotpSecret("");
     setClearTotp(false);
     setShowAdvanced(Boolean(existing?.hasTotp));
     setBanner(null);
+  };
+
+  const handleBrowserSso = (ch: Channel) => {
+    // Open the signed cloud-browser tab synchronously inside the click handler so
+    // Safari / Chrome never block it as a popup while the server opens the login URL.
+    if (hasReadyNode) {
+      window.open("/api/nodes/launch", "_blank", "noopener");
+    }
+    start(async () => {
+      setBanner(null);
+      const res = await startBrowserSessionSignIn(ch);
+      if (!res.ok) {
+        setBanner({ tone: "bad", text: res.error });
+        return;
+      }
+      setEditing(null);
+      setBanner({
+        tone: "ok",
+        text: res.hasReadyNode
+          ? `Opened ${CHANNEL_LABEL[ch]} in your cloud browser — sign in once with Google or Apple, then click "I'm signed in — verify" below. No password is stored.`
+          : `Saved ${CHANNEL_LABEL[ch]} for browser sign-in. Bring your cloud browser online first, then sign in once with Google or Apple.`,
+      });
+      router.refresh();
+    });
+  };
+
+  const handleVerifySso = (ch: Channel) => {
+    start(async () => {
+      setBanner(null);
+      const res = await verifyBrowserSessionSignIn(ch);
+      if (!res.ok) {
+        setBanner({ tone: "bad", text: res.error });
+        return;
+      }
+      const remainingQueue = connectQueue.filter((q) => q !== ch);
+      setConnectQueue(remainingQueue);
+      setBanner({
+        tone: "ok",
+        text: `Checking your ${CHANNEL_LABEL[ch]} session in the cloud browser now…`,
+      });
+      router.refresh();
+    });
   };
 
   const handleSave = (e: React.FormEvent, ch: Channel) => {
@@ -202,9 +249,9 @@ export default function VaultPanel({
             </span>
           </strong>
           <p className="vault-summary-sub">
-            Add each marketplace login once. Passwords are AES-256-GCM encrypted outside Postgres,
-            never shown back in chat or to AI prompts, and blind-filled into your cloud browser once
-            so your sessions stay signed in.
+            Connect each marketplace once — either with a 1-time Google / Apple sign-in directly in
+            your cloud browser (zero passwords stored), or by saving an email &amp; password
+            encrypted with AES-256-GCM outside Postgres.
           </p>
         </div>
         {signingInCount > 0 ? (
@@ -298,152 +345,275 @@ export default function VaultPanel({
                 </form>
               )}
 
-              {isEditing ? (
-                <form className="vault-form" onSubmit={(e) => handleSave(e, ch)}>
-                  <div className="vault-field">
-                    <label className="vault-field-label" htmlFor={`vault-id-${ch}`}>
-                      Email or username
-                    </label>
-                    <input
-                      id={`vault-id-${ch}`}
-                      type="text"
-                      autoComplete="username"
-                      placeholder={`Your ${CHANNEL_LABEL[ch]} email or handle`}
-                      value={identifier}
-                      onChange={(e) => setIdentifier(e.target.value)}
-                      className="vault-input"
-                      required
-                    />
-                  </div>
-
-                  <div className="vault-field">
-                    <label className="vault-field-label" htmlFor={`vault-pw-${ch}`}>
-                      Password {cred ? "(leave blank to keep current)" : ""}
-                    </label>
-                    <input
-                      id={`vault-pw-${ch}`}
-                      type="password"
-                      autoComplete="current-password"
-                      placeholder={cred ? "Leave blank to keep saved password" : "••••••••••••"}
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      className="vault-input"
-                      required={!cred}
-                    />
-                  </div>
-
-                  <div className="vault-adv-toggle">
+              {cred?.sessionStatus === "awaiting_browser" && !isEditing && (
+                <div className="vault-sso-box">
+                  <p className="vault-sso-note">
+                    Finish signing in to {CHANNEL_LABEL[ch]} with Google or Apple in your cloud
+                    browser tab, then tap Verify — your session stays cached with zero password
+                    stored.
+                  </p>
+                  <div className="vault-actions">
                     <button
                       type="button"
-                      className="vault-link-btn"
-                      onClick={() => setShowAdvanced((v) => !v)}
-                      aria-expanded={showAdvanced}
+                      className="button vault-btn"
+                      disabled={pending}
+                      onClick={() => handleVerifySso(ch)}
                     >
-                      {showAdvanced ? "− Hide 2FA authenticator key" : "+ Optional: add 2FA authenticator key"}
+                      I&apos;m signed in — verify ✓
+                    </button>
+                    {hasReadyNode && (
+                      <a
+                        href="/api/nodes/launch"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="button button-quiet vault-btn"
+                      >
+                        Open cloud browser ↗
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {isEditing ? (
+                <div className="vault-form">
+                  <div className="vault-sso-box">
+                    <p className="vault-sso-note">
+                      <strong>Use Google or Apple to sign in?</strong> Sign in once directly inside
+                      your cloud browser — Flock never asks for your Google or Apple password.
+                    </p>
+                    <button
+                      type="button"
+                      className="button vault-btn"
+                      disabled={pending}
+                      onClick={() => handleBrowserSso(ch)}
+                    >
+                      Continue with Google / Apple in browser ↗
                     </button>
                   </div>
 
-                  {showAdvanced && (
+                  <div className="vault-sso-divider" aria-hidden="true">
+                    <span>or save email &amp; password</span>
+                  </div>
+
+                  <form className="vault-form-inner" onSubmit={(e) => handleSave(e, ch)}>
                     <div className="vault-field">
-                      <label className="vault-field-label" htmlFor={`vault-totp-${ch}`}>
-                        Authenticator key or otpauth:// URI {cred?.hasTotp ? "(leave blank to keep saved key)" : "(optional)"}
+                      <label className="vault-field-label" htmlFor={`vault-id-${ch}`}>
+                        Email or username
                       </label>
                       <input
-                        id={`vault-totp-${ch}`}
-                        type="password"
-                        autoComplete="off"
-                        placeholder={
-                          cred?.hasTotp
-                            ? "Saved in Vault — paste new key to replace"
-                            : "JBSWY3DPEHPK3PXP or otpauth://totp/..."
-                        }
-                        value={totpSecret}
-                        disabled={clearTotp}
-                        onChange={(e) => setTotpSecret(e.target.value)}
+                        id={`vault-id-${ch}`}
+                        type="text"
+                        autoComplete="username"
+                        placeholder={`Your ${CHANNEL_LABEL[ch]} email or handle`}
+                        value={identifier}
+                        onChange={(e) => setIdentifier(e.target.value)}
                         className="vault-input"
+                        required
                       />
-                      {cred?.hasTotp && (
-                        <label className="checkline" style={{ marginTop: 4 }}>
-                          <input
-                            type="checkbox"
-                            checked={clearTotp}
-                            onChange={(e) => {
-                              setClearTotp(e.target.checked);
-                              if (e.target.checked) setTotpSecret("");
-                            }}
-                          />
-                          <span>Remove saved 2FA authenticator key</span>
-                        </label>
-                      )}
                     </div>
-                  )}
 
-                  <div className="vault-actions">
-                    <button type="submit" className="button vault-btn" disabled={pending}>
-                      {pending ? "Encrypting & signing in…" : "Save & sign in once"}
-                    </button>
-                    <button
-                      type="button"
-                      className="button button-quiet vault-btn"
-                      disabled={pending}
-                      onClick={() => setEditing(null)}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </form>
-              ) : (
-                <div className="vault-actions">
-                  <button
-                    type="button"
-                    className={cred ? "button button-quiet vault-btn" : "button vault-btn"}
-                    disabled={pending}
-                    onClick={() => openEditor(ch)}
-                  >
-                    {cred ? "Update login" : `Connect ${CHANNEL_LABEL[ch]}`}
-                  </button>
+                    <div className="vault-field">
+                      <label className="vault-field-label" htmlFor={`vault-pw-${ch}`}>
+                        Password{" "}
+                        {cred && cred.authMethod === "password"
+                          ? "(leave blank to keep current)"
+                          : ""}
+                      </label>
+                      <input
+                        id={`vault-pw-${ch}`}
+                        type="password"
+                        autoComplete="current-password"
+                        placeholder={
+                          cred && cred.authMethod === "password"
+                            ? "Leave blank to keep saved password"
+                            : "••••••••••••"
+                        }
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        className="vault-input"
+                        required={!cred || cred.authMethod !== "password"}
+                      />
+                    </div>
 
-                  {cred && cred.sessionStatus !== "signing_in" && (
-                    <button
-                      type="button"
-                      className="button button-quiet vault-btn"
-                      disabled={pending}
-                      onClick={() => handleRetrySignIn(ch)}
-                    >
-                      {cred.sessionStatus === "connected" ? "Re-verify" : "Sign in now"}
-                    </button>
-                  )}
-
-                  {cred && !isConfirmingRemove && (
-                    <button
-                      type="button"
-                      className="vault-danger-btn"
-                      disabled={pending}
-                      onClick={() => setConfirmRemove(ch)}
-                    >
-                      Remove
-                    </button>
-                  )}
-
-                  {cred && isConfirmingRemove && (
-                    <div className="vault-confirm-row" role="group" aria-label={`Confirm removing ${CHANNEL_LABEL[ch]}`}>
+                    <div className="vault-adv-toggle">
                       <button
                         type="button"
-                        className="vault-danger-confirm"
-                        disabled={pending}
-                        onClick={() => handleDelete(ch)}
+                        className="vault-link-btn"
+                        onClick={() => setShowAdvanced((v) => !v)}
+                        aria-expanded={showAdvanced}
                       >
-                        Confirm remove
+                        {showAdvanced
+                          ? "− Hide 2FA authenticator key"
+                          : "+ Optional: add 2FA authenticator key"}
+                      </button>
+                    </div>
+
+                    {showAdvanced && (
+                      <div className="vault-field">
+                        <label className="vault-field-label" htmlFor={`vault-totp-${ch}`}>
+                          Authenticator key or otpauth:// URI{" "}
+                          {cred?.hasTotp ? "(leave blank to keep saved key)" : "(optional)"}
+                        </label>
+                        <input
+                          id={`vault-totp-${ch}`}
+                          type="password"
+                          autoComplete="off"
+                          placeholder={
+                            cred?.hasTotp
+                              ? "Saved in Vault — paste new key to replace"
+                              : "JBSWY3DPEHPK3PXP or otpauth://totp/..."
+                          }
+                          value={totpSecret}
+                          disabled={clearTotp}
+                          onChange={(e) => setTotpSecret(e.target.value)}
+                          className="vault-input"
+                        />
+                        {cred?.hasTotp && (
+                          <label className="checkline" style={{ marginTop: 4 }}>
+                            <input
+                              type="checkbox"
+                              checked={clearTotp}
+                              onChange={(e) => {
+                                setClearTotp(e.target.checked);
+                                if (e.target.checked) setTotpSecret("");
+                              }}
+                            />
+                            <span>Remove saved 2FA authenticator key</span>
+                          </label>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="vault-actions">
+                      <button type="submit" className="button button-quiet vault-btn" disabled={pending}>
+                        {pending ? "Encrypting & signing in…" : "Save password & sign in"}
                       </button>
                       <button
                         type="button"
                         className="vault-link-btn"
                         disabled={pending}
-                        onClick={() => setConfirmRemove(null)}
+                        onClick={() => setEditing(null)}
                       >
-                        Keep
+                        Cancel
                       </button>
                     </div>
+                  </form>
+                </div>
+              ) : (
+                <div className="vault-actions">
+                  {!cred ? (
+                    <>
+                      <button
+                        type="button"
+                        className="button vault-btn"
+                        disabled={pending}
+                        onClick={() => handleBrowserSso(ch)}
+                      >
+                        Google / Apple ↗
+                      </button>
+                      <button
+                        type="button"
+                        className="button button-quiet vault-btn"
+                        disabled={pending}
+                        onClick={() => openEditor(ch)}
+                      >
+                        Email &amp; password
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      {cred.authMethod === "browser_session" ? (
+                        <>
+                          {cred.sessionStatus !== "awaiting_browser" && (
+                            <button
+                              type="button"
+                              className="button button-quiet vault-btn"
+                              disabled={pending}
+                              onClick={() => handleBrowserSso(ch)}
+                            >
+                              Reconnect in browser ↗
+                            </button>
+                          )}
+                          {cred.sessionStatus !== "signing_in" &&
+                            cred.sessionStatus !== "awaiting_browser" && (
+                              <button
+                                type="button"
+                                className="button button-quiet vault-btn"
+                                disabled={pending}
+                                onClick={() => handleVerifySso(ch)}
+                              >
+                                Verify session
+                              </button>
+                            )}
+                          <button
+                            type="button"
+                            className="vault-link-btn"
+                            disabled={pending}
+                            onClick={() => openEditor(ch)}
+                          >
+                            Use password instead
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="button button-quiet vault-btn"
+                            disabled={pending}
+                            onClick={() => openEditor(ch)}
+                          >
+                            Update login
+                          </button>
+                          {cred.sessionStatus !== "signing_in" && (
+                            <button
+                              type="button"
+                              className="button button-quiet vault-btn"
+                              disabled={pending}
+                              onClick={() => handleRetrySignIn(ch)}
+                            >
+                              {cred.sessionStatus === "connected" ? "Re-verify" : "Sign in now"}
+                            </button>
+                          )}
+                        </>
+                      )}
+
+                      {!isConfirmingRemove && (
+                        <button
+                          type="button"
+                          className="vault-danger-btn"
+                          disabled={pending}
+                          onClick={() => setConfirmRemove(ch)}
+                        >
+                          Remove
+                        </button>
+                      )}
+
+                      {isConfirmingRemove && (
+                        <div
+                          className="vault-confirm-row"
+                          role="group"
+                          aria-label={`Confirm removing ${CHANNEL_LABEL[ch]}`}
+                        >
+                          <button
+                            type="button"
+                            className="vault-danger-confirm"
+                            disabled={pending}
+                            onClick={() => handleDelete(ch)}
+                          >
+                            Confirm remove
+                          </button>
+                          <button
+                            type="button"
+                            className="vault-link-btn"
+                            disabled={pending}
+                            onClick={() => setConfirmRemove(null)}
+                          >
+                            Keep
+                          </button>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               )}

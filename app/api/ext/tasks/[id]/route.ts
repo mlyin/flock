@@ -175,12 +175,33 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
     if (task.kind === "sign_in" && task.channel) {
       const ch = task.channel as Channel;
+      const taskPayload = (task.payload ?? {}) as { mode?: string };
+      const mode = taskPayload.mode ?? "password";
+
+      // Opening a login tab for interactive Google / Apple SSO never marks the
+      // account connected on its own — it leaves the card in `awaiting_browser`
+      // until the seller finishes SSO and taps Verify.
+      if (mode === "open_login") {
+        await admin
+          .from("vault_credentials")
+          .update({
+            session_status: nextStatus === "done" ? "awaiting_browser" : "failed",
+            last_error: nextStatus === "done" ? null : errorText,
+            updated_at: now,
+          })
+          .eq("user_id", who.userId)
+          .eq("channel", ch);
+        return json({ ok: true, status: nextStatus });
+      }
+
       const nextVaultStatus =
         nextStatus === "done"
           ? "connected"
-          : nextStatus === "needs_seller"
-            ? "needs_2fa"
-            : "failed";
+          : mode === "verify_session"
+            ? "awaiting_browser"
+            : nextStatus === "needs_seller"
+              ? "needs_2fa"
+              : "failed";
 
       await admin
         .from("vault_credentials")

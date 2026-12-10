@@ -82,7 +82,7 @@ export async function POST(request: Request) {
     .eq("channel", channel)
     .maybeSingle();
 
-  if (!cred) {
+  if (!cred || !cred.password_enc) {
     return json({ available: false }, 404);
   }
 

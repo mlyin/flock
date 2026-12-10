@@ -4237,6 +4237,49 @@ td[data-cell="pick"] input { cursor: pointer; accent-color: var(--sage); }
   padding-top: 4px;
 }
 
+.vault-form-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.vault-sso-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-soft, #FAFAF8);
+  border: 1px solid var(--line, #E6E6E0);
+}
+
+.vault-sso-note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.48;
+  color: var(--muted, #5C5C57);
+}
+
+.vault-sso-note strong {
+  color: var(--ink, #111111);
+}
+
+.vault-sso-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted, #878780);
+  font-size: 12px;
+}
+
+.vault-sso-divider::before,
+.vault-sso-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line, #E6E6E0);
+}
+
 .vault-field {
   display: flex;
   flex-direction: column;
