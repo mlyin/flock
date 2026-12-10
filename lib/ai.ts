@@ -99,7 +99,8 @@ export async function generateGeminiJson<T>(
       schema: input.schema,
     },
     generation_config: {
-      max_output_tokens: input.maxOutputTokens ?? 4096,
+      thinking_level: "low",
+      max_output_tokens: Math.max(input.maxOutputTokens ?? 4096, 2048),
       temperature: input.temperature ?? 0.2,
     },
   });

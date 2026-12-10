@@ -3093,34 +3093,6 @@ async function runAgentTurn(
     });
 
     await sendAndLogSms(contact.user_id, contact.phone, reply, activeSession?.id ?? null);
-
-    // On a contact's very first iMessage conversation, also drop Flock's
-    // tappable contact card (.vcf with name + lime logo) once so they see
-    // "Flock" instead of a raw phone number.
-    if (sendblueConfigured()) {
-      const cardUrl = flockContactCardUrl();
-      const { count: sentCardCount } = await admin
-        .from("sms_messages")
-        .select("id", { count: "exact", head: true })
-        .eq("phone", contact.phone)
-        .eq("direction", "outbound")
-        .contains("media_urls", [cardUrl]);
-
-      if ((sentCardCount ?? 0) === 0) {
-        const sent = await sendSendblueMessage(contact.phone, "", cardUrl);
-        if (sent.ok) {
-          await logSms({
-            userId: contact.user_id,
-            sessionId: activeSession?.id ?? null,
-            phone: contact.phone,
-            direction: "outbound",
-            twilioSid: sent.sid || null,
-            body: "[Flock contact card]",
-            mediaUrls: [cardUrl],
-          });
-        }
-      }
-    }
   } catch (err) {
     console.error("[flock/sms-agent] turn failed:", err);
     await sendAndLogSms(

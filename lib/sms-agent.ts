@@ -449,8 +449,9 @@ export async function runConversationalSmsAgent(input: {
       tools: SMS_AGENT_TOOLS,
       store: false,
       generation_config: {
+        thinking_level: "low",
         temperature: 0.35,
-        max_output_tokens: 700,
+        max_output_tokens: 4096,
       },
     });
 
