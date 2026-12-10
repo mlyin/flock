@@ -150,7 +150,7 @@ describe("SMS formatting", () => {
     });
     expect(msg).toContain("@alex offered $55 on Depop");
     expect(msg).toContain("nets $52.74 vs $64 floor");
-    expect(msg).toContain("COUNTER 68");
+    expect(msg).toContain("counter at $68");
   });
 
   it("parses WEB / LOGIN / DASHBOARD into web_login command", () => {

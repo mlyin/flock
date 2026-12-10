@@ -41,6 +41,13 @@ import {
 } from "./sms";
 import { extractOnboardingChannels, formatMarketplaceNames } from "./vault";
 import {
+  runConversationalSmsAgent,
+  summarizeNetForChannels,
+  type AgentHistoryMessage,
+  type AgentStateSnapshot,
+  type AgentToolExecutors,
+} from "./sms-agent";
+import {
   downloadTwilioMedia,
   isImageMedia,
   isPhoneAllowed,
@@ -763,6 +770,18 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
     return { immediateReply: reply };
   }
 
+  // Primary Instinct-style conversational agent: understands natural human texts
+  // with full multi-turn memory and deterministic server tools — zero command
+  // syntax required. Falls back cleanly if GEMINI_API_KEY is unset.
+  if (geminiConfigured()) {
+    return {
+      immediateReply: null,
+      asyncWork: async () => {
+        await runAgentTurn(contact, activeSession, inbound.body, claim.id);
+      },
+    };
+  }
+
   // First-time conversational onboarding ("Hey! Where do you want to sell clothes?")
   // Lets new sellers reply naturally ("depop, mercari, vinted, therealreal") and
   // jump straight into one-time Vault sign-in without ever typing LOGIN or VAULT.
@@ -1365,7 +1384,7 @@ async function processMediaIntake(
       ]);
       if ((vaultCount ?? 0) === 0 && (sessionCount ?? 0) <= 1) {
         vaultPrompt =
-          "First time? Text VAULT anytime to save your Depop/Poshmark/eBay/FB logins once (encrypted) so I sign in automatically.";
+          "Whenever you want to link your accounts, just tell me which marketplaces you sell on and I'll send you a 1-click encrypted link.";
       }
     } catch {
       vaultPrompt = null;
@@ -2162,7 +2181,7 @@ export async function notifySmsCompsReady(
 
     const body =
       `eBay sold comps for ${item.title}: ${stats.n} sales, $${band.low.toFixed(0)}–$${band.high.toFixed(0)} (median $${band.suggested.toFixed(0)}). ` +
-      `Updated to ask $${pricing.ask} / floor $${pricing.floor}. Text YES to list, or send your own price.`;
+      `Updated to $${pricing.ask} ask / $${pricing.floor} floor — want me to put it up, or change the numbers?`;
 
     await sendAndLogSms(userId, session.phone as string, body, session.id as string);
   } catch {
@@ -2445,4 +2464,621 @@ export async function processIncomingMessagesForSms(
   }
 
   return handled;
+}
+
+/* ==========================================================================
+   Instinct-style Conversational Agent Turn Runner (Gemini + Deterministic Tools)
+   ========================================================================== */
+
+async function runAgentTurn(
+  contact: ContactRow,
+  activeSession: SessionRow | null,
+  latestMessage: string,
+  currentInboundLogId: string | null
+): Promise<void> {
+  const admin = supabaseAdmin();
+  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://www.sellonflock.com").replace(/\/$/, "");
+
+  try {
+    // 1. Load live seller context & recent conversation history in parallel.
+    const [historyRes, vaultRes, profileRes, nodeRes, itemsRes] = await Promise.all([
+      admin
+        .from("sms_messages")
+        .select("id, direction, body, media_urls")
+        .eq("phone", contact.phone)
+        .eq("user_id", contact.user_id)
+        .order("created_at", { ascending: false })
+        .limit(16),
+      admin
+        .from("vault_credentials")
+        .select("channel, session_status, last_error")
+        .eq("user_id", contact.user_id),
+      admin
+        .from("profiles")
+        .select("preferred_channels, onboarded_at")
+        .eq("id", contact.user_id)
+        .maybeSingle(),
+      admin
+        .from("nodes")
+        .select("id, status, url")
+        .eq("user_id", contact.user_id)
+        .in("status", ["ready", "paused"])
+        .maybeSingle(),
+      admin
+        .from("items")
+        .select("id, title, status, list_price, floor_price, listings (id, channel, status, price, url)")
+        .eq("user_id", contact.user_id)
+        .order("created_at", { ascending: false })
+        .limit(10),
+    ]);
+
+    const historyRows = ((historyRes.data ?? []) as Array<{
+      id: string;
+      direction: "inbound" | "outbound";
+      body: string | null;
+      media_urls: unknown;
+    }>)
+      .filter((r) => r.id !== currentInboundLogId)
+      .reverse();
+
+    const history: AgentHistoryMessage[] = historyRows.map((r) => ({
+      direction: r.direction,
+      body: r.body ?? "",
+      hasMedia: Array.isArray(r.media_urls) && r.media_urls.length > 0,
+    }));
+
+    const vaultAccounts = ((vaultRes.data ?? []) as Array<{
+      channel: Channel;
+      session_status: string;
+      last_error: string | null;
+    }>).map((v) => ({
+      channel: v.channel,
+      status: v.session_status,
+      lastError: v.last_error,
+    }));
+
+    const preferredChannels = Array.isArray(profileRes.data?.preferred_channels)
+      ? (profileRes.data.preferred_channels as Channel[])
+      : contact.default_channels ?? DEFAULT_SMS_CHANNELS;
+
+    const onboardingDone =
+      contact.onboarding_stage === "done" ||
+      Boolean(profileRes.data?.onboarded_at) ||
+      vaultAccounts.length > 0;
+
+    let activeDraft: AgentStateSnapshot["activeDraft"] = null;
+    if (activeSession?.item_id) {
+      const draftItem = await getItemById(contact.user_id, activeSession.item_id);
+      if (draftItem) {
+        const chs = activeSession.channels?.length
+          ? activeSession.channels
+          : contact.default_channels;
+        const ask = num(activeSession.suggested_price) ?? num(draftItem.list_price);
+        const floor = num(activeSession.floor_price) ?? num(draftItem.floor_price);
+        const netInfo = ask ? summarizeNetForChannels(ask, chs) : null;
+        activeDraft = {
+          itemId: draftItem.id,
+          title: draftItem.title,
+          brand: draftItem.brand,
+          size: draftItem.size,
+          condition: draftItem.condition,
+          flaws: draftItem.flaws ?? [],
+          askPrice: ask,
+          floorPrice: floor,
+          channels: chs,
+          bestChannel: netInfo?.bestChannel ?? null,
+          bestNet: netInfo?.bestNet ?? null,
+          pendingQuestions: activeSession.pending_questions ?? [],
+          stage: activeSession.stage,
+        };
+      }
+    }
+
+    let pendingBuyerMessage: AgentStateSnapshot["pendingBuyerMessage"] = null;
+    if (activeSession?.last_offer_message_id) {
+      const { data: msg } = await admin
+        .from("messages")
+        .select("*, items (id, sku, title, brand, floor_price, list_price, cost_basis)")
+        .eq("id", activeSession.last_offer_message_id)
+        .eq("user_id", contact.user_id)
+        .maybeSingle();
+      if (msg) {
+        const scored = scoreOffer(msg as unknown as MessageRow);
+        const verdict = scored ? judgeOffer(scored) : null;
+        const msgItem = msg.items as unknown as { title?: string } | null;
+        pendingBuyerMessage = {
+          messageId: msg.id as string,
+          channel: msg.channel as Channel,
+          itemTitle: msgItem?.title ?? activeDraft?.title ?? "your item",
+          buyerHandle:
+            (msg.buyer_handle as string | null) ?? (msg.sender as string | null) ?? "a buyer",
+          kind: (msg.kind as string) ?? "message",
+          offerAmount: scored?.amount ?? null,
+          netIfAccepted: scored?.net ?? null,
+          floorPrice: scored?.floor ?? null,
+          suggestedCounter: verdict?.counterAt ?? null,
+          body: (msg.body as string | null) ?? null,
+        };
+      }
+    }
+
+    const recentItemsRaw = (itemsRes.data ?? []) as Array<{
+      id: string;
+      title: string;
+      status: string;
+      list_price: number | string | null;
+      floor_price: number | string | null;
+      listings: Array<{
+        id: string;
+        channel: Channel;
+        status: string;
+        price: number | string | null;
+        url: string | null;
+      }> | null;
+    }>;
+
+    const recentItems: AgentStateSnapshot["recentItems"] = recentItemsRaw.map((it) => {
+      const ls = it.listings ?? [];
+      return {
+        id: it.id,
+        title: it.title,
+        status: it.status,
+        askPrice: num(it.list_price),
+        floorPrice: num(it.floor_price),
+        liveChannels: ls.filter((l) => l.status === "live").map((l) => l.channel),
+        draftChannels: ls.filter((l) => l.status === "draft").map((l) => l.channel),
+      };
+    });
+
+    const state: AgentStateSnapshot = {
+      onboardingDone,
+      preferredChannels,
+      vaultAccounts,
+      activeDraft,
+      pendingBuyerMessage,
+      recentItems,
+      hasReadyNode: Boolean(nodeRes.data && nodeRes.data.status === "ready"),
+      useHouseNode: contact.use_house_node,
+    };
+
+    // Helper: match an item by natural query ("jacket", "jeans") or fall back to active draft.
+    const resolveTargetItem = async (query?: string): Promise<ItemRow | null> => {
+      if (query && query.trim()) {
+        const needle = query.trim().toLowerCase();
+        const hit = recentItemsRaw.find(
+          (it) => it.status !== "sold" && it.title.toLowerCase().includes(needle)
+        );
+        if (hit) return getItemById(contact.user_id, hit.id);
+      }
+      if (activeSession?.item_id) {
+        return getItemById(contact.user_id, activeSession.item_id);
+      }
+      const firstOpen = recentItemsRaw.find((it) => it.status !== "sold");
+      return firstOpen ? getItemById(contact.user_id, firstOpen.id) : null;
+    };
+
+    const tools: AgentToolExecutors = {
+      saveMarketplaces: async (channels) => {
+        const now = new Date().toISOString();
+        const smsChannels = channels.filter((c) => !isConsignment(c));
+
+        await admin
+          .from("sms_contacts")
+          .update({
+            ...(smsChannels.length > 0 ? { default_channels: smsChannels } : {}),
+            onboarding_stage: "done",
+          })
+          .eq("id", contact.id);
+
+        await admin
+          .from("profiles")
+          .update({ preferred_channels: channels, onboarded_at: now })
+          .eq("id", contact.user_id);
+
+        if (activeSession?.id && smsChannels.length > 0) {
+          await admin
+            .from("sms_sessions")
+            .update({ channels: smsChannels, updated_at: now })
+            .eq("id", activeSession.id);
+        }
+
+        const connectedSet = new Set(
+          vaultAccounts.filter((v) => v.status === "connected").map((v) => v.channel)
+        );
+        const unconnected = channels.filter((c) => !connectedSet.has(c));
+        const connectPath =
+          unconnected.length > 0 ? `/vault?connect=${unconnected.join(",")}` : "/vault";
+        const link = await mintFirstPartyLink(contact, connectPath);
+
+        return {
+          ok: true,
+          savedMarketplaces: formatMarketplaceNames(channels),
+          unconnectedMarketplaces: formatMarketplaceNames(unconnected),
+          vaultUrl: link ?? `${siteUrl}${connectPath}`,
+        };
+      },
+
+      getVaultLink: async (channels) => {
+        const path =
+          channels && channels.length > 0 ? `/vault?connect=${channels.join(",")}` : "/vault";
+        const link = await mintFirstPartyLink(contact, path);
+        return {
+          ok: true,
+          vaultUrl: link ?? `${siteUrl}${path}`,
+          note: link
+            ? "1-click sign-in link straight to encrypted Marketplace Vault."
+            : "Guest on shared house account — can sign in with email or ask for their own private browser.",
+        };
+      },
+
+      getWebClosetLink: async () => {
+        const link = await mintFirstPartyLink(contact, "/");
+        return {
+          ok: true,
+          webUrl: link ?? `${siteUrl}/login`,
+        };
+      },
+
+      submitVerificationCode: async (code, channel) => {
+        const message = await handleVerifyCode(contact, code, channel);
+        return { ok: true, message };
+      },
+
+      updateCurrentItem: async (patch) => {
+        if (!activeSession?.item_id) {
+          return { ok: false, error: "No draft item is currently open." };
+        }
+        const item = await getItemById(contact.user_id, activeSession.item_id);
+        if (!item) return { ok: false, error: "Couldn't find that item." };
+
+        const updates: Record<string, unknown> = {};
+        if (patch.title) updates.title = patch.title;
+        if (patch.brand) updates.brand = patch.brand;
+        if (patch.size) updates.size = patch.size;
+        if (patch.condition) updates.condition = patch.condition;
+        if (patch.color) updates.color = patch.color;
+        if (patch.material) updates.material = patch.material;
+        if (patch.clearFlaws) {
+          updates.flaws = [];
+        } else if (patch.addFlaws?.length) {
+          updates.flaws = [...new Set([...(item.flaws ?? []), ...patch.addFlaws])];
+        }
+        if (patch.notes) {
+          updates.notes = [item.notes, patch.notes].filter(Boolean).join("\n");
+        }
+
+        const nextChannels = patch.channels?.length
+          ? patch.channels
+          : activeSession.channels?.length
+            ? activeSession.channels
+            : contact.default_channels;
+        const nextAsk = patch.askPrice ?? num(activeSession.suggested_price) ?? num(item.list_price) ?? 40;
+        const nextFloor = Math.min(
+          nextAsk,
+          patch.floorPrice ?? num(activeSession.floor_price) ?? num(item.floor_price) ?? Math.round(nextAsk * 0.8)
+        );
+        updates.list_price = nextAsk;
+        updates.floor_price = nextFloor;
+
+        await admin.from("items").update(updates).eq("id", item.id).eq("user_id", contact.user_id);
+        await admin
+          .from("sms_sessions")
+          .update({
+            stage: "confirming",
+            pending_questions: [],
+            suggested_price: nextAsk,
+            floor_price: nextFloor,
+            channels: nextChannels,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", activeSession.id);
+
+        const refreshed = (await getItemById(contact.user_id, item.id)) ?? item;
+        if (patch.brand && !refreshed.comps) {
+          await queueCompsTask(contact.user_id, refreshed);
+        }
+
+        const net = summarizeNetForChannels(nextAsk, nextChannels);
+        return {
+          ok: true,
+          title: refreshed.title,
+          size: refreshed.size,
+          condition: refreshed.condition,
+          askPrice: nextAsk,
+          floorPrice: nextFloor,
+          channels: net.marketplaceList,
+          bestChannel: net.bestChannelLabel,
+          bestNet: net.bestNet,
+        };
+      },
+
+      publishCurrentItem: async (opts) => {
+        if (!activeSession?.item_id) {
+          return { ok: false, error: "No draft item is ready to post yet — ask for a photo first." };
+        }
+        const item = await getItemById(contact.user_id, activeSession.item_id);
+        if (!item) return { ok: false, error: "Couldn't find that item." };
+
+        const ask = opts.askPrice ?? num(activeSession.suggested_price) ?? num(item.list_price) ?? 40;
+        const floor = Math.min(
+          ask,
+          opts.floorPrice ?? num(activeSession.floor_price) ?? num(item.floor_price) ?? Math.round(ask * 0.8)
+        );
+        const channels = opts.channels?.length
+          ? opts.channels
+          : activeSession.channels?.length
+            ? activeSession.channels
+            : contact.default_channels;
+
+        await admin
+          .from("items")
+          .update({ list_price: ask, floor_price: floor, review_state: "confirmed" })
+          .eq("id", item.id)
+          .eq("user_id", contact.user_id);
+
+        const refreshed = (await getItemById(contact.user_id, item.id)) ?? item;
+        const { queued, hasNode } = await draftAndQueueChannels(contact.user_id, refreshed, channels, ask);
+
+        await admin
+          .from("sms_sessions")
+          .update({
+            stage: "queued",
+            suggested_price: ask,
+            floor_price: floor,
+            channels: queued.length ? queued : channels,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", activeSession.id);
+
+        return {
+          ok: true,
+          title: item.title,
+          askPrice: ask,
+          floorPrice: floor,
+          queuedMarketplaces: formatMarketplaceNames(queued.length ? queued : channels),
+          browserOnline: hasNode,
+        };
+      },
+
+      cancelCurrentDraft: async () => {
+        if (activeSession?.id) {
+          await admin
+            .from("sms_sessions")
+            .update({ stage: "cancelled", updated_at: new Date().toISOString() })
+            .eq("id", activeSession.id);
+        }
+        return { ok: true };
+      },
+
+      getClosetOverview: async () => {
+        const [{ data: items }, { data: sales }] = await Promise.all([
+          admin
+            .from("items")
+            .select("id, title, status, list_price, floor_price, listings (channel, status, url)")
+            .eq("user_id", contact.user_id)
+            .order("created_at", { ascending: false })
+            .limit(12),
+          admin
+            .from("sales")
+            .select("sold_price, fees (amount)")
+            .eq("user_id", contact.user_id),
+        ]);
+
+        const rows = (items ?? []) as Array<{
+          title: string;
+          status: string;
+          list_price: number | string | null;
+          floor_price: number | string | null;
+          listings: Array<{ channel: Channel; status: string; url: string | null }> | null;
+        }>;
+
+        const totalSales = (sales ?? []).length;
+        const totalNet = (sales ?? []).reduce((sum, s) => {
+          const gross = num((s as { sold_price: number | string }).sold_price) ?? 0;
+          const feeSum = ((s as { fees?: Array<{ amount: number | string }> }).fees ?? []).reduce(
+            (fs, f) => fs + (num(f.amount) ?? 0),
+            0
+          );
+          return sum + Math.max(0, gross - feeSum);
+        }, 0);
+
+        return {
+          ok: true,
+          itemCount: rows.length,
+          totalSales,
+          totalNetProceeds: Math.round(totalNet * 100) / 100,
+          vaultConnected: vaultAccounts.filter((v) => v.status === "connected").map((v) => v.channel),
+          items: rows.map((it) => ({
+            title: it.title,
+            status: it.status,
+            ask: num(it.list_price),
+            floor: num(it.floor_price),
+            liveOn: (it.listings ?? []).filter((l) => l.status === "live").map((l) => l.channel),
+            draftOn: (it.listings ?? []).filter((l) => l.status === "draft").map((l) => l.channel),
+          })),
+        };
+      },
+
+      repriceItems: async (opts) => {
+        const targets: ItemRow[] = [];
+        if (opts.scope === "all_active") {
+          for (const it of recentItemsRaw) {
+            if (it.status === "sold") continue;
+            if (opts.itemQuery && !it.title.toLowerCase().includes(opts.itemQuery.toLowerCase())) {
+              continue;
+            }
+            const full = await getItemById(contact.user_id, it.id);
+            if (full) targets.push(full);
+          }
+        } else {
+          const one = await resolveTargetItem(opts.itemQuery);
+          if (one) targets.push(one);
+        }
+
+        if (targets.length === 0) {
+          return { ok: false, error: "No matching active items found to reprice." };
+        }
+
+        const results: Array<{ title: string; oldAsk: number; newAsk: number; floor: number; hitFloor: boolean }> = [];
+        for (const item of targets) {
+          const currentAsk = num(item.list_price) ?? 40;
+          const floor = Math.min(currentAsk, num(item.floor_price) ?? Math.round(currentAsk * 0.8));
+
+          let nextAsk: number;
+          let hitFloor = false;
+          if (opts.mode === "set_to_floor") {
+            nextAsk = floor;
+            hitFloor = true;
+          } else if (opts.mode === "set_exact" && opts.amount != null) {
+            nextAsk = Math.max(floor, Math.round(opts.amount));
+            hitFloor = opts.amount <= floor;
+          } else {
+            const drop = computePriceDrop({
+              currentAsk,
+              floor,
+              mode: opts.mode === "percent_drop" ? "percent" : "dollars",
+              amount: opts.amount ?? 10,
+            });
+            nextAsk = drop.nextAsk;
+            hitFloor = drop.hitFloor;
+          }
+
+          await admin
+            .from("items")
+            .update({ list_price: nextAsk })
+            .eq("id", item.id)
+            .eq("user_id", contact.user_id);
+
+          await admin
+            .from("listings")
+            .update({ price: nextAsk })
+            .eq("item_id", item.id)
+            .eq("user_id", contact.user_id)
+            .in("status", ["draft", "live"]);
+
+          if (activeSession?.item_id === item.id) {
+            await admin
+              .from("sms_sessions")
+              .update({ suggested_price: nextAsk, updated_at: new Date().toISOString() })
+              .eq("id", activeSession.id);
+          }
+
+          results.push({ title: item.title, oldAsk: currentAsk, newAsk: nextAsk, floor, hitFloor });
+        }
+
+        return { ok: true, updated: results };
+      },
+
+      respondToBuyer: async (opts) => {
+        if (!activeSession?.last_offer_message_id) {
+          return { ok: false, error: "There is no open buyer offer or question right now." };
+        }
+
+        if (opts.action === "reply") {
+          const text = (opts.message ?? "").trim();
+          if (!text) return { ok: false, error: "Message text is required." };
+
+          const { data: pendingMsg } = await admin
+            .from("messages")
+            .select("id, channel, item_id, thread_id, buyer_handle, sender")
+            .eq("id", activeSession.last_offer_message_id)
+            .eq("user_id", contact.user_id)
+            .maybeSingle();
+
+          if (!pendingMsg) return { ok: false, error: "Couldn't find that buyer message." };
+
+          const channel = pendingMsg.channel as Channel;
+          await queueReplyTask({
+            userId: contact.user_id,
+            channel,
+            itemId: (pendingMsg.item_id as string | null) ?? activeSession.item_id,
+            messageId: pendingMsg.id as string,
+            threadId: (pendingMsg.thread_id as string | null) ?? null,
+            buyerHandle:
+              (pendingMsg.buyer_handle as string | null) ??
+              (pendingMsg.sender as string | null) ??
+              "buyer",
+            replyText: text,
+            move: "answer",
+            counterAt: null,
+          });
+
+          await admin
+            .from("sms_sessions")
+            .update({ last_offer_message_id: null, updated_at: new Date().toISOString() })
+            .eq("id", activeSession.id);
+
+          return { ok: true, channel: CHANNEL_LABEL[channel], queuedReply: text };
+        }
+
+        const offerCmd =
+          opts.action === "accept"
+            ? ({ kind: "accept_offer" } as const)
+            : opts.action === "counter"
+              ? ({ kind: "counter_offer", amount: opts.amount ?? 0 } as const)
+              : ({ kind: "decline_offer" } as const);
+
+        if (offerCmd.kind === "counter_offer" && offerCmd.amount <= 0) {
+          return { ok: false, error: "Specify a counter-offer price." };
+        }
+
+        const outcome = await handleOfferResponse(contact, activeSession, offerCmd);
+        return { ok: true, summary: outcome };
+      },
+
+      markItemSold: async (opts) => {
+        const target = await resolveTargetItem(opts.itemQuery);
+        if (!target) return { ok: false, error: "No matching active item found to mark sold." };
+
+        const targetSession: SessionRow | null =
+          activeSession?.item_id === target.id
+            ? activeSession
+            : {
+                id: activeSession?.id ?? "",
+                phone: contact.phone,
+                user_id: contact.user_id,
+                item_id: target.id,
+                stage: "listed",
+                pending_photo_ids: [],
+                pending_questions: [],
+                suggested_price: target.list_price,
+                floor_price: target.floor_price,
+                channels: contact.default_channels,
+                last_offer_message_id: null,
+              };
+
+        const summary = await handleMarkSold(contact, targetSession, {
+          kind: "mark_sold",
+          channel: opts.channel,
+          price: opts.price,
+        });
+        return { ok: true, summary };
+      },
+
+      setupPersonalBrowser: async () => {
+        void provisionPersonalNodeForSms(contact);
+        return {
+          ok: true,
+          note: "Started spinning up their private browser node and Vault; they'll get a text once it's ready.",
+        };
+      },
+    };
+
+    const reply = await runConversationalSmsAgent({
+      latestMessage,
+      history,
+      state,
+      tools,
+    });
+
+    await sendAndLogSms(contact.user_id, contact.phone, reply, activeSession?.id ?? null);
+  } catch (err) {
+    console.error("[flock/sms-agent] turn failed:", err);
+    await sendAndLogSms(
+      contact.user_id,
+      contact.phone,
+      "Hit a quick snag on my end — mind saying that again?",
+      activeSession?.id ?? null
+    );
+  }
 }

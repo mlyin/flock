@@ -91,7 +91,7 @@ export default function Landing() {
               <h2>Know your real payout</h2>
               <p>
                 See recent sold comps and exact net proceeds after each marketplace&apos;s
-                fees. Reply <code>YES</code> to list, or adjust your ask and floor anytime.
+                fees. Just say the word to list, or tweak your ask and floor anytime.
               </p>
             </div>
             <div className="l2-step">

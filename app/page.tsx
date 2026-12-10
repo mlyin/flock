@@ -119,8 +119,8 @@ export default async function Inventory({
             <div className="empty-studio-card">
               <strong>Text a photo on iMessage</strong>
               <p>
-                Send any garment photo to <strong>(929) 364-9402</strong>, then reply{" "}
-                <code>YES</code> to list across your marketplaces.
+                Send any garment photo to <strong>(929) 364-9402</strong> and chat naturally —
+                Flock prices, lists across your marketplaces, and handles offers.
               </p>
               <a href="sms:+19293649402" className="l2-btn l2-btn-blue l2-btn-sm">
                 Text (929) 364-9402

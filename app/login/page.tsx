@@ -5,7 +5,7 @@ import { supabaseConfigured } from "@/lib/supabase/server";
 export const dynamic = "force-dynamic";
 
 const IMESSAGE_NUMBER = "(929) 364-9402";
-const IMESSAGE_HREF = "sms:+19293649402?&body=WEB";
+const IMESSAGE_HREF = "sms:+19293649402";
 
 export default async function LoginPage({
   searchParams,
@@ -51,11 +51,11 @@ export default async function LoginPage({
 
           <div className="gate-imessage">
             <p>
-              <strong>Already texting Flock?</strong> Text <code>WEB</code> to{" "}
+              <strong>Already texting Flock?</strong> Ask{" "}
               <a href={IMESSAGE_HREF} className="gate-imessage-link">
                 {IMESSAGE_NUMBER}
               </a>{" "}
-              for a one-click sign-in link.
+              to open your closet and it&apos;ll send a one-click sign-in link.
             </p>
           </div>
         </div>

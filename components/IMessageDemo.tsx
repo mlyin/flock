@@ -40,13 +40,13 @@ export default function IMessageDemo() {
 
         <div className="imsg-group imsg-group-flock">
           <div className="imsg-bubble imsg-bubble-flock">
-            Carhartt Detroit Jacket, size L. Recent sales average $148 — suggest asking $155
-            with a $120 floor. Reply YES to list.
+            Carhartt Detroit Jacket, size L. Recent sales average $148 — I&apos;d ask $155 with
+            a $120 floor. Want me to put it up?
           </div>
         </div>
 
         <div className="imsg-group imsg-group-user">
-          <div className="imsg-bubble imsg-bubble-user">YES</div>
+          <div className="imsg-bubble imsg-bubble-user">yeah go for it</div>
           <span className="imsg-delivered">Delivered</span>
         </div>
 

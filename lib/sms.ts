@@ -358,8 +358,8 @@ export function formatIntakeReply(input: {
 
   const cta =
     qs.length > 0
-      ? `Reply with answers or price (e.g. "ask 90 floor 70"), or text YES to list on ${formatChannelList(input.channels)}.`
-      : `Text YES to list on ${formatChannelList(input.channels)}, or reply with price/channel changes (e.g. "ask 90 floor 70" or "only depop ebay").`;
+      ? `Just let me know on those, or say the word if you want me to put it up on ${formatChannelList(input.channels)}.`
+      : `Want me to put it up on ${formatChannelList(input.channels)}, or tweak the price or channels?`;
 
   return [header, flawLine, priceLine, qBlock, cta, input.vaultPrompt || null]
     .filter(Boolean)
@@ -432,8 +432,10 @@ export function formatOfferSms(input: {
     const floorText = input.floor != null ? ` vs $${input.floor.toFixed(0)} floor` : "";
     const econ = netText ? ` (${netText}${floorText})` : "";
     const counterHint =
-      input.suggestedCounter != null ? `COUNTER ${Math.round(input.suggestedCounter)}` : "COUNTER <price>";
-    return `${input.buyerHandle} offered $${input.offerAmount.toFixed(0)} on ${label} for ${input.itemTitle}${econ}. Reply ACCEPT, ${counterHint}, or PASS.`;
+      input.suggestedCounter != null
+        ? `counter at $${Math.round(input.suggestedCounter)}`
+        : "send a counter";
+    return `${input.buyerHandle} offered $${input.offerAmount.toFixed(0)} on ${label} for ${input.itemTitle}${econ}. Want me to ${counterHint}, take it, or pass?`;
   }
   const snippet = (input.body ?? "").trim().slice(0, 180);
   return `${input.buyerHandle} on ${label} (${input.itemTitle}): "${snippet}" — reply with your answer and I'll send it.`;
@@ -444,16 +446,8 @@ export function formatOnboardingPrompt(): string {
 }
 
 export function formatHelpSms(opts: { vaultUrl?: string | null; connectedCount?: number } = {}): string {
-  const vaultLine =
-    opts.connectedCount && opts.connectedCount > 0
-      ? `Vault: ${opts.connectedCount} marketplace account${opts.connectedCount === 1 ? "" : "s"} connected (text VAULT to manage).`
-      : opts.vaultUrl
-        ? `First time? Save your marketplace logins once in your encrypted Vault (never text passwords here):\n${opts.vaultUrl}`
-        : "First time? Text VAULT to connect your Depop, Poshmark, eBay & FB accounts once in your encrypted Vault (never text passwords here) — or just send a photo to try it first.";
-
-  return [
-    "Text a photo (HEIC or JPEG) of any item to list it across Depop, FB, eBay, Poshmark, Mercari, Vinted & Grailed.",
-    vaultLine,
-    "Commands: YES (list it), ask 90 floor 70, DROP 10%, LIQUIDATE, only depop poshmark, ACCEPT / COUNTER 75 / PASS, SOLD, STATUS, VAULT, WEB, CANCEL.",
-  ].join("\n");
+  if (!opts.connectedCount && opts.vaultUrl) {
+    return `Hey! Just text me photos of anything you want to sell, or tell me which marketplaces you use so I can get them linked up in your encrypted Vault:\n${opts.vaultUrl}`;
+  }
+  return "Just text me like normal — send photos of clothes to list, ask to change prices or check what's live, or let me know when something sells.";
 }

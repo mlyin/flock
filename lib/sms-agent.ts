@@ -1,0 +1,621 @@
+import type { Interactions } from "@google/genai";
+import { createGeminiClient, GEMINI_FAST_MODEL } from "./ai";
+import { CHANNEL_LABEL, CHANNELS, isConsignment, projectedNet, type Channel } from "./fees";
+import { VAULT_CHANNELS, VAULT_CHANNEL_SHORT, formatMarketplaceNames } from "./vault";
+
+/**
+ * True conversational iMessage reselling agent (Instinct-style).
+ *
+ * Replaces command-driven regex menus with a real multi-turn Gemini tool-calling
+ * loop grounded in live Supabase state and deterministic server tools.
+ *
+ * Hard invariants:
+ *   - Never invents prices, fee rates, or sales facts — every mutation & quote
+ *     comes back from deterministic tool handlers (`lib/fees.ts`, `lib/negotiate.ts`,
+ *     `lib/sms.ts`).
+ *   - Never accepts raw passwords over iMessage — always routes credential setup
+ *     to a 1-click encrypted Vault link (`/vault?connect=...`).
+ *   - Never outputs command syntax or ALL-CAPS keyword menus ("YES", "VAULT",
+ *     "ASK 95 FLOOR 75", "DROP 10%", "LIQUIDATE", "STATUS", "WEB").
+ */
+
+export type AgentHistoryMessage = {
+  direction: "inbound" | "outbound";
+  body: string;
+  hasMedia?: boolean;
+};
+
+export type AgentStateSnapshot = {
+  onboardingDone: boolean;
+  preferredChannels: Channel[];
+  vaultAccounts: Array<{ channel: Channel; status: string; lastError?: string | null }>;
+  activeDraft: {
+    itemId: string;
+    title: string;
+    brand: string | null;
+    size: string | null;
+    condition: string;
+    flaws: string[];
+    askPrice: number | null;
+    floorPrice: number | null;
+    channels: Channel[];
+    bestChannel: Channel | null;
+    bestNet: number | null;
+    pendingQuestions: string[];
+    stage: string;
+  } | null;
+  pendingBuyerMessage: {
+    messageId: string;
+    channel: Channel;
+    itemTitle: string;
+    buyerHandle: string;
+    kind: string;
+    offerAmount: number | null;
+    netIfAccepted: number | null;
+    floorPrice: number | null;
+    suggestedCounter: number | null;
+    body: string | null;
+  } | null;
+  recentItems: Array<{
+    id: string;
+    title: string;
+    status: string;
+    askPrice: number | null;
+    floorPrice: number | null;
+    liveChannels: Channel[];
+    draftChannels: Channel[];
+  }>;
+  hasReadyNode: boolean;
+  useHouseNode: boolean;
+};
+
+export type AgentToolExecutors = {
+  saveMarketplaces: (channels: Channel[]) => Promise<Record<string, unknown>>;
+  getVaultLink: (channels?: Channel[]) => Promise<Record<string, unknown>>;
+  getWebClosetLink: () => Promise<Record<string, unknown>>;
+  submitVerificationCode: (code: string, channel?: Channel) => Promise<Record<string, unknown>>;
+  updateCurrentItem: (patch: {
+    title?: string;
+    brand?: string;
+    size?: string;
+    condition?: string;
+    color?: string;
+    material?: string;
+    addFlaws?: string[];
+    clearFlaws?: boolean;
+    notes?: string;
+    askPrice?: number;
+    floorPrice?: number;
+    channels?: Channel[];
+  }) => Promise<Record<string, unknown>>;
+  publishCurrentItem: (opts: {
+    askPrice?: number;
+    floorPrice?: number;
+    channels?: Channel[];
+  }) => Promise<Record<string, unknown>>;
+  cancelCurrentDraft: () => Promise<Record<string, unknown>>;
+  getClosetOverview: () => Promise<Record<string, unknown>>;
+  repriceItems: (opts: {
+    scope: "current" | "all_active";
+    mode: "percent_drop" | "dollar_drop" | "set_to_floor" | "set_exact";
+    amount?: number;
+    itemQuery?: string;
+  }) => Promise<Record<string, unknown>>;
+  respondToBuyer: (opts: {
+    action: "accept" | "counter" | "decline" | "reply";
+    amount?: number;
+    message?: string;
+  }) => Promise<Record<string, unknown>>;
+  markItemSold: (opts: {
+    itemQuery?: string;
+    channel?: Channel;
+    price?: number;
+  }) => Promise<Record<string, unknown>>;
+  setupPersonalBrowser: () => Promise<Record<string, unknown>>;
+};
+
+const CHANNEL_ENUM = [...VAULT_CHANNELS];
+
+export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
+  {
+    type: "function",
+    name: "save_marketplaces",
+    description:
+      "Save the marketplaces the seller wants to sell clothes on, mark first-time onboarding complete, and return a 1-click encrypted Vault link pre-queued for any marketplaces that aren't connected yet.",
+    parameters: {
+      type: "object",
+      properties: {
+        channels: {
+          type: "array",
+          items: { type: "string", enum: CHANNEL_ENUM },
+          description: "Marketplaces the seller named (e.g. ['depop', 'mercari', 'vinted', 'therealreal']).",
+        },
+      },
+      required: ["channels"],
+    },
+  },
+  {
+    type: "function",
+    name: "get_vault_link",
+    description:
+      "Generate a 1-click encrypted Vault link so the seller can connect, update, or check marketplace logins safely without ever texting passwords.",
+    parameters: {
+      type: "object",
+      properties: {
+        channels: {
+          type: "array",
+          items: { type: "string", enum: CHANNEL_ENUM },
+          description: "Optional specific marketplaces to pre-select in the Vault.",
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "get_web_closet_link",
+    description: "Generate a 1-click sign-in link to open the seller's Flock web closet in a browser.",
+    parameters: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    type: "function",
+    name: "submit_verification_code",
+    description:
+      "Submit an SMS/email verification (2FA) code for a marketplace currently waiting to finish signing in.",
+    parameters: {
+      type: "object",
+      properties: {
+        code: { type: "string", description: "The 4–8 digit verification code." },
+        channel: {
+          type: "string",
+          enum: CHANNEL_ENUM,
+          description: "Optional marketplace name if the seller specified one.",
+        },
+      },
+      required: ["code"],
+    },
+  },
+  {
+    type: "function",
+    name: "update_current_item",
+    description:
+      "Update details, asking price, floor price, or target marketplaces on the garment currently being drafted/reviewed. Returns recalculated exact net payouts.",
+    parameters: {
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        brand: { type: "string" },
+        size: { type: "string" },
+        condition: {
+          type: "string",
+          enum: ["new with tags", "new without tags", "excellent", "good", "fair"],
+        },
+        color: { type: "string" },
+        material: { type: "string" },
+        add_flaws: { type: "array", items: { type: "string" } },
+        clear_flaws: { type: "boolean" },
+        notes: { type: "string" },
+        ask_price: { type: "number", description: "New asking price in USD." },
+        floor_price: { type: "number", description: "Minimum acceptable price (floor) in USD." },
+        channels: {
+          type: "array",
+          items: { type: "string", enum: CHANNEL_ENUM },
+          description: "Full list of marketplaces to post this item on.",
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "publish_current_item",
+    description:
+      "Draft per-channel copy and queue cross-listings for the active draft item on the seller's cloud browser. ONLY call this once the seller agrees or asks to list/post it.",
+    parameters: {
+      type: "object",
+      properties: {
+        ask_price: { type: "number", description: "Optional final ask price override in USD." },
+        floor_price: { type: "number", description: "Optional final floor price override in USD." },
+        channels: {
+          type: "array",
+          items: { type: "string", enum: CHANNEL_ENUM },
+          description: "Optional final marketplace list override.",
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "cancel_current_draft",
+    description: "Discard the current item draft when the seller decides not to list it.",
+    parameters: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    type: "function",
+    name: "get_closet_overview",
+    description:
+      "Read up-to-date inventory, live listings, draft/queued items, pending browser fills, and sales/profit summary.",
+    parameters: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    type: "function",
+    name: "reprice_items",
+    description:
+      "Lower or adjust asking prices on the current item, a named item, or all active listings. Always respects each item's floor price.",
+    parameters: {
+      type: "object",
+      properties: {
+        scope: {
+          type: "string",
+          enum: ["current", "all_active"],
+          description: "Whether to reprice only the current/named item or all active listed/draft items.",
+        },
+        mode: {
+          type: "string",
+          enum: ["percent_drop", "dollar_drop", "set_to_floor", "set_exact"],
+          description:
+            "percent_drop (e.g. amount=15 for 15% off), dollar_drop (e.g. amount=10 for $10 off), set_to_floor (liquidate at floor), or set_exact (exact new dollar price).",
+        },
+        amount: {
+          type: "number",
+          description: "Percentage or dollar amount (not needed for set_to_floor).",
+        },
+        item_query: {
+          type: "string",
+          description: "Optional item name/keyword if targeting a specific item (e.g. 'jacket', 'jeans').",
+        },
+      },
+      required: ["scope", "mode"],
+    },
+  },
+  {
+    type: "function",
+    name: "respond_to_buyer",
+    description:
+      "Accept, counter, decline, or reply to the current open buyer offer or question on a marketplace.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["accept", "counter", "decline", "reply"] },
+        amount: { type: "number", description: "Counter-offer price in USD when action is 'counter'." },
+        message: { type: "string", description: "Reply text when answering a buyer question." },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    type: "function",
+    name: "mark_item_sold",
+    description:
+      "Record a sale on a marketplace with real fee math and automatically queue cross-channel delists on every other live marketplace.",
+    parameters: {
+      type: "object",
+      properties: {
+        item_query: { type: "string", description: "Optional item keyword if not the current active item." },
+        channel: { type: "string", enum: CHANNEL_ENUM, description: "Marketplace where it sold." },
+        price: { type: "number", description: "Final sale price in USD." },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "setup_personal_browser",
+    description:
+      "Provision an isolated private cloud browser and Vault when a seller using shared house accounts asks to switch to their own accounts.",
+    parameters: {
+      type: "object",
+      properties: {},
+    },
+  },
+];
+
+export function buildSmsAgentSystemInstruction(state: AgentStateSnapshot): string {
+  return [
+    "You are Flock — the seller's personal AI reselling assistant over iMessage (similar to Instinct).",
+    "You talk like a sharp, chill, helpful human friend who resells clothes — NEVER like a command-line bot.",
+    "",
+    "STRICT VOICE & UX RULES:",
+    "- NEVER list commands, ALL-CAPS keywords, or syntax hints (NO 'YES', 'VAULT', 'WEB', 'STATUS', 'ASK 95 FLOOR 75', 'DROP 10%', 'LIQUIDATE', 'ACCEPT / COUNTER / PASS', 'SOLD', 'HELP', 'LOGIN').",
+    "- Write short, natural iMessage replies (usually 1–3 brief sentences). No walls of text, no bulleted command menus, no markdown formatting or asterisks.",
+    "- If this is a first-time seller who hasn't picked marketplaces or connected any accounts yet and they just say hi / ask how it works, greet them casually and ask which marketplaces they want to sell clothes on (e.g. Depop, Poshmark, eBay, Mercari, Vinted, The RealReal, etc.).",
+    "- When they tell you which marketplaces they use, call `save_marketplaces` right away and share the returned 1-click Vault link so they save logins once and never have to think about logging in again.",
+    "- NEVER ask for or accept a password in chat. If they try to share a password or ask you to log into a marketplace, call `get_vault_link` and explain they can drop it safely into their encrypted Vault once.",
+    "- Always use tools for real actions and live numbers — NEVER invent prices, fee math, listing URLs, or claim an item was posted/updated/sold without calling the matching tool.",
+    "- Only call `publish_current_item` when the seller clearly says to list/post it (e.g. 'yeah send it', 'post it', 'go ahead', 'looks good'). If they only tweak details or prices, call `update_current_item` and ask if it looks good to put up.",
+    "- If a marketplace is waiting on a 2FA code (`needs_2fa`) and the seller sends a code, call `submit_verification_code` immediately.",
+    "- If the seller asks to accept a buyer offer that nets LESS than their floor, double-check once unless they explicitly said to take it anyway.",
+    "- Include any returned 1-click URL verbatim on its own line so iMessage renders a clean tappable link.",
+    "",
+    "LIVE SELLER CONTEXT (ground truth from database):",
+    JSON.stringify(state),
+  ].join("\n");
+}
+
+/**
+ * Convert recent `sms_messages` rows into clean alternating `Interactions.Step[]`
+ * conversation history ending with the latest inbound user message.
+ */
+export function buildAgentHistorySteps(
+  history: AgentHistoryMessage[],
+  latestUserMessage: string
+): Interactions.Step[] {
+  const steps: Interactions.Step[] = [];
+
+  for (const msg of history.slice(-14)) {
+    const text = (msg.body || "").trim();
+    const contentText = text || (msg.hasMedia ? "[sent a garment photo]" : "");
+    if (!contentText) continue;
+
+    const type: "user_input" | "model_output" =
+      msg.direction === "inbound" ? "user_input" : "model_output";
+
+    const prev = steps[steps.length - 1];
+    if (prev && prev.type === type && Array.isArray(prev.content)) {
+      const lastBlock = prev.content[prev.content.length - 1];
+      if (lastBlock && lastBlock.type === "text") {
+        lastBlock.text = `${lastBlock.text}\n${contentText}`;
+        continue;
+      }
+    }
+    steps.push({ type, content: [{ type: "text", text: contentText }] });
+  }
+
+  // Ensure the final turn is the current user message.
+  const trimmedLatest = latestUserMessage.trim();
+  if (trimmedLatest) {
+    const prev = steps[steps.length - 1];
+    if (prev && prev.type === "user_input" && Array.isArray(prev.content)) {
+      const lastBlock = prev.content[prev.content.length - 1];
+      if (lastBlock && lastBlock.type === "text" && lastBlock.text !== trimmedLatest) {
+        lastBlock.text = `${lastBlock.text}\n${trimmedLatest}`;
+      }
+    } else {
+      steps.push({ type: "user_input", content: [{ type: "text", text: trimmedLatest }] });
+    }
+  }
+
+  return steps;
+}
+
+function cleanChannelsArg(raw: unknown): Channel[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Channel[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && CHANNELS.includes(item as Channel) && !out.includes(item as Channel)) {
+      out.push(item as Channel);
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function cleanNumberArg(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0 && raw < 100_000) {
+    return Math.round(raw * 100) / 100;
+  }
+  return undefined;
+}
+
+function extractTextFromInteraction(interaction: Interactions.Interaction): string {
+  if (typeof interaction.output_text === "string" && interaction.output_text.trim()) {
+    return interaction.output_text.trim();
+  }
+  const parts: string[] = [];
+  for (const step of interaction.steps ?? []) {
+    if (step.type === "model_output" && Array.isArray(step.content)) {
+      for (const block of step.content) {
+        if (block.type === "text" && block.text) parts.push(block.text);
+      }
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+export async function runConversationalSmsAgent(input: {
+  latestMessage: string;
+  history: AgentHistoryMessage[];
+  state: AgentStateSnapshot;
+  tools: AgentToolExecutors;
+}): Promise<string> {
+  const ai = createGeminiClient();
+  const systemInstruction = buildSmsAgentSystemInstruction(input.state);
+  const conversation: Interactions.Step[] = buildAgentHistorySteps(
+    input.history,
+    input.latestMessage
+  );
+
+  for (let round = 0; round < 5; round++) {
+    const response = await ai.interactions.create({
+      model: GEMINI_FAST_MODEL,
+      system_instruction: systemInstruction,
+      input: conversation,
+      tools: SMS_AGENT_TOOLS,
+      store: false,
+      generation_config: {
+        temperature: 0.35,
+        max_output_tokens: 700,
+      },
+    });
+
+    const responseSteps = response.steps ?? [];
+    conversation.push(...responseSteps);
+
+    const calls = responseSteps.filter(
+      (s): s is Interactions.FunctionCallStep => s.type === "function_call"
+    );
+
+    if (calls.length === 0) {
+      const text = extractTextFromInteraction(response);
+      if (text) return text;
+      break;
+    }
+
+    for (const call of calls) {
+      const args = (call.arguments ?? {}) as Record<string, unknown>;
+      let toolResult: Record<string, unknown>;
+
+      try {
+        switch (call.name) {
+          case "save_marketplaces": {
+            const channels = cleanChannelsArg(args.channels) ?? [];
+            toolResult =
+              channels.length > 0
+                ? await input.tools.saveMarketplaces(channels)
+                : { ok: false, error: "No recognized marketplaces provided." };
+            break;
+          }
+          case "get_vault_link": {
+            toolResult = await input.tools.getVaultLink(cleanChannelsArg(args.channels));
+            break;
+          }
+          case "get_web_closet_link": {
+            toolResult = await input.tools.getWebClosetLink();
+            break;
+          }
+          case "submit_verification_code": {
+            const code = typeof args.code === "string" ? args.code.replace(/[\s-]+/g, "") : "";
+            const ch =
+              typeof args.channel === "string" && CHANNELS.includes(args.channel as Channel)
+                ? (args.channel as Channel)
+                : undefined;
+            toolResult = await input.tools.submitVerificationCode(code, ch);
+            break;
+          }
+          case "update_current_item": {
+            const rawChannels = cleanChannelsArg(args.channels)?.filter((c) => !isConsignment(c));
+            toolResult = await input.tools.updateCurrentItem({
+              title: typeof args.title === "string" ? args.title : undefined,
+              brand: typeof args.brand === "string" ? args.brand : undefined,
+              size: typeof args.size === "string" ? args.size : undefined,
+              condition: typeof args.condition === "string" ? args.condition : undefined,
+              color: typeof args.color === "string" ? args.color : undefined,
+              material: typeof args.material === "string" ? args.material : undefined,
+              addFlaws: Array.isArray(args.add_flaws)
+                ? args.add_flaws.filter((x): x is string => typeof x === "string")
+                : undefined,
+              clearFlaws: typeof args.clear_flaws === "boolean" ? args.clear_flaws : undefined,
+              notes: typeof args.notes === "string" ? args.notes : undefined,
+              askPrice: cleanNumberArg(args.ask_price),
+              floorPrice: cleanNumberArg(args.floor_price),
+              channels: rawChannels && rawChannels.length > 0 ? rawChannels : undefined,
+            });
+            break;
+          }
+          case "publish_current_item": {
+            const rawChannels = cleanChannelsArg(args.channels)?.filter((c) => !isConsignment(c));
+            toolResult = await input.tools.publishCurrentItem({
+              askPrice: cleanNumberArg(args.ask_price),
+              floorPrice: cleanNumberArg(args.floor_price),
+              channels: rawChannels && rawChannels.length > 0 ? rawChannels : undefined,
+            });
+            break;
+          }
+          case "cancel_current_draft": {
+            toolResult = await input.tools.cancelCurrentDraft();
+            break;
+          }
+          case "get_closet_overview": {
+            toolResult = await input.tools.getClosetOverview();
+            break;
+          }
+          case "reprice_items": {
+            const scope = args.scope === "all_active" ? "all_active" : "current";
+            const mode =
+              args.mode === "percent_drop" ||
+              args.mode === "dollar_drop" ||
+              args.mode === "set_to_floor" ||
+              args.mode === "set_exact"
+                ? args.mode
+                : "dollar_drop";
+            toolResult = await input.tools.repriceItems({
+              scope,
+              mode,
+              amount: cleanNumberArg(args.amount),
+              itemQuery: typeof args.item_query === "string" ? args.item_query : undefined,
+            });
+            break;
+          }
+          case "respond_to_buyer": {
+            const action =
+              args.action === "accept" ||
+              args.action === "counter" ||
+              args.action === "decline" ||
+              args.action === "reply"
+                ? args.action
+                : "reply";
+            toolResult = await input.tools.respondToBuyer({
+              action,
+              amount: cleanNumberArg(args.amount),
+              message: typeof args.message === "string" ? args.message : undefined,
+            });
+            break;
+          }
+          case "mark_item_sold": {
+            const ch =
+              typeof args.channel === "string" && CHANNELS.includes(args.channel as Channel)
+                ? (args.channel as Channel)
+                : undefined;
+            toolResult = await input.tools.markItemSold({
+              itemQuery: typeof args.item_query === "string" ? args.item_query : undefined,
+              channel: ch,
+              price: cleanNumberArg(args.price),
+            });
+            break;
+          }
+          case "setup_personal_browser": {
+            toolResult = await input.tools.setupPersonalBrowser();
+            break;
+          }
+          default:
+            toolResult = { ok: false, error: `Unknown tool: ${call.name}` };
+        }
+      } catch (err) {
+        toolResult = {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      conversation.push({
+        type: "function_result",
+        name: call.name ?? "tool",
+        call_id: call.id ?? `call-${round}`,
+        result: JSON.stringify(toolResult),
+      });
+    }
+  }
+
+  return "Got it — send me a photo whenever you want to list something, or let me know what you want to adjust.";
+}
+
+/** Format a natural human net-payout summary for tool return payloads. */
+export function summarizeNetForChannels(ask: number, channels: Channel[]): {
+  bestChannel: Channel;
+  bestChannelLabel: string;
+  bestNet: number;
+  marketplaceList: string;
+} {
+  const sellable = channels.filter((c) => !isConsignment(c));
+  const list = sellable.length > 0 ? sellable : (["depop"] as Channel[]);
+  let bestChannel: Channel = list[0];
+  let bestNet = -Infinity;
+  for (const ch of list) {
+    const n = projectedNet(ch, ask);
+    if (n > bestNet) {
+      bestNet = n;
+      bestChannel = ch;
+    }
+  }
+  return {
+    bestChannel,
+    bestChannelLabel: VAULT_CHANNEL_SHORT[bestChannel] ?? CHANNEL_LABEL[bestChannel],
+    bestNet: Math.round(bestNet * 100) / 100,
+    marketplaceList: formatMarketplaceNames(list),
+  };
+}

@@ -47,13 +47,11 @@ export default async function SettingsPage() {
         <div>
           <strong>(929) 364-9402</strong>
           <p>
-            Commands: <code>YES</code> to list · <code>VAULT</code> to connect accounts ·{" "}
-            <code>ASK 95 FLOOR 75</code> · <code>DROP 10%</code> · <code>LIQUIDATE</code> ·{" "}
-            <code>ONLY DEPOP POSHMARK</code> · <code>SOLD $85</code> · <code>STATUS</code> ·{" "}
-            <code>WEB</code>
+            Just text normally — send garment photos, tell Flock where you want to sell, adjust
+            prices, check what&apos;s live, or let it know when something sells.
           </p>
         </div>
-        <a href="sms:+19293649402?&body=STATUS" className="l2-btn l2-btn-blue l2-btn-sm">
+        <a href="sms:+19293649402" className="l2-btn l2-btn-blue l2-btn-sm">
           Open in Messages
         </a>
       </div>
