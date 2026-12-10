@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_SMS_CHANNELS,
+  classifyJobBlockKind,
   computePriceDrop,
   extractPrices,
   formatIntakeReply,
@@ -218,5 +219,17 @@ describe("SMS formatting", () => {
       vaultPrompt: "First time? Text VAULT anytime.",
     });
     expect(text).toContain("First time? Text VAULT anytime.");
+  });
+
+  it("classifies job block reasons into needs_login, needs_2fa, and other", () => {
+    expect(classifyJobBlockKind("No saved Vault login for depop")).toBe("needs_login");
+    expect(classifyJobBlockKind("Redirected to sign in screen on Mercari")).toBe("needs_login");
+    expect(classifyJobBlockKind("Session logged out — authentication required")).toBe("needs_login");
+    expect(classifyJobBlockKind("2FA verification code required")).toBe("needs_2fa");
+    expect(classifyJobBlockKind("Enter 6-digit OTP sent to phone")).toBe("needs_2fa");
+    expect(classifyJobBlockKind("Authenticator app code needed")).toBe("needs_2fa");
+    expect(classifyJobBlockKind("CAPTCHA challenge detected")).toBe("other");
+    expect(classifyJobBlockKind("Mercari final publish button needs one click")).toBe("other");
+    expect(classifyJobBlockKind(null)).toBe("other");
   });
 });

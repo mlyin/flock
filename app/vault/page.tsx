@@ -2,12 +2,28 @@ import Link from "next/link";
 import { getNode } from "@/app/node-actions";
 import { getVaultCredentials } from "@/app/vault-actions";
 import VaultPanel from "@/components/VaultPanel";
+import type { Channel } from "@/lib/fees";
+import { VAULT_CHANNELS } from "@/lib/vault";
 
 export const dynamic = "force-dynamic";
 
-export default async function VaultPage() {
-  const [credentials, node] = await Promise.all([getVaultCredentials(), getNode()]);
+export default async function VaultPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
+  const [credentials, node, sp] = await Promise.all([
+    getVaultCredentials(),
+    getNode(),
+    searchParams,
+  ]);
   const hasReadyNode = Boolean(node && node.status === "ready" && !node.tokenRevoked);
+
+  const rawConnect = typeof sp.connect === "string" ? sp.connect : "";
+  const initialConnectChannels = rawConnect
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter((c): c is Channel => VAULT_CHANNELS.includes(c as Channel));
 
   return (
     <>
@@ -19,7 +35,11 @@ export default async function VaultPage() {
         </p>
       </div>
 
-      <VaultPanel credentials={credentials} hasReadyNode={hasReadyNode} />
+      <VaultPanel
+        credentials={credentials}
+        hasReadyNode={hasReadyNode}
+        initialConnectChannels={initialConnectChannels}
+      />
 
       <div className="syncbar" style={{ marginTop: 24 }}>
         <div>

@@ -27,6 +27,7 @@ import { encryptToken, tokenEncryptionReady } from "./secrets";
 import type { FillJobStatus } from "./nodes";
 import {
   DEFAULT_SMS_CHANNELS,
+  classifyJobBlockKind,
   computePriceDrop,
   extractPrices,
   formatChannelList,
@@ -977,10 +978,38 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
           })
           .eq("id", activeSession.id);
 
-        const msg = hasNode
+        let vaultNote = "";
+        if (queued.length > 0) {
+          try {
+            const { data: creds } = await admin
+              .from("vault_credentials")
+              .select("channel, session_status")
+              .eq("user_id", contact.user_id)
+              .in("channel", queued);
+            const savedSet = new Set(
+              (creds ?? [])
+                .filter((r) => r.session_status !== "failed")
+                .map((r) => r.channel as Channel)
+            );
+            const missingChannels = queued.filter((ch) => !savedSet.has(ch));
+            if (missingChannels.length > 0) {
+              const vaultLink = await mintFirstPartyLink(
+                contact,
+                `/vault?connect=${missingChannels.join(",")}`
+              );
+              if (vaultLink) {
+                vaultNote = `\n\nMissing saved login for ${formatChannelList(missingChannels)} — tap once to add to your encrypted Vault and your agent will sign in, cache the session, and finish listing automatically:\n${vaultLink}`;
+              }
+            }
+          } catch {
+            // Migration 0041 may not be applied yet; degrade cleanly.
+          }
+        }
+
+        const baseMsg = hasNode
           ? `Queued ${item.title} ($${ask} / floor $${floor}) on ${formatChannelList(queued)}. I'll text you live links as each posts.`
           : `Drafted & queued ${item.title} ($${ask} / floor $${floor}) on ${formatChannelList(queued)}. Note: no browser node is currently online, so it will auto-post as soon as the node starts.`;
-        await sendAndLogSms(contact.user_id, contact.phone, msg, activeSession.id);
+        await sendAndLogSms(contact.user_id, contact.phone, `${baseMsg}${vaultNote}`, activeSession.id);
       },
     };
   }
@@ -1913,6 +1942,7 @@ export async function notifySmsJobOutcome(input: {
 
   try {
     const admin = supabaseAdmin();
+    const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://www.sellonflock.com").replace(/\/$/, "");
     const { data: listing } = await admin
       .from("listings")
       .select("items (id, title, sms_seller_phone)")
@@ -1923,20 +1953,79 @@ export async function notifySmsJobOutcome(input: {
     const item = (listing?.items as unknown as { id: string; title: string; sms_seller_phone: string | null } | null) ?? null;
     if (!item?.sms_seller_phone) return;
 
-    const { data: node } = await admin
-      .from("nodes")
-      .select("url")
-      .eq("user_id", input.userId)
-      .eq("status", "ready")
-      .maybeSingle();
+    const normalizedPhone = normalizePhone(item.sms_seller_phone);
+    const { data: contactRow } = normalizedPhone
+      ? await admin
+          .from("sms_contacts")
+          .select("id, phone, user_id, display_name, use_house_node, default_channels, auto_negotiate")
+          .eq("phone", normalizedPhone)
+          .maybeSingle()
+      : { data: null };
+    const contact =
+      contactRow && (contactRow.user_id as string) === input.userId
+        ? (contactRow as unknown as ContactRow)
+        : null;
 
-    const body = formatJobNotification({
-      channel: input.channel,
-      title: item.title,
-      status: input.status,
-      nodeUrl: (node?.url as string | null) ?? null,
-      detail: input.detail,
-    });
+    const blockKind = classifyJobBlockKind(input.detail);
+
+    const buildVaultPrompt = async (): Promise<string> => {
+      const vaultLink = contact
+        ? await mintFirstPartyLink(contact, `/vault?connect=${input.channel}`)
+        : null;
+      if (vaultLink) {
+        return `${CHANNEL_LABEL[input.channel]} needs a one-time login to post ${item.title}. Tap once to save it in your encrypted Vault — your agent will sign in, cache the session, and finish listing automatically:\n${vaultLink}`;
+      }
+      return `${CHANNEL_LABEL[input.channel]} needs a one-time login before ${item.title} can post. Text CONNECT MY ACCOUNTS to link your own encrypted Vault, or check with the house account owner.`;
+    };
+
+    let body: string;
+    if (blockKind === "needs_2fa") {
+      // Mark the Vault row as awaiting 2FA so a bare 6-digit reply ("482910")
+      // routes directly into handleVerifyCode and auto-resumes this listing.
+      let hasVaultCred = false;
+      try {
+        const { data: updated } = await admin
+          .from("vault_credentials")
+          .update({
+            session_status: "needs_2fa",
+            last_error: input.detail ?? null,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("user_id", input.userId)
+          .eq("channel", input.channel)
+          .select("id");
+        hasVaultCred = Boolean(updated && updated.length > 0);
+      } catch {
+        hasVaultCred = false;
+      }
+
+      body = hasVaultCred
+        ? `${CHANNEL_LABEL[input.channel]} asked for a verification code while posting ${item.title}. Reply with the 6-digit code and I'll enter it and finish listing.`
+        : await buildVaultPrompt();
+    } else if (blockKind === "needs_login") {
+      body = await buildVaultPrompt();
+    } else {
+      const { data: node } = await admin
+        .from("nodes")
+        .select("id")
+        .eq("user_id", input.userId)
+        .eq("status", "ready")
+        .maybeSingle();
+
+      // Route browser taps through authenticated /api/nodes/launch (never raw nodes.sellonflock.com).
+      const launchUrl = node
+        ? (contact ? await mintFirstPartyLink(contact, "/api/nodes/launch") : null) ??
+          `${siteUrl}/api/nodes/launch`
+        : null;
+
+      body = formatJobNotification({
+        channel: input.channel,
+        title: item.title,
+        status: input.status,
+        nodeUrl: launchUrl,
+        detail: input.detail,
+      });
+    }
 
     await sendAndLogSms(input.userId, item.sms_seller_phone, body);
   } catch {

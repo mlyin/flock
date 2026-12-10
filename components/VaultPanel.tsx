@@ -38,25 +38,41 @@ export default function VaultPanel({
   credentials,
   hasReadyNode,
   compact = false,
+  initialConnectChannels = [],
 }: {
   credentials: VaultCredentialView[];
   hasReadyNode: boolean;
   compact?: boolean;
+  initialConnectChannels?: Channel[];
 }) {
   const router = useRouter();
   const [pending, start] = useTransition();
-  const [editing, setEditing] = useState<Channel | null>(null);
+  const initialQueue = initialConnectChannels.filter(
+    (ch, idx, arr) => arr.indexOf(ch) === idx
+  );
+  const [connectQueue, setConnectQueue] = useState<Channel[]>(initialQueue);
+  const [editing, setEditing] = useState<Channel | null>(initialQueue[0] ?? null);
   const [confirmRemove, setConfirmRemove] = useState<Channel | null>(null);
-  const [identifier, setIdentifier] = useState("");
+  const [identifier, setIdentifier] = useState(() => {
+    const first = initialQueue[0];
+    return first ? credentials.find((c) => c.channel === first)?.loginIdentifier ?? "" : "";
+  });
   const [password, setPassword] = useState("");
   const [totpSecret, setTotpSecret] = useState("");
   const [clearTotp, setClearTotp] = useState(false);
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(() => {
+    const first = initialQueue[0];
+    return Boolean(first && credentials.find((c) => c.channel === first)?.hasTotp);
+  });
   const [codeInputs, setCodeInputs] = useState<Record<string, string>>({});
   const [banner, setBanner] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
 
   const byChannel = new Map(credentials.map((c) => [c.channel, c]));
-  const channelsToShow = compact ? PRIMARY_CHANNELS : VAULT_CHANNELS;
+  const baseChannels = compact ? PRIMARY_CHANNELS : VAULT_CHANNELS;
+  const channelsToShow = [
+    ...connectQueue.filter((ch) => baseChannels.includes(ch)),
+    ...baseChannels.filter((ch) => !connectQueue.includes(ch)),
+  ];
   const connectedCount = credentials.filter((c) => c.sessionStatus === "connected").length;
   const signingInCount = credentials.filter((c) => c.sessionStatus === "signing_in").length;
   const savedCount = credentials.length;
@@ -101,15 +117,25 @@ export default function VaultPanel({
         setBanner({ tone: "bad", text: res.error });
         return;
       }
-      setEditing(null);
+      const remainingQueue = connectQueue.filter((q) => q !== ch);
+      setConnectQueue(remainingQueue);
+      const nextChannel = remainingQueue[0] ?? null;
+      if (nextChannel) {
+        const nextExisting = byChannel.get(nextChannel);
+        setEditing(nextChannel);
+        setIdentifier(nextExisting?.loginIdentifier ?? "");
+        setShowAdvanced(Boolean(nextExisting?.hasTotp));
+      } else {
+        setEditing(null);
+      }
       setPassword("");
       setTotpSecret("");
       setClearTotp(false);
       setBanner({
         tone: "ok",
         text: res.hasReadyNode
-          ? `${CHANNEL_LABEL[ch]} saved in Vault — signing in once inside your cloud browser now.`
-          : `${CHANNEL_LABEL[ch]} saved encrypted in Vault. It will sign in automatically as soon as your cloud browser is online.`,
+          ? `${CHANNEL_LABEL[ch]} saved in Vault — your agent is signing in now${nextChannel ? `. Next up: ${CHANNEL_LABEL[nextChannel]}.` : " and will resume any waiting listings automatically."}`
+          : `${CHANNEL_LABEL[ch]} saved encrypted in Vault. Your agent will sign in automatically as soon as your cloud browser is online.`,
       });
       router.refresh();
     });
@@ -192,7 +218,7 @@ export default function VaultPanel({
         ) : null}
       </div>
 
-      {banner && (
+      {banner ? (
         <div
           className={`vault-banner ${banner.tone === "bad" ? "vault-banner-bad" : "vault-banner-ok"}`}
           role="status"
@@ -201,7 +227,16 @@ export default function VaultPanel({
           <span aria-hidden="true">{banner.tone === "bad" ? "✕" : "✓"}</span>
           <span>{banner.text}</span>
         </div>
-      )}
+      ) : connectQueue.length > 0 ? (
+        <div className="vault-banner vault-banner-ok" role="status" aria-live="polite">
+          <span aria-hidden="true">→</span>
+          <span>
+            Save{" "}
+            {connectQueue.map((c) => CHANNEL_LABEL[c]).join(", ")}{" "}
+            below — your agent will sign in once, cache the session, and finish your waiting listing automatically.
+          </span>
+        </div>
+      ) : null}
 
       <div className="vault-grid">
         {channelsToShow.map((ch) => {

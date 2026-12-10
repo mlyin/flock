@@ -876,10 +876,17 @@ async function pollOnce() {
     browser = await chromium.connectOverCDP(CDP_URL, { timeout: 15_000 });
     const context = browser.contexts()[0] || (await browser.newContext({ viewport: VIEWPORT }));
 
+    const signInTasks = tasks.filter((t) => t.kind === "sign_in");
+    const otherTasks = tasks.filter((t) => t.kind !== "sign_in");
+
+    // Sign in first so queued listings inherit the freshly cached session immediately.
+    for (const task of signInTasks) {
+      await handleNodeTask(context, task);
+    }
     for (const job of jobs) {
       await handleFillJob(context, job);
     }
-    for (const task of tasks) {
+    for (const task of otherTasks) {
       await handleNodeTask(context, task);
     }
   } catch (err) {

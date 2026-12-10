@@ -366,6 +366,25 @@ export function formatIntakeReply(input: {
     .join("\n");
 }
 
+export type JobBlockKind = "needs_login" | "needs_2fa" | "other";
+
+/** Classify why a browser-node fill job paused so iMessage routes to Vault, 2FA relay, or live browser. */
+export function classifyJobBlockKind(detail?: string | null): JobBlockKind {
+  const s = (detail ?? "").trim();
+  if (!s) return "other";
+  if (/\b(2fa|two[\s-]?factor|verification\s+code|otp|one[\s-]?time\s+(?:code|passcode)|authenticator)\b/i.test(s)) {
+    return "needs_2fa";
+  }
+  if (
+    /\b(no saved vault|vault login|sign[\s-]?in|log[\s-]?in|logged out|not signed in|unauthenticated|authentication required|invalid password|wrong password|credentials|not connected)\b/i.test(
+      s
+    )
+  ) {
+    return "needs_login";
+  }
+  return "other";
+}
+
 /** Outbound SMS when a listing goes live or needs one tap in the browser node. */
 export function formatJobNotification(input: {
   channel: Channel;

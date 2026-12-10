@@ -193,6 +193,36 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         .eq("user_id", who.userId)
         .eq("channel", ch);
 
+      // Instinct loop: once sign-in succeeds, automatically resume any recent
+      // listings on this channel that paused waiting for login/2FA.
+      let resumedCount = 0;
+      if (nextStatus === "done") {
+        const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+        const { data: waiting } = await admin
+          .from("fill_jobs")
+          .select("id")
+          .eq("user_id", who.userId)
+          .eq("channel", ch)
+          .in("status", ["needs_seller", "failed"])
+          .gte("created_at", sinceIso)
+          .limit(10);
+
+        const waitingIds = (waiting ?? []).map((r) => r.id as string);
+        if (waitingIds.length > 0) {
+          const { error: resumeErr } = await admin
+            .from("fill_jobs")
+            .update({
+              status: "queued",
+              attempts: 0,
+              error: null,
+              finished_at: null,
+            })
+            .in("id", waitingIds)
+            .eq("user_id", who.userId);
+          if (!resumeErr) resumedCount = waitingIds.length;
+        }
+      }
+
       const { data: contact } = await admin
         .from("sms_contacts")
         .select("phone")
@@ -203,14 +233,18 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
       if (contact?.phone) {
         if (nextStatus === "done") {
+          const resumeNote =
+            resumedCount > 0
+              ? ` Automatically resuming your ${resumedCount} waiting listing${resumedCount === 1 ? "" : "s"} now.`
+              : " Future listings won't need to sign in again.";
           await sendSms(
             contact.phone as string,
-            `Connected ${CHANNEL_LABEL[ch]}! Your session is saved in your cloud browser — future listings won't need to sign in again.`
+            `Connected ${CHANNEL_LABEL[ch]}! Your session is cached in your cloud browser.${resumeNote}`
           );
         } else if (nextStatus === "needs_seller") {
           await sendSms(
             contact.phone as string,
-            `${CHANNEL_LABEL[ch]} asked for a verification code to finish connecting${errorText ? ` (${errorText.slice(0, 100)})` : ""}. Reply with the code (e.g. CODE 123456) and I'll enter it.`
+            `${CHANNEL_LABEL[ch]} asked for a verification code to finish connecting${errorText ? ` (${errorText.slice(0, 100)})` : ""}. Reply with the code (e.g. 123456) and I'll enter it.`
           );
         }
       }
