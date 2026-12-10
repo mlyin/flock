@@ -1,14 +1,22 @@
 import type { Metadata, Viewport } from "next";
+import { Inter } from "next/font/google";
 import Nav from "@/components/Nav";
 import PushSetup from "@/components/PushSetup";
 import { currentUser } from "@/lib/supabase/server";
 import { standing } from "@/lib/plan";
 import "./globals.css";
 
+const inter = Inter({
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700"],
+  variable: "--font-inter",
+  display: "swap",
+});
+
 export const metadata: Metadata = {
-  title: "Flock — Text a photo. Sell it everywhere.",
+  title: "Flock — Sell your closet with a text",
   description:
-    "Text a garment photo on iMessage or upload HEIC/JPEG on the web. Gemini identifies, prices, cross-lists across 9 marketplaces via cloud browser, negotiates offers, and auto-delists.",
+    "Text a photo. We list it across 9 marketplaces, handle offers above your floor, and pull it down the second it sells.",
   manifest: "/manifest.webmanifest",
   icons: {
     icon: [
@@ -33,10 +41,7 @@ export const viewport: Viewport = {
   // Let the page reach under the notch and home indicator; globals.css pays
   // that back with safe-area padding so nothing lands under the hardware.
   viewportFit: "cover",
-  themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#F7F8F1" },
-    { media: "(prefers-color-scheme: dark)", color: "#12140D" },
-  ],
+  themeColor: "#FAFAF8",
 };
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
@@ -54,7 +59,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
        markup and the client tree differ by one attribute and React logs a
        hydration mismatch on every page load. Suppression applies to this
        element only — a real mismatch anywhere inside still reports. */
-    <html lang="en" suppressHydrationWarning>
+    <html lang="en" data-theme="light" className={inter.variable} suppressHydrationWarning>
       <body>
         {showShell ? (
           <div className="shell">

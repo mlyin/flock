@@ -100,7 +100,7 @@ export default function SignIn({ next }: { next: string }) {
             className="signin-input"
           />
           <button type="submit" className="button signin-submit" disabled={pending !== null}>
-            {pending === "email" ? "Sending sign-in link…" : "Email me a sign-in link"}
+            {pending === "email" ? "Sending sign-in link…" : "Continue with email"}
           </button>
         </form>
       )}

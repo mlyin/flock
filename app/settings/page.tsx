@@ -32,31 +32,30 @@ export default async function SettingsPage() {
     <>
       <div className="pagehead">
         <h1>Settings</h1>
-        <p>iMessage blue-bubble intake, your Gemini pixel-clicking cloud browser, and reseller defaults.</p>
+        <p>Manage iMessage, your cloud browser, and listing defaults.</p>
       </div>
 
       <div className="sectionhead">
-        <h2>iMessage Blue Bubbles</h2>
-        <p>Text photos from your iPhone (HEIC supported) to list, negotiate, and delist without opening a laptop</p>
+        <h2>iMessage</h2>
+        <p>Text photos from your iPhone to list, handle offers, and delist</p>
       </div>
       <div className="imsg-settings-card">
         <div>
-          <span className="empty-studio-tag empty-studio-tag-blue">Active · Sendblue iMessage</span>
-          <strong>+1 (929) 364-9402</strong>
+          <strong>(929) 364-9402</strong>
           <p>
-            Commands: <code>YES</code> (list everywhere) · <code>ASK 95 FLOOR 75</code> ·{" "}
+            Commands: <code>YES</code> to list · <code>ASK 95 FLOOR 75</code> ·{" "}
             <code>ONLY DEPOP POSHMARK</code> · <code>SOLD $85</code> · <code>STATUS</code> ·{" "}
-            <code>WEB</code> (1-click login) · <code>CONNECT MY ACCOUNTS</code>
+            <code>WEB</code> for a sign-in link
           </p>
         </div>
-        <a href="sms:+19293649402?&body=STATUS" className="l2-btn l2-btn-blue">
+        <a href="sms:+19293649402?&body=STATUS" className="l2-btn l2-btn-blue l2-btn-sm">
           Open in Messages
         </a>
       </div>
 
       <div className="sectionhead">
-        <h2>Your Cloud Browser</h2>
-        <p>Persistent Chromium behind a dedicated US residential IP — Gemini Computer Use clicks through all 9 marketplaces visually</p>
+        <h2>Cloud browser</h2>
+        <p>Sign in to your marketplaces once so Flock can post and update listings for you</p>
       </div>
       <NodeCard node={node} eligibility={eligibility} />
 
@@ -78,7 +77,7 @@ export default async function SettingsPage() {
 
       <div className="sectionhead">
         <h2>Standing listing text</h2>
-        <p>Written once, appended to every listing Gemini drafts</p>
+        <p>Written once, added to every new listing</p>
       </div>
       <ListingDefaultsForm defaults={listingDefaults} />
 

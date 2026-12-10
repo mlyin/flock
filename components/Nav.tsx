@@ -10,7 +10,7 @@ const LINKS = [
   { href: "/settings", label: "Settings" },
 ];
 
-const IMESSAGE_HREF = "sms:+19293649402?&body=hey";
+const IMESSAGE_HREF = "sms:+19293649402";
 
 export default function Nav({
   email,
@@ -29,7 +29,8 @@ export default function Nav({
   return (
     <header className="topbar">
       <Link href="/" className="brandmark">
-        <img src="/brand/icon-lime.svg" alt="" width={28} height={28} />
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src="/brand/icon-lime.svg" alt="" width={24} height={24} />
         <strong>Flock</strong>
       </Link>
 
@@ -53,11 +54,10 @@ export default function Nav({
       <div className="navright">
         <a
           href={IMESSAGE_HREF}
-          className="imsg-nav-pill"
-          title="Text a photo directly to Flock on iMessage"
+          className="imsg-nav-link"
+          title="Text a photo to Flock on iMessage"
         >
-          <span className="imsg-nav-dot" aria-hidden />
-          iMessage
+          Text Flock
         </a>
         <Link href="/add" className="button button-sm navcta">
           + Upload

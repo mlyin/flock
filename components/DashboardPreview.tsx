@@ -1,31 +1,39 @@
+import ChannelIcon from "@/components/ChannelIcon";
+import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
+
 /**
- * A picture of the product, drawn rather than screenshotted.
+ * Editorial preview of the web closet, rendered in crisp markup so it stays
+ * sharp at every DPI and matches real marketplace icons and net-payout math.
  *
- * Built in markup instead of a PNG so it stays sharp, follows the visitor's
- * light/dark setting, and can't go stale the way a screenshot does the first
- * time the real dashboard changes.
- *
- * The garments are illustrative and labelled as such in the caption — this is a
- * mockup of the interface, not a claim about anyone's sales. Everything it
- * shows is something the app actually does: per-channel status, the ask, and
- * the net after that channel's fees.
+ * All items below are illustrative sample data and labelled clearly in the
+ * caption — never claims about user volume or revenue.
  */
 
-const ROWS = [
+type PreviewRow = {
+  item: string;
+  meta: string;
+  live: Channel[];
+  drafted: Channel[];
+  ask: string;
+  net: string;
+  best: string;
+};
+
+const ROWS: PreviewRow[] = [
   {
     item: "Carhartt Detroit Jacket",
-    meta: "Brown · L · good",
-    live: ["DP", "GR"],
-    drafted: ["VT", "MC"],
-    ask: "$165",
-    net: "$149",
-    best: "Vinted",
+    meta: "Chestnut · L · good",
+    live: ["depop", "poshmark", "ebay", "grailed"],
+    drafted: ["vinted", "mercari"],
+    ask: "$155",
+    net: "$139",
+    best: "Depop",
   },
   {
     item: "Alo Yoga Soho Pullover",
     meta: "Ivory · L · excellent",
-    live: ["VT"],
-    drafted: ["DP", "PM", "MC"],
+    live: ["vinted", "poshmark"],
+    drafted: ["depop", "mercari"],
     ask: "$80",
     net: "$80",
     best: "Vinted",
@@ -33,10 +41,10 @@ const ROWS = [
   {
     item: "Levi's 501 Original",
     meta: "Indigo · 32×32 · good",
-    live: ["DP"],
-    drafted: ["EB", "GR"],
+    live: ["depop", "ebay"],
+    drafted: ["grailed"],
     ask: "$58",
-    net: "$49",
+    net: "$51",
     best: "Depop",
   },
 ];
@@ -44,7 +52,7 @@ const ROWS = [
 export default function DashboardPreview() {
   return (
     <figure className="preview">
-      <div className="preview-frame" aria-hidden>
+      <div className="preview-frame" aria-hidden="true">
         <div className="preview-bar">
           <span className="preview-dot" />
           <span className="preview-dot" />
@@ -55,19 +63,19 @@ export default function DashboardPreview() {
         <div className="preview-body">
           <div className="preview-tiles">
             <div className="preview-tile">
-              <span>Profit</span>
+              <span>Net profit</span>
               <strong className="preview-pos">$412.60</strong>
               <em>$1,240 net less $827 cost</em>
             </div>
             <div className="preview-tile">
-              <span>Lost to fees</span>
+              <span>Marketplace fees</span>
               <strong>$96.40</strong>
-              <em>7.2% of gross</em>
+              <em>7.2% of gross sales</em>
             </div>
             <div className="preview-tile">
               <span>Sell-through</span>
               <strong>48%</strong>
-              <em>$610 still tied up</em>
+              <em>$610 currently listed</em>
             </div>
           </div>
 
@@ -75,9 +83,9 @@ export default function DashboardPreview() {
             <thead>
               <tr>
                 <th>Item</th>
-                <th>Channels</th>
+                <th>Marketplaces</th>
                 <th className="num">Ask</th>
-                <th className="num">Net</th>
+                <th className="num">Est. net</th>
               </tr>
             </thead>
             <tbody>
@@ -90,13 +98,15 @@ export default function DashboardPreview() {
                   <td>
                     <span className="preview-chips">
                       {row.live.map((c) => (
-                        <i key={c} className="preview-chip preview-chip-live">
-                          {c}
+                        <i key={c} className="preview-chip preview-chip-live" title={`${CHANNEL_LABEL[c]} · Live`}>
+                          <ChannelIcon channel={c} size={13} />
+                          <span>{CHANNEL_LABEL[c].split(" ")[0]}</span>
                         </i>
                       ))}
                       {row.drafted.map((c) => (
-                        <i key={c} className="preview-chip">
-                          {c}
+                        <i key={c} className="preview-chip" title={`${CHANNEL_LABEL[c]} · Draft`}>
+                          <ChannelIcon channel={c} size={13} />
+                          <span>{CHANNEL_LABEL[c].split(" ")[0]}</span>
                         </i>
                       ))}
                     </span>
@@ -114,7 +124,7 @@ export default function DashboardPreview() {
       </div>
 
       <figcaption>
-        Sample data. Filled chips are live listings, outlined ones are drafted and waiting.
+        Illustrative sample closet. Tinted tags are live listings; dashed tags are drafts waiting to post.
       </figcaption>
     </figure>
   );

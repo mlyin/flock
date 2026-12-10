@@ -59,37 +59,33 @@ export default async function Inventory({
     return (
       <div className="empty-studio">
         <div className="empty-studio-head">
-          <span className="l2-kicker">Closet synced with iMessage</span>
-          <h1>Your Flock closet is ready</h1>
+          <h1>Your closet is ready</h1>
           <p>
-            Text any photo to Flock in blue bubbles or upload iPhone HEIC/JPEG photos right
-            here. Gemini identifies the piece, pulls eBay sold comps, and cross-lists via your
-            cloud browser.
+            Text a photo from your phone or drop photos right here to list across your
+            marketplaces.
           </p>
         </div>
 
         <div className="empty-studio-grid">
           <div className="empty-studio-card">
-            <span className="empty-studio-tag empty-studio-tag-blue">iMessage · Blue bubbles</span>
-            <strong>Text a photo from your iPhone</strong>
+            <strong>Text a photo</strong>
             <p>
-              Send any garment photo (HEIC supported) to <code>+1 (929) 364-9402</code>, then
-              reply <code>YES</code> to list everywhere.
+              Send any garment photo to <strong>(929) 364-9402</strong>, then reply{" "}
+              <code>YES</code> to list across your marketplaces.
             </p>
-            <a href="sms:+19293649402?&body=hey" className="l2-btn l2-btn-blue">
-              Text +1 (929) 364-9402
+            <a href="sms:+19293649402" className="l2-btn l2-btn-blue l2-btn-sm">
+              Text (929) 364-9402
             </a>
           </div>
 
           <div className="empty-studio-card">
-            <span className="empty-studio-tag empty-studio-tag-lime">Web Studio</span>
-            <strong>Upload photos in your browser</strong>
+            <strong>Upload from your browser</strong>
             <p>
-              Drop HEIC, JPEG, PNG, or WebP photos from your desktop or phone to review AI
-              drafts, prices, and fees before posting.
+              Drop phone or desktop photos to review titles, prices, and exact net payouts
+              before posting.
             </p>
-            <Link href="/add" className="button">
-              Upload photos →
+            <Link href="/add" className="button button-sm">
+              Upload photos
             </Link>
           </div>
         </div>
@@ -97,15 +93,21 @@ export default async function Inventory({
         {node?.url && (
           <div className="syncbar">
             <div>
-              <strong>Cloud browser online ({node.status})</strong>
-              <p>Sign into Depop, Poshmark, eBay, FB Marketplace, Mercari, Grailed &amp; Vinted once inside your cloud browser.</p>
+              <strong>
+                Cloud browser{" "}
+                <span className="syncbar-state">{node.status}</span>
+              </strong>
+              <p>
+                Sign in to Depop, Poshmark, eBay, Facebook, Mercari, Grailed, and Vinted once
+                inside your cloud browser.
+              </p>
             </div>
             <div className="syncbar-actions">
               <a href={node.url} target="_blank" rel="noreferrer" className="button button-sm">
-                Open Cloud Browser ↗
+                Open cloud browser ↗
               </a>
               <Link href="/settings" className="button button-sm button-quiet">
-                Reveal password
+                Show password
               </Link>
             </div>
           </div>
@@ -148,28 +150,28 @@ export default async function Inventory({
       <div className="syncbar">
         <div>
           <strong>
-            iMessage &amp; Cloud Browser{" "}
-            <span className={hasNode ? "syncbar-pill syncbar-pill-ok" : "syncbar-pill"}>
-              {hasNode ? `Node ${node?.status}` : "No personal node"}
+            Cloud browser{" "}
+            <span className="syncbar-state">
+              {hasNode ? node?.status : "not set up"}
             </span>
           </strong>
           <p>
-            Text HEIC/JPEG photos to <code>+1 (929) 364-9402</code> or upload here — both sync
-            live to your closet and Gemini pixel worker.
+            Text photos to <strong>(929) 364-9402</strong> or upload here — your closet stays in
+            sync.
           </p>
         </div>
         <div className="syncbar-actions">
           {node?.url ? (
             <a href={node.url} target="_blank" rel="noreferrer" className="button button-sm">
-              Open Cloud Browser ↗
+              Open cloud browser ↗
             </a>
           ) : (
             <Link href="/settings" className="button button-sm button-quiet">
-              Set up Cloud Browser
+              Set up cloud browser
             </Link>
           )}
           <Link href="/add" className="button button-sm button-quiet">
-            Upload HEIC/JPEG
+            Upload photos
           </Link>
         </div>
       </div>

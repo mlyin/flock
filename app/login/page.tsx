@@ -4,7 +4,7 @@ import { supabaseConfigured } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
-const IMESSAGE_NUMBER = "+1 (929) 364-9402";
+const IMESSAGE_NUMBER = "(929) 364-9402";
 const IMESSAGE_HREF = "sms:+19293649402?&body=WEB";
 
 export default async function LoginPage({
@@ -18,58 +18,52 @@ export default async function LoginPage({
 
   return (
     <div className="gate gate-modern">
-      <div className="gate-card gate-card-modern">
-        <Link href="/" className="gate-brand-link">
-          <img src="/brand/icon-lime.svg" alt="" width={30} height={30} />
-          <div>
+      <div className="gate-shell">
+        <div className="gate-card gate-card-modern">
+          <Link href="/" className="gate-brand-link">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/brand/icon-lime.svg" alt="" width={24} height={24} />
             <strong>Flock</strong>
-            <span>iMessage &amp; Web Reselling Studio</span>
-          </div>
-        </Link>
+          </Link>
 
-        <h1 className="gate-title">Open your Flock closet</h1>
-        <p className="gate-pitch">
-          Upload iPhone HEIC or JPEG photos, edit AI drafts and floors, open your cloud
-          browser, and manage all 9 marketplaces from any screen.
-        </p>
+          <h1 className="gate-title">Sign in to Flock</h1>
+          <p className="gate-pitch">
+            Manage your closet, upload photos, and review listings across all 9 marketplaces.
+          </p>
 
-        {error && (
-          <div className="notice notice-bad">
-            <strong>Sign-in didn&apos;t complete</strong>
-            <p>{error}</p>
-          </div>
-        )}
+          {error && (
+            <div className="notice notice-bad">
+              <strong>Sign-in didn&apos;t complete</strong>
+              <p>{error}</p>
+            </div>
+          )}
 
-        {supabaseConfigured() ? (
-          <SignIn next={next} />
-        ) : (
-          <div className="notice notice-warn">
-            <strong>Not configured yet</strong>
+          {supabaseConfigured() ? (
+            <SignIn next={next} />
+          ) : (
+            <div className="notice notice-warn">
+              <strong>Not configured yet</strong>
+              <p>
+                Supabase environment variables are missing. See <code>.env.example</code>.
+              </p>
+            </div>
+          )}
+
+          <div className="gate-imessage">
             <p>
-              Supabase environment variables are missing. See <code>.env.example</code>.
-            </p>
-          </div>
-        )}
-
-        <div className="gate-imessage">
-          <span className="gate-imessage-dot" aria-hidden />
-          <div>
-            <strong>Already texting Flock on iMessage?</strong>
-            <p>
-              Text <code>WEB</code> to{" "}
-              <a href={IMESSAGE_HREF} className="link">
+              <strong>Already texting Flock?</strong> Text <code>WEB</code> to{" "}
+              <a href={IMESSAGE_HREF} className="gate-imessage-link">
                 {IMESSAGE_NUMBER}
               </a>{" "}
-              for a 1-click sign-in link straight to your closet.
+              for a one-click sign-in link.
             </p>
           </div>
         </div>
 
         <p className="gate-fine">
-          <Link href="/" className="link">
-            ← Back to sellonflock.com
-          </Link>{" "}
-          · <Link href="/privacy" className="link">Privacy</Link>
+          <Link href="/">← Back to Flock</Link>
+          <span aria-hidden="true">·</span>
+          <Link href="/privacy">Privacy</Link>
         </p>
       </div>
     </div>

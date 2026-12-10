@@ -175,7 +175,7 @@ export default function NodeCard({
       : state;
 
   return (
-    <div className="notice">
+    <div className="notice node-card">
       {error && (
         <div className="notice notice-bad">
           <strong>That didn&apos;t work</strong>
