@@ -15,7 +15,7 @@
  *   GEMINI_API_KEY              Gemini API key
  *   CDP_URL                     e.g. http://127.0.0.1:32000
  * Optional env:
- *   GEMINI_COMPUTER_USE_MODEL   default: gemini-3.8-flash
+ *   GEMINI_COMPUTER_USE_MODEL   default: gemini-4-neon
  *   POLL_MS                     default: 15000
  *   MAX_PIXEL_STEPS             default: 35
  */
@@ -29,7 +29,7 @@ import { GoogleGenAI } from "@google/genai";
 const API_BASE = (process.env.FLOCK_API_BASE || "https://www.sellonflock.com").replace(/\/$/, "");
 const NODE_TOKEN = (process.env.FLOCK_NODE_TOKEN || "").trim();
 const GEMINI_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
-const MODEL = process.env.GEMINI_COMPUTER_USE_MODEL || "gemini-3.8-flash";
+const MODEL = process.env.GEMINI_COMPUTER_USE_MODEL || "gemini-4-neon";
 const THINKING_LEVEL = process.env.GEMINI_COMPUTER_USE_THINKING || "low";
 const CDP_URL = process.env.CDP_URL || "http://127.0.0.1:9222";
 const POLL_MS = Math.max(5000, Number(process.env.POLL_MS || 15000));

@@ -5,9 +5,9 @@ Text a photo of an item to your Twilio number -> Flock identifies it with **Gemi
 ## Architecture
 
 1. **All AI on the Gemini Interactions API (`@google/genai` >= 3.8.0):**
-   - Photo vision ID (`lib/inference.ts`): `gemini-3.8-flash` fast pass -> `gemini-4-hydrogen` careful pass if brand/size/condition confidence < 0.7 (`store: false`, `response_format` JSON Schema).
-   - Listing copy (`lib/listing.ts`): `gemini-4-hydrogen`.
-   - Buyer negotiation phrasing (`lib/negotiate-reply.ts`), note tidying (`lib/notes.ts`), SMS detail extraction & factual Q&A (`lib/sms-server.ts`): `gemini-3.8-flash`.
+   - Photo vision ID (`lib/inference.ts`): `gemini-4-neon` (`store: false`, `response_format` JSON Schema).
+   - Listing copy (`lib/listing.ts`): `gemini-4-neon`.
+   - Conversational iMessage agent (`lib/sms-agent.ts`), buyer negotiation phrasing (`lib/negotiate-reply.ts`), note tidying (`lib/notes.ts`), and SMS detail extraction (`lib/sms-server.ts`): `gemini-4-neon`.
    - Browser pixel clicking (`ops/nodes/pixel-worker/worker.mjs`): `ai.interactions.create` with `{ type: "computer_use", environment: "browser", enable_prompt_injection_detection: true }`, `previous_interaction_id`, `thinking_level: "low"`, all 20 browser pixel actions (`0..999` grid -> `1440x900`), and `safety_decision` pause-for-human handling.
 2. **Zero DOM scripts:** Each VPS Chromium container exposes loopback-only CDP (`127.0.0.1:<cdp_port>`) to its paired `flock-pixel-worker@<slug>` systemd unit. Photos attach natively via Playwright's `filechooser` event when Gemini clicks the marketplace's Upload button. Works across **Depop, Facebook Marketplace, eBay, Poshmark, Mercari, Grailed, Vinted, Vestiaire, StockX**.
 3. **Encrypted Marketplace Vault + persistent cloud browser:** Sellers save marketplace logins once at `/vault` (AES-256-GCM encrypted under `CHANNEL_TOKEN_KEY`; secret columns revoked from `authenticated`). The pixel worker blind-fills credentials locally only on the exact marketplace domain (`{{VAULT_USERNAME}}` / `{{VAULT_PASSWORD}}` / `{{VAULT_TOTP}}`) so passwords never enter Gemini prompts or chat, and Caddy `forward_auth` (`/api/nodes/launch` → `/api/nodes/verify`) removes raw browser Basic Auth popups.

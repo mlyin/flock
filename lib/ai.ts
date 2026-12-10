@@ -14,10 +14,10 @@ import { GoogleGenAI, type Part } from "@google/genai";
  */
 
 export const GEMINI_FAST_MODEL =
-  process.env.GEMINI_FAST_MODEL || process.env.FLOCK_FAST_MODEL || "gemini-3.8-flash";
+  process.env.GEMINI_FAST_MODEL || process.env.FLOCK_FAST_MODEL || "gemini-4-neon";
 
 export const GEMINI_CAREFUL_MODEL =
-  process.env.GEMINI_CAREFUL_MODEL || process.env.FLOCK_CAREFUL_MODEL || "gemini-4-hydrogen";
+  process.env.GEMINI_CAREFUL_MODEL || process.env.FLOCK_CAREFUL_MODEL || "gemini-4-neon";
 
 export const GEMINI_COMPUTER_USE_MODEL =
   process.env.GEMINI_COMPUTER_USE_MODEL || GEMINI_FAST_MODEL;
