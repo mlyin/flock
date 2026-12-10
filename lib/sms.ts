@@ -22,6 +22,8 @@ export const DEFAULT_SMS_CHANNELS: Channel[] = [
 export type SmsCommand =
   | { kind: "confirm"; ask?: number; floor?: number }
   | { kind: "set_price"; ask?: number; floor?: number }
+  | { kind: "drop_price"; mode: "percent" | "dollars"; amount: number }
+  | { kind: "liquidate" }
   | { kind: "set_channels"; channels: Channel[] }
   | { kind: "accept_offer" }
   | { kind: "counter_offer"; amount: number }
@@ -152,6 +154,27 @@ export function parseSmsCommand(
     if (/^(n|no|nope)$/i.test(lower)) return { kind: "decline_offer" };
   }
 
+  // Quick Liquidation Mode ("liquidate", "fire sale", "move fast")
+  if (/^(liquidate|liquidation|fire\s*sale|clear\s*out|move\s*fast)$/i.test(lower)) {
+    return { kind: "liquidate" };
+  }
+
+  // Price markdowns ("drop 10%", "lower 15%", "discount 20%", "drop $15", "cut $10")
+  const dropPct = text.match(/^(?:drop|lower|discount|cut|reduce)(?:\s+(?:price|by))?\s+(\d{1,2})\s*%$/i);
+  if (dropPct) {
+    const pct = Number(dropPct[1]);
+    if (Number.isFinite(pct) && pct >= 1 && pct <= 89) {
+      return { kind: "drop_price", mode: "percent", amount: pct };
+    }
+  }
+  const dropDollars = text.match(/^(?:drop|lower|discount|cut|reduce)(?:\s+(?:price|by))?\s+\$\s*(\d+(?:\.\d{1,2})?)$/i);
+  if (dropDollars) {
+    const amt = parseMoneyNumber(dropDollars[1]);
+    if (amt !== undefined) {
+      return { kind: "drop_price", mode: "dollars", amount: amt };
+    }
+  }
+
   // Mark sold ("sold", "sold on depop for 80", "sold $75")
   if (/^sold\b/i.test(lower)) {
     const channels = extractChannels(text);
@@ -270,6 +293,30 @@ export function suggestSmsPricing(input: {
   };
 }
 
+/**
+ * Floor-safe price markdown calculation for SMS DROP / LIQUIDATE commands.
+ * Guarantees the resulting ask NEVER drops below `floor` (or $1).
+ */
+export function computePriceDrop(input: {
+  currentAsk: number;
+  floor: number | null;
+  mode: "percent" | "dollars";
+  amount: number;
+}): { nextAsk: number; hitFloor: boolean; delta: number } {
+  const safeAsk = Math.max(1, Math.round(input.currentAsk));
+  const safeFloor = input.floor != null && input.floor > 0 ? Math.min(safeAsk, Math.round(input.floor)) : 1;
+  const rawNext =
+    input.mode === "percent"
+      ? Math.round(safeAsk * (1 - input.amount / 100))
+      : Math.round(safeAsk - input.amount);
+  const clamped = Math.max(safeFloor, Math.min(safeAsk, rawNext));
+  return {
+    nextAsk: clamped,
+    hitFloor: clamped === safeFloor && rawNext <= safeFloor && safeFloor > 1,
+    delta: safeAsk - clamped,
+  };
+}
+
 export function formatChannelList(channels: Channel[]): string {
   return channels
     .map((c) => {
@@ -290,6 +337,7 @@ export function formatIntakeReply(input: {
   questions: string[];
   channels: Channel[];
   checkingComps?: boolean;
+  vaultPrompt?: string | null;
 }): string {
   const bits = [input.size && `Size ${input.size}`, input.condition].filter(Boolean).join(", ");
   const header = bits ? `${input.title} (${bits})` : input.title;
@@ -313,7 +361,9 @@ export function formatIntakeReply(input: {
       ? `Reply with answers or price (e.g. "ask 90 floor 70"), or text YES to list on ${formatChannelList(input.channels)}.`
       : `Text YES to list on ${formatChannelList(input.channels)}, or reply with price/channel changes (e.g. "ask 90 floor 70" or "only depop ebay").`;
 
-  return [header, flawLine, priceLine, qBlock, cta].filter(Boolean).join("\n");
+  return [header, flawLine, priceLine, qBlock, cta, input.vaultPrompt || null]
+    .filter(Boolean)
+    .join("\n");
 }
 
 /** Outbound SMS when a listing goes live or needs one tap in the browser node. */
@@ -381,6 +431,6 @@ export function formatHelpSms(opts: { vaultUrl?: string | null; connectedCount?:
   return [
     "Text a photo (HEIC or JPEG) of any item to list it across Depop, FB, eBay, Poshmark, Mercari, Vinted & Grailed.",
     vaultLine,
-    "Commands: YES (list it), ask 90 floor 70, only depop poshmark, ACCEPT / COUNTER 75 / PASS, SOLD, STATUS, VAULT, WEB, CANCEL.",
+    "Commands: YES (list it), ask 90 floor 70, DROP 10%, LIQUIDATE, only depop poshmark, ACCEPT / COUNTER 75 / PASS, SOLD, STATUS, VAULT, WEB, CANCEL.",
   ].join("\n");
 }

@@ -48,8 +48,9 @@ export default async function SettingsPage() {
           <strong>(929) 364-9402</strong>
           <p>
             Commands: <code>YES</code> to list · <code>VAULT</code> to connect accounts ·{" "}
-            <code>ASK 95 FLOOR 75</code> · <code>ONLY DEPOP POSHMARK</code> · <code>SOLD $85</code>{" "}
-            · <code>STATUS</code> · <code>WEB</code>
+            <code>ASK 95 FLOOR 75</code> · <code>DROP 10%</code> · <code>LIQUIDATE</code> ·{" "}
+            <code>ONLY DEPOP POSHMARK</code> · <code>SOLD $85</code> · <code>STATUS</code> ·{" "}
+            <code>WEB</code>
           </p>
         </div>
         <a href="sms:+19293649402?&body=STATUS" className="l2-btn l2-btn-blue l2-btn-sm">

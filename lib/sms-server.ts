@@ -27,6 +27,7 @@ import { encryptToken, tokenEncryptionReady } from "./secrets";
 import type { FillJobStatus } from "./nodes";
 import {
   DEFAULT_SMS_CHANNELS,
+  computePriceDrop,
   extractPrices,
   formatChannelList,
   formatHelpSms,
@@ -887,6 +888,67 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
     return { immediateReply: reply };
   }
 
+  if (cmd.kind === "drop_price" || cmd.kind === "liquidate") {
+    const currentAsk = num(activeSession.suggested_price) ?? num(item.list_price) ?? 40;
+    const currentFloor = num(activeSession.floor_price) ?? num(item.floor_price) ?? Math.round(currentAsk * 0.8);
+    const channels =
+      cmd.kind === "liquidate"
+        ? DEFAULT_SMS_CHANNELS
+        : activeSession.channels?.length
+          ? activeSession.channels
+          : contact.default_channels;
+
+    const dropResult =
+      cmd.kind === "liquidate"
+        ? {
+            nextAsk: Math.max(1, Math.round(currentFloor)),
+            hitFloor: true,
+            delta: Math.max(0, Math.round(currentAsk) - Math.round(currentFloor)),
+          }
+        : computePriceDrop({
+            currentAsk,
+            floor: currentFloor,
+            mode: cmd.mode,
+            amount: cmd.amount,
+          });
+
+    await admin
+      .from("items")
+      .update({ list_price: dropResult.nextAsk, floor_price: currentFloor })
+      .eq("id", item.id)
+      .eq("user_id", contact.user_id);
+    await admin
+      .from("listings")
+      .update({ price: dropResult.nextAsk })
+      .eq("item_id", item.id)
+      .eq("user_id", contact.user_id)
+      .in("status", ["draft", "live"]);
+    await admin
+      .from("sms_sessions")
+      .update({
+        suggested_price: dropResult.nextAsk,
+        floor_price: currentFloor,
+        channels,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", activeSession.id);
+
+    const pricing = suggestSmsPricing({
+      existingAsk: dropResult.nextAsk,
+      existingFloor: currentFloor,
+      comps: item.comps,
+      channels,
+    });
+    const floorTag = dropResult.hitFloor ? " (at floor)" : "";
+    const modePrefix =
+      cmd.kind === "liquidate"
+        ? `Liquidation mode for ${item.title}: dropped $${Math.round(currentAsk)} -> $${pricing.ask}${floorTag} and widened to ${formatChannelList(channels)}`
+        : `Dropped ${item.title}: $${Math.round(currentAsk)} -> $${pricing.ask}${floorTag}`;
+    const reply = `${modePrefix} (nets ~$${pricing.bestNet.toFixed(0)} on ${CHANNEL_LABEL[pricing.bestChannel]}). Text YES to post/re-queue.`;
+    await logSms({ userId: contact.user_id, sessionId: activeSession.id, phone: contact.phone, direction: "outbound", body: reply });
+    return { immediateReply: reply };
+  }
+
   if (cmd.kind === "confirm") {
     const ask = cmd.ask ?? num(activeSession.suggested_price) ?? num(item.list_price) ?? 40;
     const floor = Math.min(ask, cmd.floor ?? num(activeSession.floor_price) ?? num(item.floor_price) ?? Math.round(ask * 0.8));
@@ -1206,6 +1268,28 @@ async function processMediaIntake(
       style_code: x.style_code || null,
     });
 
+    // Non-nagging first-time setup nudge: only on the seller's first photo when
+    // no marketplace logins have been saved in Vault yet.
+    let vaultPrompt: string | null = null;
+    try {
+      const [{ count: vaultCount }, { count: sessionCount }] = await Promise.all([
+        admin
+          .from("vault_credentials")
+          .select("id", { count: "exact", head: true })
+          .eq("user_id", contact.user_id),
+        admin
+          .from("sms_sessions")
+          .select("id", { count: "exact", head: true })
+          .eq("phone", contact.phone),
+      ]);
+      if ((vaultCount ?? 0) === 0 && (sessionCount ?? 0) <= 1) {
+        vaultPrompt =
+          "First time? Text VAULT anytime to save your Depop/Poshmark/eBay/FB logins once (encrypted) so I sign in automatically.";
+      }
+    } catch {
+      vaultPrompt = null;
+    }
+
     const reply = formatIntakeReply({
       title: x.title || "Untitled item",
       brand: x.brand || null,
@@ -1216,6 +1300,7 @@ async function processMediaIntake(
       questions,
       channels,
       checkingComps,
+      vaultPrompt,
     });
 
     await sendAndLogSms(contact.user_id, contact.phone, reply, (session?.id as string) ?? null);

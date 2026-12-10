@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_SMS_CHANNELS,
+  computePriceDrop,
   extractPrices,
   formatIntakeReply,
   formatJobNotification,
@@ -174,5 +175,48 @@ describe("SMS formatting", () => {
       kind: "verify_code",
       code: "654321",
     });
+  });
+
+  it("parses DROP %, DROP $, and LIQUIDATE without breaking bare DROP cancel or channel removal", () => {
+    expect(parseSmsCommand("DROP 10%")).toEqual({ kind: "drop_price", mode: "percent", amount: 10 });
+    expect(parseSmsCommand("lower by 20%")).toEqual({ kind: "drop_price", mode: "percent", amount: 20 });
+    expect(parseSmsCommand("drop $15")).toEqual({ kind: "drop_price", mode: "dollars", amount: 15 });
+    expect(parseSmsCommand("LIQUIDATE")).toEqual({ kind: "liquidate" });
+    expect(parseSmsCommand("fire sale")).toEqual({ kind: "liquidate" });
+    expect(parseSmsCommand("drop")).toEqual({ kind: "cancel" });
+    expect(parseSmsCommand("drop mercari")).toEqual({
+      kind: "set_channels",
+      channels: DEFAULT_SMS_CHANNELS.filter((c) => c !== "mercari"),
+    });
+  });
+
+  it("never drops below floor in computePriceDrop", () => {
+    expect(computePriceDrop({ currentAsk: 100, floor: 80, mode: "percent", amount: 10 })).toEqual({
+      nextAsk: 90,
+      hitFloor: false,
+      delta: 10,
+    });
+    expect(computePriceDrop({ currentAsk: 100, floor: 80, mode: "percent", amount: 30 })).toEqual({
+      nextAsk: 80,
+      hitFloor: true,
+      delta: 20,
+    });
+    expect(computePriceDrop({ currentAsk: 65, floor: 60, mode: "dollars", amount: 25 })).toEqual({
+      nextAsk: 60,
+      hitFloor: true,
+      delta: 5,
+    });
+  });
+
+  it("appends optional first-time vaultPrompt cleanly to intake reply", () => {
+    const pricing = suggestSmsPricing({ draftSuggested: 80, channels: ["depop"] });
+    const text = formatIntakeReply({
+      title: "Carhartt Jacket",
+      pricing,
+      questions: [],
+      channels: ["depop"],
+      vaultPrompt: "First time? Text VAULT anytime.",
+    });
+    expect(text).toContain("First time? Text VAULT anytime.");
   });
 });
