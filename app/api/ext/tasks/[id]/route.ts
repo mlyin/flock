@@ -172,6 +172,49 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         }
       }
     }
+
+    if (task.kind === "sign_in" && task.channel) {
+      const ch = task.channel as Channel;
+      const nextVaultStatus =
+        nextStatus === "done"
+          ? "connected"
+          : nextStatus === "needs_seller"
+            ? "needs_2fa"
+            : "failed";
+
+      await admin
+        .from("vault_credentials")
+        .update({
+          session_status: nextVaultStatus,
+          last_login_at: nextStatus === "done" ? now : undefined,
+          last_error: nextStatus === "done" ? null : errorText,
+          updated_at: now,
+        })
+        .eq("user_id", who.userId)
+        .eq("channel", ch);
+
+      const { data: contact } = await admin
+        .from("sms_contacts")
+        .select("phone")
+        .eq("user_id", who.userId)
+        .order("last_inbound_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (contact?.phone) {
+        if (nextStatus === "done") {
+          await sendSms(
+            contact.phone as string,
+            `Connected ${CHANNEL_LABEL[ch]}! Your session is saved in your cloud browser — future listings won't need to sign in again.`
+          );
+        } else if (nextStatus === "needs_seller") {
+          await sendSms(
+            contact.phone as string,
+            `${CHANNEL_LABEL[ch]} asked for a verification code to finish connecting${errorText ? ` (${errorText.slice(0, 100)})` : ""}. Reply with the code (e.g. CODE 123456) and I'll enter it.`
+          );
+        }
+      }
+    }
   } catch (err) {
     console.warn("[flock/tasks] post-update hook failed:", err);
   }

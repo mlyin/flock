@@ -1,0 +1,381 @@
+"use client";
+
+import { useState, useTransition } from "react";
+import { useRouter } from "next/navigation";
+import {
+  deleteVaultCredential,
+  saveVaultCredential,
+  triggerVaultSignIn,
+  type VaultCredentialView,
+} from "@/app/vault-actions";
+import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
+import { VAULT_CHANNELS, type VaultSessionStatus } from "@/lib/vault";
+import ChannelIcon from "./ChannelIcon";
+
+const STATUS_META: Record<
+  VaultSessionStatus | "not_connected",
+  { label: string; symbol: string; tone: "ok" | "warn" | "bad" | "muted" }
+> = {
+  connected: { label: "Connected", symbol: "✓", tone: "ok" },
+  signing_in: { label: "Signing in…", symbol: "↻", tone: "warn" },
+  needs_2fa: { label: "Needs 2FA code", symbol: "!", tone: "warn" },
+  saved: { label: "Saved in Vault", symbol: "●", tone: "muted" },
+  failed: { label: "Sign-in failed", symbol: "✕", tone: "bad" },
+  not_connected: { label: "Not connected", symbol: "○", tone: "muted" },
+};
+
+const PRIMARY_CHANNELS: Channel[] = [
+  "depop",
+  "poshmark",
+  "ebay",
+  "facebook",
+  "mercari",
+  "grailed",
+  "vinted",
+];
+
+export default function VaultPanel({
+  credentials,
+  hasReadyNode,
+  compact = false,
+}: {
+  credentials: VaultCredentialView[];
+  hasReadyNode: boolean;
+  compact?: boolean;
+}) {
+  const router = useRouter();
+  const [pending, start] = useTransition();
+  const [editing, setEditing] = useState<Channel | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState<Channel | null>(null);
+  const [identifier, setIdentifier] = useState("");
+  const [password, setPassword] = useState("");
+  const [totpSecret, setTotpSecret] = useState("");
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [codeInputs, setCodeInputs] = useState<Record<string, string>>({});
+  const [banner, setBanner] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
+
+  const byChannel = new Map(credentials.map((c) => [c.channel, c]));
+  const channelsToShow = compact ? PRIMARY_CHANNELS : VAULT_CHANNELS;
+  const connectedCount = credentials.filter((c) => c.sessionStatus === "connected").length;
+  const savedCount = credentials.length;
+
+  const openEditor = (ch: Channel) => {
+    const existing = byChannel.get(ch);
+    setEditing(ch);
+    setConfirmRemove(null);
+    setIdentifier(existing?.loginIdentifier ?? "");
+    setPassword("");
+    setTotpSecret("");
+    setShowAdvanced(Boolean(existing?.hasTotp));
+    setBanner(null);
+  };
+
+  const handleSave = (e: React.FormEvent, ch: Channel) => {
+    e.preventDefault();
+    start(async () => {
+      setBanner(null);
+      const res = await saveVaultCredential({
+        channel: ch,
+        loginIdentifier: identifier,
+        password,
+        totpSecret: totpSecret.trim() || undefined,
+      });
+      if (!res.ok) {
+        setBanner({ tone: "bad", text: res.error });
+        return;
+      }
+      setEditing(null);
+      setPassword("");
+      setTotpSecret("");
+      setBanner({
+        tone: "ok",
+        text: res.hasReadyNode
+          ? `${CHANNEL_LABEL[ch]} saved in Vault — signing in once inside your cloud browser now.`
+          : `${CHANNEL_LABEL[ch]} saved encrypted in Vault. It will sign in automatically as soon as your cloud browser is online.`,
+      });
+      router.refresh();
+    });
+  };
+
+  const handleVerify2fa = (e: React.FormEvent, ch: Channel) => {
+    e.preventDefault();
+    const code = (codeInputs[ch] ?? "").trim();
+    start(async () => {
+      setBanner(null);
+      const res = await triggerVaultSignIn(ch, code);
+      if (!res.ok) {
+        setBanner({ tone: "bad", text: res.error });
+        return;
+      }
+      setCodeInputs((prev) => ({ ...prev, [ch]: "" }));
+      setBanner({
+        tone: "ok",
+        text: `Sent verification code for ${CHANNEL_LABEL[ch]} — finishing sign-in now.`,
+      });
+      router.refresh();
+    });
+  };
+
+  const handleRetrySignIn = (ch: Channel) => {
+    start(async () => {
+      setBanner(null);
+      const res = await triggerVaultSignIn(ch);
+      if (!res.ok) {
+        setBanner({ tone: "bad", text: res.error });
+        return;
+      }
+      setBanner({
+        tone: "ok",
+        text: `Queued one-time sign-in for ${CHANNEL_LABEL[ch]}.`,
+      });
+      router.refresh();
+    });
+  };
+
+  const handleDelete = (ch: Channel) => {
+    start(async () => {
+      setBanner(null);
+      const res = await deleteVaultCredential(ch);
+      if (!res.ok) {
+        setBanner({ tone: "bad", text: res.error });
+        return;
+      }
+      setConfirmRemove(null);
+      if (editing === ch) setEditing(null);
+      setBanner({ tone: "ok", text: `Removed ${CHANNEL_LABEL[ch]} from your Vault.` });
+      router.refresh();
+    });
+  };
+
+  return (
+    <section className="vault-shell" aria-label="Marketplace Login Vault">
+      <div className="vault-summary">
+        <div>
+          <strong className="vault-summary-title">
+            Encrypted Vault ·{" "}
+            <span className="vault-tabular">
+              {connectedCount} connected / {savedCount} saved
+            </span>
+          </strong>
+          <p className="vault-summary-sub">
+            Add each marketplace login once. Passwords are AES-256-GCM encrypted outside Postgres,
+            never shown back in chat or to AI prompts, and blind-filled into your cloud browser once
+            so your sessions stay signed in.
+          </p>
+        </div>
+        {!hasReadyNode && (
+          <span className="vault-pill vault-pill-muted" role="status">
+            <span aria-hidden="true">○</span> Cloud browser offline — logins queued
+          </span>
+        )}
+      </div>
+
+      {banner && (
+        <div
+          className={`vault-banner ${banner.tone === "bad" ? "vault-banner-bad" : "vault-banner-ok"}`}
+          role="status"
+          aria-live="polite"
+        >
+          <span aria-hidden="true">{banner.tone === "bad" ? "✕" : "✓"}</span>
+          <span>{banner.text}</span>
+        </div>
+      )}
+
+      <div className="vault-grid">
+        {channelsToShow.map((ch) => {
+          const cred = byChannel.get(ch);
+          const statusKey = cred?.sessionStatus ?? "not_connected";
+          const meta = STATUS_META[statusKey];
+          const isEditing = editing === ch;
+          const isConfirmingRemove = confirmRemove === ch;
+
+          return (
+            <div key={ch} className="vault-card">
+              <div className="vault-card-head">
+                <div className="vault-card-id">
+                  <ChannelIcon channel={ch} size={22} />
+                  <div>
+                    <strong className="vault-card-name">{CHANNEL_LABEL[ch]}</strong>
+                    <span className="vault-card-sub">
+                      {cred
+                        ? `${cred.maskedLogin}${cred.hasTotp ? " · 2FA key saved" : ""}`
+                        : "Save login once to auto-list"}
+                    </span>
+                  </div>
+                </div>
+                <span className={`vault-pill vault-pill-${meta.tone}`}>
+                  <span aria-hidden="true">{meta.symbol}</span> {meta.label}
+                </span>
+              </div>
+
+              {cred?.lastError && !isEditing && (
+                <p className="vault-error-note" role="alert">
+                  {cred.lastError}
+                </p>
+              )}
+
+              {cred?.sessionStatus === "needs_2fa" && !isEditing && (
+                <form className="vault-2fa-form" onSubmit={(e) => handleVerify2fa(e, ch)}>
+                  <label className="vault-field-label" htmlFor={`vault-2fa-${ch}`}>
+                    Enter 6-digit verification code from {CHANNEL_LABEL[ch]}
+                  </label>
+                  <div className="vault-2fa-row">
+                    <input
+                      id={`vault-2fa-${ch}`}
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      placeholder="123456"
+                      maxLength={8}
+                      value={codeInputs[ch] ?? ""}
+                      onChange={(e) =>
+                        setCodeInputs((prev) => ({ ...prev, [ch]: e.target.value }))
+                      }
+                      className="vault-input vault-tabular"
+                      required
+                    />
+                    <button type="submit" className="button vault-btn" disabled={pending}>
+                      Verify
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {isEditing ? (
+                <form className="vault-form" onSubmit={(e) => handleSave(e, ch)}>
+                  <div className="vault-field">
+                    <label className="vault-field-label" htmlFor={`vault-id-${ch}`}>
+                      Email or username
+                    </label>
+                    <input
+                      id={`vault-id-${ch}`}
+                      type="text"
+                      autoComplete="username"
+                      placeholder={`Your ${CHANNEL_LABEL[ch]} email or handle`}
+                      value={identifier}
+                      onChange={(e) => setIdentifier(e.target.value)}
+                      className="vault-input"
+                      required
+                    />
+                  </div>
+
+                  <div className="vault-field">
+                    <label className="vault-field-label" htmlFor={`vault-pw-${ch}`}>
+                      Password {cred ? "(enter to update)" : ""}
+                    </label>
+                    <input
+                      id={`vault-pw-${ch}`}
+                      type="password"
+                      autoComplete="current-password"
+                      placeholder="••••••••••••"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      className="vault-input"
+                      required
+                    />
+                  </div>
+
+                  <div className="vault-adv-toggle">
+                    <button
+                      type="button"
+                      className="vault-link-btn"
+                      onClick={() => setShowAdvanced((v) => !v)}
+                      aria-expanded={showAdvanced}
+                    >
+                      {showAdvanced ? "− Hide 2FA authenticator key" : "+ Optional: add 2FA authenticator key"}
+                    </button>
+                  </div>
+
+                  {showAdvanced && (
+                    <div className="vault-field">
+                      <label className="vault-field-label" htmlFor={`vault-totp-${ch}`}>
+                        Authenticator key or otpauth:// URI (optional)
+                      </label>
+                      <input
+                        id={`vault-totp-${ch}`}
+                        type="password"
+                        autoComplete="off"
+                        placeholder="JBSWY3DPEHPK3PXP or otpauth://totp/..."
+                        value={totpSecret}
+                        onChange={(e) => setTotpSecret(e.target.value)}
+                        className="vault-input"
+                      />
+                    </div>
+                  )}
+
+                  <div className="vault-actions">
+                    <button type="submit" className="button vault-btn" disabled={pending}>
+                      {pending ? "Encrypting & signing in…" : "Save & sign in once"}
+                    </button>
+                    <button
+                      type="button"
+                      className="button button-quiet vault-btn"
+                      disabled={pending}
+                      onClick={() => setEditing(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="vault-actions">
+                  <button
+                    type="button"
+                    className={cred ? "button button-quiet vault-btn" : "button vault-btn"}
+                    disabled={pending}
+                    onClick={() => openEditor(ch)}
+                  >
+                    {cred ? "Update login" : `Connect ${CHANNEL_LABEL[ch]}`}
+                  </button>
+
+                  {cred && cred.sessionStatus !== "signing_in" && (
+                    <button
+                      type="button"
+                      className="button button-quiet vault-btn"
+                      disabled={pending}
+                      onClick={() => handleRetrySignIn(ch)}
+                    >
+                      {cred.sessionStatus === "connected" ? "Re-verify" : "Sign in now"}
+                    </button>
+                  )}
+
+                  {cred && !isConfirmingRemove && (
+                    <button
+                      type="button"
+                      className="vault-danger-btn"
+                      disabled={pending}
+                      onClick={() => setConfirmRemove(ch)}
+                    >
+                      Remove
+                    </button>
+                  )}
+
+                  {cred && isConfirmingRemove && (
+                    <div className="vault-confirm-row" role="group" aria-label={`Confirm removing ${CHANNEL_LABEL[ch]}`}>
+                      <button
+                        type="button"
+                        className="vault-danger-confirm"
+                        disabled={pending}
+                        onClick={() => handleDelete(ch)}
+                      >
+                        Confirm remove
+                      </button>
+                      <button
+                        type="button"
+                        className="vault-link-btn"
+                        disabled={pending}
+                        onClick={() => setConfirmRemove(null)}
+                      >
+                        Keep
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}

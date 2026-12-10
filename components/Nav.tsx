@@ -7,6 +7,7 @@ const LINKS = [
   { href: "/", label: "Closet" },
   { href: "/add", label: "Upload" },
   { href: "/inbox", label: "Inbox" },
+  { href: "/vault", label: "Vault" },
   { href: "/settings", label: "Settings" },
 ];
 

@@ -14,8 +14,10 @@ import SaleQuestions from "@/components/SaleQuestions";
 import SyncHealth from "@/components/SyncHealth";
 import { getSaleCandidates } from "@/app/actions";
 import { getNode, openFillJobs } from "@/app/node-actions";
+import { getVaultCredentials } from "@/app/vault-actions";
 import BulkController from "@/components/BulkController";
 import PendingFills from "@/components/PendingFills";
+import VaultPanel from "@/components/VaultPanel";
 
 export const dynamic = "force-dynamic";
 
@@ -50,68 +52,62 @@ export default async function Inventory({
     [...heroes.values()].filter(Boolean).map((p) => p!.storage_path)
   );
 
-  const node = await getNode();
+  const [node, vaultCreds] = await Promise.all([getNode(), getVaultCredentials()]);
   const hasNode = Boolean(
     node && (node.status === "ready" || node.status === "paused") && !node.tokenRevoked
   );
+  const hasReadyNode = Boolean(node && node.status === "ready" && !node.tokenRevoked);
+  const connectedVault = vaultCreds.filter((c) => c.sessionStatus === "connected").length;
+  const needs2faVault = vaultCreds.filter((c) => c.sessionStatus === "needs_2fa").length;
 
   if (all.length === 0) {
     return (
       <div className="empty-studio">
         <div className="empty-studio-head">
-          <h1>Your closet is ready</h1>
+          <h1>Set up your closet once, then just text photos</h1>
           <p>
-            Text a photo from your phone or drop photos right here to list across your
-            marketplaces.
+            Save your marketplace logins in your encrypted Vault so Flock signs in once and keeps
+            your sessions alive — or skip for now and test with a photo first.
           </p>
         </div>
 
-        <div className="empty-studio-grid">
-          <div className="empty-studio-card">
-            <strong>Text a photo</strong>
-            <p>
-              Send any garment photo to <strong>(929) 364-9402</strong>, then reply{" "}
-              <code>YES</code> to list across your marketplaces.
-            </p>
-            <a href="sms:+19293649402" className="l2-btn l2-btn-blue l2-btn-sm">
-              Text (929) 364-9402
-            </a>
+        <div className="empty-studio-step">
+          <div className="empty-studio-step-head">
+            <span className="empty-studio-step-num">Step 1</span>
+            <h2>Connect your selling accounts (optional)</h2>
           </div>
-
-          <div className="empty-studio-card">
-            <strong>Upload from your browser</strong>
-            <p>
-              Drop phone or desktop photos to review titles, prices, and exact net payouts
-              before posting.
-            </p>
-            <Link href="/add" className="button button-sm">
-              Upload photos
-            </Link>
-          </div>
+          <VaultPanel credentials={vaultCreds} hasReadyNode={hasReadyNode} compact />
         </div>
 
-        {node?.url && (
-          <div className="syncbar">
-            <div>
-              <strong>
-                Cloud browser{" "}
-                <span className="syncbar-state">{node.status}</span>
-              </strong>
+        <div className="empty-studio-step">
+          <div className="empty-studio-step-head">
+            <span className="empty-studio-step-num">Step 2</span>
+            <h2>Send your first item</h2>
+          </div>
+          <div className="empty-studio-grid">
+            <div className="empty-studio-card">
+              <strong>Text a photo on iMessage</strong>
               <p>
-                Sign in to Depop, Poshmark, eBay, Facebook, Mercari, Grailed, and Vinted once
-                inside your cloud browser.
+                Send any garment photo to <strong>(929) 364-9402</strong>, then reply{" "}
+                <code>YES</code> to list across your marketplaces.
               </p>
-            </div>
-            <div className="syncbar-actions">
-              <a href={node.url} target="_blank" rel="noreferrer" className="button button-sm">
-                Open cloud browser ↗
+              <a href="sms:+19293649402" className="l2-btn l2-btn-blue l2-btn-sm">
+                Text (929) 364-9402
               </a>
-              <Link href="/settings" className="button button-sm button-quiet">
-                Show password
+            </div>
+
+            <div className="empty-studio-card">
+              <strong>Upload from your browser</strong>
+              <p>
+                Drop phone or desktop photos to review titles, prices, and exact net payouts
+                before posting.
+              </p>
+              <Link href="/add" className="button button-sm">
+                Upload photos
               </Link>
             </div>
           </div>
-        )}
+        </div>
       </div>
     );
   }
@@ -150,24 +146,39 @@ export default async function Inventory({
       <div className="syncbar">
         <div>
           <strong>
-            Cloud browser{" "}
+            Marketplace Vault &amp; Cloud Browser{" "}
             <span className="syncbar-state">
-              {hasNode ? node?.status : "not set up"}
+              {needs2faVault > 0
+                ? `${needs2faVault} needs 2FA`
+                : vaultCreds.length > 0
+                  ? `${connectedVault}/${vaultCreds.length} connected`
+                  : hasNode
+                    ? node?.status
+                    : "not set up"}
             </span>
           </strong>
           <p>
-            Text photos to <strong>(929) 364-9402</strong> or upload here — your closet stays in
-            sync.
+            {vaultCreds.length === 0
+              ? "Save your Depop, Poshmark, eBay & FB logins once in Vault so Flock signs in automatically — or text photos to (929) 364-9402."
+              : "Text photos to (929) 364-9402 or upload here — your Vault sessions and closet stay in sync."}
           </p>
         </div>
         <div className="syncbar-actions">
+          <Link href="/vault" className="button button-sm">
+            {vaultCreds.length === 0 ? "Connect accounts (Vault)" : "Manage Vault"}
+          </Link>
           {node?.url ? (
-            <a href={node.url} target="_blank" rel="noreferrer" className="button button-sm">
-              Open cloud browser ↗
+            <a
+              href="/api/nodes/launch"
+              target="_blank"
+              rel="noreferrer"
+              className="button button-sm button-quiet"
+            >
+              Watch browser ↗
             </a>
           ) : (
             <Link href="/settings" className="button button-sm button-quiet">
-              Set up cloud browser
+              Cloud browser settings
             </Link>
           )}
           <Link href="/add" className="button button-sm button-quiet">

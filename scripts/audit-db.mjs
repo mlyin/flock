@@ -129,6 +129,20 @@ await asSeller(seller, "channel connection metadata readable", "permitted",
 await asSeller(seller, "paired device metadata readable", "permitted",
   "select id, label from public.extension_tokens limit 1");
 
+const { rows: vaultTable } = await client.query(
+  "select to_regclass('public.vault_credentials') as vault"
+);
+if (vaultTable[0].vault) {
+  await asSeller(seller, "vault password_enc unreadable", "denied",
+    "select password_enc from public.vault_credentials limit 1");
+  await asSeller(seller, "vault totp_secret_enc unreadable", "denied",
+    "select totp_secret_enc from public.vault_credentials limit 1");
+  await asSeller(seller, "vault direct insert denied", "denied",
+    "insert into public.vault_credentials (user_id, channel, login_identifier, password_enc) values ($1, 'depop', 'x', 'y')", [seller]);
+  await asSeller(seller, "vault metadata readable", "permitted",
+    "select id, channel, login_identifier, session_status from public.vault_credentials where user_id = $1 limit 1", [seller]);
+}
+
 console.log("\nBrowser nodes: the session sees, asks, and nothing more");
 // 0037 and 0038. The node's screen password is a credential; a job's status
 // is the difference between "filled" and "published"; and the claim is the

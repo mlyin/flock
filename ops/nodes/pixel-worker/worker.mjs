@@ -46,8 +46,10 @@ const COMPUTER_USE_TOOLS = [
 ];
 
 const PIXEL_SYSTEM_INSTRUCTION = [
-  "You operate a signed-in reseller browser visually using only pixel actions.",
-  "Never bypass logins, 2FA, CAPTCHAs, cookie/legal consent gates, or payment screens — stop immediately and reply BLOCKED: <reason>.",
+  "You operate a reseller browser visually using only pixel actions.",
+  "Never bypass CAPTCHAs, cookie/legal consent gates, or payment screens — stop immediately and reply BLOCKED: <reason>.",
+  "If a marketplace sign-in screen appears and the task permits Vault sign-in, type {{VAULT_USERNAME}} into the email/username input, {{VAULT_PASSWORD}} into the password input, and {{VAULT_TOTP}} if asked for an authenticator app code. The worker replaces these placeholders locally only on the marketplace's own domain.",
+  "If a marketplace sends an SMS or email verification code (and none was provided in the prompt), stop immediately and reply BLOCKED: 2FA verification code required.",
   "Never invent item facts, brands, sizes, or prices not present in the task prompt.",
 ].join("\n");
 
@@ -68,6 +70,80 @@ const SELL_URL = {
   stockx: "https://stockx.com/sell",
   therealreal: "https://www.therealreal.com/sell-trr/packing-list",
 };
+
+const LOGIN_URL = {
+  depop: "https://www.depop.com/login/",
+  facebook: "https://www.facebook.com/login/",
+  ebay: "https://signin.ebay.com/ws/eBayISAPI.dll?SignIn",
+  poshmark: "https://poshmark.com/login",
+  mercari: "https://www.mercari.com/login/",
+  grailed: "https://www.grailed.com/users/sign_in",
+  vinted: "https://www.vinted.com/member/signup/select_type?ref_url=%2F",
+  vestiaire: "https://us.vestiairecollective.com/login/",
+  stockx: "https://stockx.com/login",
+  therealreal: "https://www.therealreal.com/users/sign_in",
+};
+
+// Domain lock: Vault blind-fill placeholders ONLY resolve when the active page
+// hostname matches the exact marketplace domain (blocks phishing exfiltration).
+const VAULT_ALLOWED_HOSTS = {
+  depop: ["depop.com"],
+  facebook: ["facebook.com", "fb.com"],
+  ebay: ["ebay.com"],
+  poshmark: ["poshmark.com"],
+  mercari: ["mercari.com"],
+  grailed: ["grailed.com"],
+  vinted: ["vinted.com"],
+  vestiaire: ["vestiairecollective.com"],
+  stockx: ["stockx.com", "accounts.stockx.com"],
+  therealreal: ["therealreal.com"],
+};
+
+function isAllowedVaultOrigin(currentUrl, channel) {
+  const allowed = VAULT_ALLOWED_HOSTS[channel];
+  if (!allowed) return false;
+  try {
+    const parsed = new URL(currentUrl);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return allowed.some((d) => host === d || host.endsWith(`.${d}`));
+  } catch {
+    return false;
+  }
+}
+
+async function resolveVaultPlaceholders(text, currentUrl, vaultCtx) {
+  const raw = String(text ?? "");
+  if (!/\{\{VAULT_(USERNAME|PASSWORD|TOTP)\}\}/.test(raw)) return raw;
+  if (!vaultCtx?.channel) {
+    throw new Error("Vault blind-fill is not enabled for this task.");
+  }
+  if (!isAllowedVaultOrigin(currentUrl, vaultCtx.channel)) {
+    throw new Error(`Refusing Vault fill on untrusted origin for ${vaultCtx.channel}.`);
+  }
+  if (!vaultCtx.loaded) {
+    vaultCtx.loaded = true;
+    try {
+      vaultCtx.creds = await api("/api/ext/vault/fill", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ channel: vaultCtx.channel }),
+      });
+    } catch {
+      vaultCtx.creds = null;
+    }
+  }
+  if (!vaultCtx.creds?.available) {
+    throw new Error(`No saved Vault login for ${vaultCtx.channel}.`);
+  }
+  if (raw.includes("{{VAULT_TOTP}}") && !vaultCtx.creds.totpCode) {
+    throw new Error(`No authenticator TOTP key saved in Vault for ${vaultCtx.channel}.`);
+  }
+  return raw
+    .replaceAll("{{VAULT_USERNAME}}", vaultCtx.creds.identifier || "")
+    .replaceAll("{{VAULT_PASSWORD}}", vaultCtx.creds.password || "")
+    .replaceAll("{{VAULT_TOTP}}", vaultCtx.creds.totpCode || "");
+}
 
 const PUBLISHED_RE = {
   depop: /^https:\/\/(www\.)?depop\.com\/products\/(?!create|edit)[^/?#]+/i,
@@ -145,7 +221,7 @@ async function stagePhotos(photoUrls) {
  * purely via Playwright mouse/keyboard pixels (supports all 20 Browser
  * Environment actions plus legacy aliases).
  */
-async function executePixelCall(page, name, args = {}) {
+async function executePixelCall(page, name, args = {}, vaultCtx = null) {
   switch (name) {
     case "click":
     case "click_at": {
@@ -211,7 +287,8 @@ async function executePixelCall(page, name, args = {}) {
         await page.keyboard.press("Backspace").catch(() => {});
       }
       if (args.text) {
-        await page.keyboard.type(String(args.text), { delay: 18 });
+        const resolved = await resolveVaultPlaceholders(String(args.text), page.url(), vaultCtx);
+        await page.keyboard.type(resolved, { delay: 18 });
       }
       if (args.press_enter) {
         await page.keyboard.press("Enter");
@@ -321,8 +398,12 @@ function extractInteractionText(interaction) {
  * screenshot -> `ai.interactions.create` (`computer_use` browser tool) ->
  * Playwright mouse/keyboard -> `function_result` + `previous_interaction_id`.
  */
-async function runPixelLoop(page, { startUrl, prompt, stagedFiles = [], channel = null }) {
+async function runPixelLoop(
+  page,
+  { startUrl, prompt, stagedFiles = [], channel = null, allowVaultSignIn = false, skipNavigate = false }
+) {
   await page.setViewportSize(VIEWPORT);
+  const vaultCtx = allowVaultSignIn && channel ? { channel, loaded: false, creds: null } : null;
 
   // Intercept any native OS file dialog triggered when Gemini clicks "Upload Photos".
   let photosAttached = false;
@@ -339,8 +420,10 @@ async function runPixelLoop(page, { startUrl, prompt, stagedFiles = [], channel 
   page.on("filechooser", onFileChooser);
 
   try {
-    await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
-    await page.waitForTimeout(2500);
+    if (!skipNavigate && startUrl) {
+      await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
+      await page.waitForTimeout(2500);
+    }
 
     const firstShot = (await page.screenshot({ type: "png" })).toString("base64");
     const trace = [];
@@ -393,7 +476,7 @@ async function runPixelLoop(page, { startUrl, prompt, stagedFiles = [], channel 
         trace.push(`${call.name}${intent}`);
         const actionResult = {};
         try {
-          await executePixelCall(page, call.name, args);
+          await executePixelCall(page, call.name, args, vaultCtx);
         } catch (err) {
           actionResult.error = err.message;
           trace.push(`error:${err.message}`);
@@ -484,7 +567,8 @@ async function handleFillJob(context, job) {
       Array.isArray(item.flaws) && item.flaws.length ? `Flaws: ${item.flaws.join("; ")}` : "Flaws: none",
       `Description:\n${payload.description}`,
       `Photos: ${staged.files.length} files staged. Click Upload/Add Photos once to attach them automatically.`,
-      "If login, 2FA, or CAPTCHA blocks you, stop and reply: BLOCKED: <reason>.",
+      "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then continue creating the listing.",
+      "If 2FA SMS/email code, CAPTCHA, or missing Vault login blocks you, stop and reply: BLOCKED: <reason>.",
       job.autoSubmit
         ? "After filling all required fields and photos, click Publish/List, wait for navigation, and reply: PUBLISHED: <live URL>."
         : "Fill all required fields and photos, then stop before Publish and reply: READY_FOR_REVIEW: <summary>.",
@@ -497,6 +581,7 @@ async function handleFillJob(context, job) {
       prompt,
       stagedFiles: staged.files,
       channel: payload.channel,
+      allowVaultSignIn: true,
     });
 
     if (signal.kind === "published" && signal.url) {
@@ -664,6 +749,82 @@ async function handleNodeTask(context, task) {
             ok: false,
             status: "needs_seller",
             error: signal.reason || "Check listing tab to finish delisting.",
+          }),
+        });
+      }
+      return;
+    }
+
+    if (task.kind === "sign_in" && task.channel) {
+      const loginUrl = LOGIN_URL[task.channel];
+      if (!loginUrl) {
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ok: false, status: "failed", error: `Unknown login URL for ${task.channel}` }),
+        });
+        return;
+      }
+
+      const verificationCode =
+        typeof task.payload?.verificationCode === "string"
+          ? task.payload.verificationCode.trim()
+          : "";
+      const resume2fa = Boolean(task.payload?.resume2fa && verificationCode);
+
+      // When resuming a 2FA challenge, reuse the already-open marketplace tab so
+      // the verification session stays intact instead of restarting login.
+      let targetPage = page;
+      let skipNavigate = false;
+      if (resume2fa) {
+        const existingTab = context
+          .pages()
+          .find((p) => p !== page && isAllowedVaultOrigin(p.url(), task.channel));
+        if (existingTab) {
+          await page.close().catch(() => {});
+          targetPage = existingTab;
+          skipNavigate = true;
+        }
+      }
+
+      const prompt = [
+        resume2fa
+          ? `Finish signing in to ${task.channel} by entering the verification code "${verificationCode}" into the 2FA/verification code input, clicking Verify/Continue, and confirming the account is signed in.`
+          : `Sign in to ${task.channel} once so this browser keeps the logged-in session.`,
+        "If already signed in (profile, feed, or dashboard visible), reply immediately: DONE: already signed in.",
+        "Type {{VAULT_USERNAME}} into the email/username field and {{VAULT_PASSWORD}} into the password field (the worker fills them securely from Flock's Vault). If prompted for an authenticator app code, type {{VAULT_TOTP}}.",
+        verificationCode && !resume2fa
+          ? `If prompted for an SMS/email verification code, enter: ${verificationCode}`
+          : "If the site sends a one-time SMS or email verification code (and no authenticator code applies), STOP immediately and reply: BLOCKED: 2FA verification code required.",
+        "If CAPTCHA or wrong password blocks login, stop and reply: BLOCKED: <exact reason>.",
+        "Once signed in and on the authenticated home/profile/selling screen, reply: DONE: signed in.",
+      ].join("\n");
+
+      const { signal } = await runPixelLoop(targetPage, {
+        startUrl: loginUrl,
+        prompt,
+        channel: task.channel,
+        allowVaultSignIn: true,
+        skipNavigate,
+      });
+
+      if (signal.kind === "done") {
+        await targetPage.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ok: true, status: "done", result: { signedIn: true } }),
+        });
+      } else {
+        // Keep tab open when 2FA/checkpoint needs human input or a texted code.
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: false,
+            status: signal.kind === "blocked" ? "needs_seller" : "failed",
+            error: signal.reason || signal.summary || "Could not finish sign-in.",
           }),
         });
       }

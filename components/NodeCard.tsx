@@ -58,9 +58,9 @@ export default function NodeCard({
       }
     });
 
-  const open = (url: string) => {
+  const open = () => {
     void noteNodeOpened();
-    window.open(url, "_blank", "noopener");
+    window.open("/api/nodes/launch", "_blank", "noopener");
   };
 
   if (!node && !eligibility.eligible) {
@@ -96,21 +96,25 @@ export default function NodeCard({
 
         {fresh ? (
           <div className="pairing">
-            <span className="field-label">Your browser is ready</span>
+            <span className="field-label">Your cloud browser is ready</span>
             <p style={{ margin: "0 0 8px" }}>
-              Open it, sign in to each marketplace once inside it, then close every tab. It
-              pairs with Flock by itself. Username is the last part of the address; this is the
-              password:
+              Save your marketplace logins once in your{" "}
+              <Link href="/vault" className="link">
+                Marketplace Vault
+              </Link>{" "}
+              so Flock signs in automatically — or open the live browser below (signed in
+              automatically via Flock, no separate browser password popup).
             </p>
-            <code className="pairing-code">{fresh.password}</code>
             <div className="review-actions">
-              <button type="button" className="button" onClick={() => open(fresh.url)}>
-                Open your browser
+              <Link href="/vault" className="button">
+                Connect accounts in Vault
+              </Link>
+              <button type="button" className="button button-quiet" onClick={() => open()}>
+                Watch live browser ↗
               </button>
               <button type="button" className="button button-quiet" onClick={() => copy(fresh.password)}>
-                {copied ? "Copied" : "Copy password"}
+                {copied ? "Copied backup password" : "Copy backup password"}
               </button>
-              <span className="muted">You can reveal it again from this card.</span>
             </div>
           </div>
         ) : (
@@ -190,8 +194,8 @@ export default function NodeCard({
       {node.error && <p className="muted">Last error: {node.error}</p>}
 
       <div className="review-actions">
-        <button type="button" className="button button-sm" onClick={() => open(node.url)}>
-          Open your browser →
+        <button type="button" className="button button-sm" onClick={() => open()}>
+          Watch live browser ↗
         </button>
 
         {shown ? (
@@ -210,7 +214,7 @@ export default function NodeCard({
               })
             }
           >
-            Show password
+            Backup password
           </button>
         )}
 
@@ -252,9 +256,12 @@ export default function NodeCard({
       </label>
 
       <p className="muted" style={{ marginTop: 10, fontSize: 12.5 }}>
-        Address: <code>{node.url}</code> · username <code>{node.slug}</code>. Sign in to each
-        marketplace once inside it and close every tab. Paused, it keeps its sessions but takes
-        no work.
+        Save marketplace logins in{" "}
+        <Link href="/vault" className="link">
+          Vault
+        </Link>{" "}
+        so Flock signs in once automatically. Opening the live browser signs in via your Flock
+        session (no separate password prompt once Caddy forward_auth is reloaded).
       </p>
     </div>
   );

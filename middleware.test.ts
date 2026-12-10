@@ -32,13 +32,13 @@ describe("middleware during an authentication outage", () => {
   });
 
   it("leaves token/signature-authenticated routes and public assets to their own handlers", async () => {
-    for (const path of ["/api/ext/queue", "/api/ext/tasks", "/api/calendar/token", "/api/stripe/webhook", "/api/sms/inbound", "/auth/callback", "/sw.js", "/brand/hero-1080.mp4"])
+    for (const path of ["/api/ext/queue", "/api/ext/tasks", "/api/ext/vault/fill", "/api/nodes/verify", "/api/calendar/token", "/api/stripe/webhook", "/api/sms/inbound", "/auth/callback", "/sw.js", "/brand/hero-1080.mp4"])
       expect((await middleware(request(path, true))).status).toBe(200);
     expect(mock.createClient).not.toHaveBeenCalled();
   });
 
   it("does not treat similarly prefixed private paths as public", async () => {
-    for (const path of ["/login-admin", "/api/extension", "/api/sms-admin", "/authentication", "/pricing-private"])
+    for (const path of ["/login-admin", "/api/extension", "/api/sms-admin", "/api/nodes/launch", "/api/nodes/verify-admin", "/vault", "/authentication", "/pricing-private"])
       expect((await middleware(request(path))).status).toBe(307);
   });
 

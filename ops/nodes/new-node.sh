@@ -125,7 +125,26 @@ if [ "$token" != "-" ] && systemctl list-unit-files flock-pixel-worker@.service 
   systemctl enable --now "flock-pixel-worker@$slug" >&2 || echo "pixel worker start failed; check journalctl" >&2
 fi
 
-printf 'redir /n/%s /n/%s/ permanent\nhandle /n/%s/* {\n\treverse_proxy 127.0.0.1:%s\n}\n' "$slug" "$slug" "$slug" "$port" > "$routes/$slug.caddy"
+# Route via Caddy forward_auth against Flock's signed ticket verifier so sellers
+# never see a raw browser HTTP Basic Auth modal; Selkies remains password-gated
+# on loopback and receives the Basic header strictly from Caddy after verification.
+cat > "$routes/$slug.caddy" <<EOF
+redir /n/$slug /n/$slug/ permanent
+handle /n/$slug/* {
+	route {
+		request_header -X-Flock-Node-Auth
+		forward_auth $api_base {
+			uri /api/nodes/verify
+			header_up Host {upstream_hostport}
+			copy_headers X-Flock-Node-Auth
+		}
+		reverse_proxy 127.0.0.1:$port {
+			header_up Authorization {http.request.header.X-Flock-Node-Auth}
+			header_up -X-Flock-Node-Auth
+		}
+	}
+}
+EOF
 chmod 644 "$routes/$slug.caddy"
 systemctl reload caddy >&2 || echo "caddy reload failed; run it by hand" >&2
 

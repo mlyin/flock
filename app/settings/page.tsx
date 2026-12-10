@@ -5,7 +5,9 @@ import { getCalendarFeeds, getListingDefaults } from "@/app/actions";
 import CalendarFeed from "@/components/CalendarFeed";
 import DeleteAccount from "@/components/DeleteAccount";
 import NodeCard from "@/components/NodeCard";
+import VaultPanel from "@/components/VaultPanel";
 import { getNode, nodeEligibility } from "@/app/node-actions";
+import { getVaultCredentials } from "@/app/vault-actions";
 import { standing } from "@/lib/plan";
 import { CHANNELS, unverifiedChannels } from "@/lib/fees";
 import type { AddressRow } from "@/app/actions";
@@ -27,12 +29,14 @@ export default async function SettingsPage() {
   const listingDefaults = await getListingDefaults();
   const node = await getNode();
   const eligibility = await nodeEligibility();
+  const vaultCredentials = await getVaultCredentials();
+  const hasReadyNode = Boolean(node && node.status === "ready" && !node.tokenRevoked);
 
   return (
     <>
       <div className="pagehead">
         <h1>Settings</h1>
-        <p>Manage iMessage, your cloud browser, and listing defaults.</p>
+        <p>Manage iMessage, your Marketplace Vault, cloud browser, and listing defaults.</p>
       </div>
 
       <div className="sectionhead">
@@ -43,9 +47,9 @@ export default async function SettingsPage() {
         <div>
           <strong>(929) 364-9402</strong>
           <p>
-            Commands: <code>YES</code> to list · <code>ASK 95 FLOOR 75</code> ·{" "}
-            <code>ONLY DEPOP POSHMARK</code> · <code>SOLD $85</code> · <code>STATUS</code> ·{" "}
-            <code>WEB</code> for a sign-in link
+            Commands: <code>YES</code> to list · <code>VAULT</code> to connect accounts ·{" "}
+            <code>ASK 95 FLOOR 75</code> · <code>ONLY DEPOP POSHMARK</code> · <code>SOLD $85</code>{" "}
+            · <code>STATUS</code> · <code>WEB</code>
           </p>
         </div>
         <a href="sms:+19293649402?&body=STATUS" className="l2-btn l2-btn-blue l2-btn-sm">
@@ -54,8 +58,14 @@ export default async function SettingsPage() {
       </div>
 
       <div className="sectionhead">
+        <h2>Marketplace Vault</h2>
+        <p>Save marketplace logins once — Flock encrypts them and signs in automatically</p>
+      </div>
+      <VaultPanel credentials={vaultCredentials} hasReadyNode={hasReadyNode} />
+
+      <div className="sectionhead">
         <h2>Cloud browser</h2>
-        <p>Sign in to your marketplaces once so Flock can post and update listings for you</p>
+        <p>Your dedicated cloud Chrome container (signed-in sessions live here)</p>
       </div>
       <NodeCard node={node} eligibility={eligibility} />
 

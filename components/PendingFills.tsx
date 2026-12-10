@@ -32,7 +32,7 @@ export default function PendingFills({ jobs, node }: { jobs: FillJobView[]; node
 
   const waiting = open.filter((j) => j.status === "needs_seller" || (j.status === "filled" && j.stale)).length;
   const failed = open.filter((j) => j.status === "failed").length;
-  const nodeUrl = node?.url ?? null;
+  const nodeUrl = node?.url ? "/api/nodes/launch" : null;
 
   // The browser cannot run these, and "waiting for your browser" would be
   // a lie by omission. Say why.
