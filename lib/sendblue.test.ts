@@ -49,6 +49,39 @@ describe("parseSendbluePayload", () => {
     ).toEqual({ ignore: "outbound" });
   });
 
+  it("ignores delivery status callbacks, empty payloads, and tapback reactions", () => {
+    expect(
+      parseSendbluePayload({
+        content: "Photo",
+        is_outbound: false,
+        status: "DELIVERED",
+        message_handle: "ST-1",
+        from_number: "+16015948002",
+        media_url: "https://storage.googleapis.com/sendblue-media/photo.png",
+      })
+    ).toEqual({ ignore: "status" });
+
+    expect(
+      parseSendbluePayload({
+        content: "",
+        is_outbound: false,
+        status: "RECEIVED",
+        message_handle: "EMPTY-1",
+        from_number: "+16015948002",
+      })
+    ).toEqual({ ignore: "empty" });
+
+    expect(
+      parseSendbluePayload({
+        content: 'Loved "Got your photo — identifying the item and checking prices now..."',
+        is_outbound: false,
+        status: "RECEIVED",
+        message_handle: "TAP-1",
+        from_number: "+16015948002",
+      })
+    ).toEqual({ ignore: "tapback" });
+  });
+
   it("rejects non-HTTPS media URLs and missing handles", () => {
     const parsed = parseSendbluePayload({
       content: "hey",

@@ -29,6 +29,8 @@ export type SmsCommand =
   | { kind: "mark_sold"; channel?: Channel; price?: number }
   | { kind: "status" }
   | { kind: "web_login" }
+  | { kind: "vault_setup" }
+  | { kind: "verify_code"; code: string; channel?: Channel }
   | { kind: "connect_own" }
   | { kind: "use_house" }
   | { kind: "cancel" }
@@ -91,19 +93,33 @@ export function extractPrices(text: string): { ask?: number; floor?: number } {
  *
  * `hasPendingOffer` disambiguates bare "yes" / "no" / "pass" when the bot just
  * escalated a buyer offer vs. when it is waiting for listing confirmation.
+ * `hasPending2fa` lets a bare 6-digit code ("482910") route straight into Vault 2FA.
  */
 export function parseSmsCommand(
   rawText: string,
-  opts: { hasPendingOffer?: boolean; currentChannels?: Channel[] } = {}
+  opts: { hasPendingOffer?: boolean; hasPending2fa?: boolean; currentChannels?: Channel[] } = {}
 ): SmsCommand {
   const text = rawText.trim();
   const lower = text.toLowerCase();
 
   if (!text) return { kind: "help" };
 
-  // Explicit help / status / web login / account-mode switches
-  if (/^(help|\?|commands|how)$/i.test(lower)) return { kind: "help" };
+  // Explicit 2FA verification code relay ("CODE 482910", "depop code 482910", or bare 6 digits while awaiting 2FA)
+  const explicitCode = text.match(/\b(?:code|2fa|otp|pin)\s*[:#-]?\s*(\d{4,8})\b/i);
+  if (explicitCode) {
+    const channels = extractChannels(text);
+    return { kind: "verify_code", code: explicitCode[1], channel: channels[0] };
+  }
+  if (opts.hasPending2fa && /^\d{4,8}$/.test(text)) {
+    return { kind: "verify_code", code: text };
+  }
+
+  // Explicit help / status / web login / vault setup / account-mode switches
+  if (/^(help|\?|commands|how|hi|hey|hello|start)$/i.test(lower)) return { kind: "help" };
   if (/^(status|items|listings|active|what'?s live|update)$/i.test(lower)) return { kind: "status" };
+  if (/^(vault|accounts?|passwords?|setup|connect|connect\s+accounts?|link\s+accounts?)$/i.test(lower)) {
+    return { kind: "vault_setup" };
+  }
   if (/^(web|login|sign\s*in|dashboard|app|open\s+web|browser)$/i.test(lower)) return { kind: "web_login" };
   if (/^(connect|link|setup|use)\s+(my|own)\s+(accounts?|browser|node)|^personal\s+node$/i.test(lower)) {
     return { kind: "connect_own" };
@@ -354,9 +370,17 @@ export function formatOfferSms(input: {
   return `${input.buyerHandle} on ${label} (${input.itemTitle}): "${snippet}" — reply with your answer and I'll send it.`;
 }
 
-export function formatHelpSms(): string {
+export function formatHelpSms(opts: { vaultUrl?: string | null; connectedCount?: number } = {}): string {
+  const vaultLine =
+    opts.connectedCount && opts.connectedCount > 0
+      ? `Vault: ${opts.connectedCount} marketplace account${opts.connectedCount === 1 ? "" : "s"} connected (text VAULT to manage).`
+      : opts.vaultUrl
+        ? `First time? Save your marketplace logins once in your encrypted Vault (never text passwords here):\n${opts.vaultUrl}`
+        : "First time? Text VAULT to connect your Depop, Poshmark, eBay & FB accounts once in your encrypted Vault (never text passwords here) — or just send a photo to try it first.";
+
   return [
     "Text a photo (HEIC or JPEG) of any item to list it across Depop, FB, eBay, Poshmark, Mercari, Vinted & Grailed.",
-    "Commands: YES (list it), ask 90 floor 70, only depop poshmark, ACCEPT / COUNTER 75 / PASS, SOLD, STATUS, WEB (1-click browser closet), CONNECT MY ACCOUNTS, CANCEL.",
+    vaultLine,
+    "Commands: YES (list it), ask 90 floor 70, only depop poshmark, ACCEPT / COUNTER 75 / PASS, SOLD, STATUS, VAULT, WEB, CANCEL.",
   ].join("\n");
 }

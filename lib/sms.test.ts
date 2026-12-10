@@ -156,4 +156,23 @@ describe("SMS formatting", () => {
     expect(parseSmsCommand("login")).toEqual({ kind: "web_login" });
     expect(parseSmsCommand("open web")).toEqual({ kind: "web_login" });
   });
+
+  it("parses VAULT setup and 2FA verification code commands", () => {
+    expect(parseSmsCommand("VAULT")).toEqual({ kind: "vault_setup" });
+    expect(parseSmsCommand("connect accounts")).toEqual({ kind: "vault_setup" });
+    expect(parseSmsCommand("CODE 482910")).toEqual({
+      kind: "verify_code",
+      code: "482910",
+      channel: undefined,
+    });
+    expect(parseSmsCommand("depop code 123456")).toEqual({
+      kind: "verify_code",
+      code: "123456",
+      channel: "depop",
+    });
+    expect(parseSmsCommand("654321", { hasPending2fa: true })).toEqual({
+      kind: "verify_code",
+      code: "654321",
+    });
+  });
 });

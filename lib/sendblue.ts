@@ -63,21 +63,40 @@ function guessContentTypeFromUrl(url: string): string {
   return "image/jpeg";
 }
 
+const IGNORED_SENDBLUE_STATUSES = new Set([
+  "QUEUED",
+  "PENDING",
+  "SENDING",
+  "SENT",
+  "DELIVERED",
+  "READ",
+  "ERROR",
+  "FAILED",
+]);
+
+const TAPBACK_RE = /^(Loved|Liked|Disliked|Laughed at|Emphasized|Questioned)\s+[“"].+[”"]$/i;
+
 /**
  * Parse a Sendblue inbound receive webhook JSON payload into the shared
  * InboundTwilioSms shape consumed by `prepareInboundSms`.
  *
- * Returns `{ ignore: "outbound" }` for outbound echoes so we never loop on our
- * own replies, or `null` when required fields are missing.
+ * Returns `{ ignore: ... }` for outbound echoes, non-receive status callbacks,
+ * empty payloads, or iMessage tapback reactions so we never double-text or loop
+ * on our own replies.
  */
 export function parseSendbluePayload(
   raw: unknown
-): InboundTwilioSms | { ignore: "outbound" } | null {
+): InboundTwilioSms | { ignore: "outbound" | "status" | "empty" | "tapback" } | null {
   if (!raw || typeof raw !== "object") return null;
   const p = raw as SendblueWebhookPayload;
 
   if (p.is_outbound === true) {
     return { ignore: "outbound" };
+  }
+
+  const normalizedStatus = (p.status ?? "").trim().toUpperCase();
+  if (normalizedStatus && IGNORED_SENDBLUE_STATUSES.has(normalizedStatus)) {
+    return { ignore: "status" };
   }
 
   const from = normalizePhone(p.from_number ?? p.number);
@@ -105,11 +124,19 @@ export function parseSendbluePayload(
     }
   }
 
+  const body = (p.content ?? "").trim();
+  if (!body && media.length === 0) {
+    return { ignore: "empty" };
+  }
+  if (media.length === 0 && TAPBACK_RE.test(body)) {
+    return { ignore: "tapback" };
+  }
+
   return {
     sid: `sb:${sid}`,
     from,
     to,
-    body: (p.content ?? "").trim(),
+    body,
     media,
   };
 }

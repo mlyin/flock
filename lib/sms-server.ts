@@ -196,8 +196,8 @@ async function logSms(input: {
   twilioSid?: string | null;
   body: string;
   mediaUrls?: string[];
-}) {
-  await supabaseAdmin()
+}): Promise<{ id: string | null; duplicate: boolean }> {
+  const { data, error } = await supabaseAdmin()
     .from("sms_messages")
     .insert({
       user_id: input.userId,
@@ -207,7 +207,75 @@ async function logSms(input: {
       twilio_sid: input.twilioSid ?? null,
       body: input.body,
       media_urls: input.mediaUrls ?? [],
-    });
+    })
+    .select("id")
+    .single();
+
+  if (error) {
+    // Unique constraint on sms_messages.twilio_sid (23505) means a concurrent
+    // Sendblue/Twilio webhook delivery already claimed this message.
+    if (error.code === "23505" || /duplicate key/i.test(error.message ?? "")) {
+      return { id: null, duplicate: true };
+    }
+    console.warn("[flock/sms] logSms insert warning:", error.message);
+    return { id: null, duplicate: false };
+  }
+  return { id: (data?.id as string) ?? null, duplicate: false };
+}
+
+/**
+ * Inspect the last 60s of inbound photo messages for this phone so:
+ *   1. Exact duplicate media_url re-deliveries (with a new Sendblue message_handle)
+ *      are dropped outright — never double-acking or creating duplicate items.
+ *   2. Multi-photo iMessage bursts (iOS sends each photo as a separate webhook
+ *      1–3s apart) suppress the second "Got your photo..." ack and attach to the
+ *      in-flight item instead of creating two items.
+ */
+async function checkRecentPhotoBurst(
+  phone: string,
+  excludeMessageId: string | null,
+  incomingUrls: string[]
+): Promise<{ exactDuplicateMedia: boolean; recentBurst: boolean }> {
+  if (incomingUrls.length === 0) {
+    return { exactDuplicateMedia: false, recentBurst: false };
+  }
+  const admin = supabaseAdmin();
+  const since60s = new Date(Date.now() - 60_000).toISOString();
+  const cutoff15s = Date.now() - 15_000;
+
+  let query = admin
+    .from("sms_messages")
+    .select("id, media_urls, created_at")
+    .eq("phone", phone)
+    .eq("direction", "inbound")
+    .gte("created_at", since60s)
+    .order("created_at", { ascending: false })
+    .limit(10);
+
+  if (excludeMessageId) {
+    query = query.neq("id", excludeMessageId);
+  }
+
+  const { data: recent } = await query;
+  if (!recent?.length) return { exactDuplicateMedia: false, recentBurst: false };
+
+  const incomingSet = new Set(incomingUrls);
+  let exactDuplicateMedia = false;
+  let recentBurst = false;
+
+  for (const row of recent) {
+    const urls = Array.isArray(row.media_urls) ? (row.media_urls as string[]) : [];
+    if (urls.length === 0) continue;
+    if (urls.some((u) => incomingSet.has(u))) {
+      exactDuplicateMedia = true;
+    }
+    const ts = Date.parse(String(row.created_at ?? ""));
+    if (Number.isFinite(ts) && ts >= cutoff15s) {
+      recentBurst = true;
+    }
+  }
+
+  return { exactDuplicateMedia, recentBurst };
 }
 
 async function sendAndLogSms(
@@ -601,19 +669,11 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
 
   const admin = supabaseAdmin();
 
-  // Deduplicate Twilio webhook retries by MessageSid.
-  const { data: seen } = await admin
-    .from("sms_messages")
-    .select("id")
-    .eq("twilio_sid", inbound.sid)
-    .maybeSingle();
-  if (seen) {
-    return { immediateReply: null };
-  }
-
   const activeSession = await getLatestActiveSession(contact.phone, contact.user_id);
 
-  await logSms({
+  // Atomically claim this inbound message via the unique index on sms_messages.twilio_sid.
+  // Concurrent webhook retries race cleanly on 23505 instead of passing a SELECT check twice.
+  const claim = await logSms({
     userId: contact.user_id,
     sessionId: activeSession?.id ?? null,
     phone: contact.phone,
@@ -622,35 +682,101 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
     body: inbound.body,
     mediaUrls: inbound.media.map((m) => m.url),
   });
+  if (claim.duplicate) {
+    return { immediateReply: null };
+  }
 
-  // 1. Photo(s) attached -> kick off vision intake asynchronously so Twilio never times out.
+  // 1. Photo(s) attached -> kick off vision intake asynchronously so webhooks never time out.
   const imageMedia = inbound.media.filter((m) => isImageMedia(m.contentType));
   if (imageMedia.length > 0) {
+    const burst = await checkRecentPhotoBurst(
+      contact.phone,
+      claim.id,
+      imageMedia.map((m) => m.url)
+    );
+    if (burst.exactDuplicateMedia) {
+      return { immediateReply: null };
+    }
+
+    const ackText = burst.recentBurst
+      ? null
+      : imageMedia.length === 1
+        ? "Got your photo — identifying the item and checking prices now..."
+        : `Got your ${imageMedia.length} photos — identifying the item and checking prices now...`;
+
+    if (ackText) {
+      await logSms({
+        userId: contact.user_id,
+        sessionId: activeSession?.id ?? null,
+        phone: contact.phone,
+        direction: "outbound",
+        body: ackText,
+      });
+    }
+
     return {
-      immediateReply:
-        imageMedia.length === 1
-          ? "Got your photo — identifying the item and checking prices now..."
-          : `Got your ${imageMedia.length} photos — identifying the item and checking prices now...`,
+      immediateReply: ackText,
       asyncWork: async () => {
-        await processMediaIntake(contact, activeSession, imageMedia, inbound.body);
+        await processMediaIntake(contact, activeSession, imageMedia, inbound.body, {
+          fromBurst: burst.recentBurst,
+        });
       },
     };
+  }
+
+  // Check if any Vault account is currently waiting on a 2FA code so a bare
+  // 6-digit reply ("482910") routes cleanly to Vault verification.
+  let hasPending2fa = false;
+  try {
+    const { count } = await admin
+      .from("vault_credentials")
+      .select("id", { count: "exact", head: true })
+      .eq("user_id", contact.user_id)
+      .eq("session_status", "needs_2fa");
+    hasPending2fa = (count ?? 0) > 0;
+  } catch {
+    // Migration 0041 may not be applied yet; stay backwards-compatible.
   }
 
   // 2. Text-only message -> parse intent.
   const cmd = parseSmsCommand(inbound.body, {
     hasPendingOffer: Boolean(activeSession?.last_offer_message_id),
+    hasPending2fa,
     currentChannels: activeSession?.channels ?? contact.default_channels,
   });
 
+  if (cmd.kind === "verify_code") {
+    const reply = await handleVerifyCode(contact, cmd.code, cmd.channel);
+    await logSms({ userId: contact.user_id, sessionId: activeSession?.id, phone: contact.phone, direction: "outbound", body: reply });
+    return { immediateReply: reply };
+  }
+
   if (cmd.kind === "help") {
-    const reply = formatHelpSms();
+    let connectedCount = 0;
+    try {
+      const { count } = await admin
+        .from("vault_credentials")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", contact.user_id)
+        .in("session_status", ["saved", "signing_in", "connected"]);
+      connectedCount = count ?? 0;
+    } catch {
+      connectedCount = 0;
+    }
+    const vaultUrl = connectedCount === 0 ? await mintFirstPartyLink(contact, "/vault") : null;
+    const reply = formatHelpSms({ vaultUrl, connectedCount });
     await logSms({ userId: contact.user_id, sessionId: activeSession?.id, phone: contact.phone, direction: "outbound", body: reply });
     return { immediateReply: reply };
   }
 
   if (cmd.kind === "status") {
     const reply = await buildStatusReply(contact);
+    await logSms({ userId: contact.user_id, sessionId: activeSession?.id, phone: contact.phone, direction: "outbound", body: reply });
+    return { immediateReply: reply };
+  }
+
+  if (cmd.kind === "vault_setup") {
+    const reply = await handleVaultSetup(contact);
     await logSms({ userId: contact.user_id, sessionId: activeSession?.id, phone: contact.phone, direction: "outbound", body: reply });
     return { immediateReply: reply };
   }
@@ -679,7 +805,7 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
 
   if (cmd.kind === "connect_own") {
     return {
-      immediateReply: "Setting up your own private Flock browser node now — I'll text you the login link shortly...",
+      immediateReply: "Setting up your private Flock Vault & cloud browser now — I'll text you a 1-click link shortly...",
       asyncWork: async () => {
         await provisionPersonalNodeForSms(contact);
       },
@@ -839,12 +965,13 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
   };
 }
 
-/** Download MMS photos, identify with Claude vision, create draft item, queue eBay comps. */
+/** Download MMS photos, identify with Gemini vision, create draft item, queue eBay comps. */
 async function processMediaIntake(
   contact: ContactRow,
   activeSession: SessionRow | null,
   media: Array<{ url: string; contentType: string }>,
-  caption: string
+  caption: string,
+  opts: { fromBurst?: boolean } = {}
 ) {
   const admin = supabaseAdmin();
   const uploadedIds: string[] = [];
@@ -882,15 +1009,30 @@ async function processMediaIntake(
       photosForModel.push({ name: filename, data });
     }
 
+    // If this photo arrived in a rapid multi-photo iOS burst while the first
+    // photo is still finishing Gemini vision, wait briefly so we attach it to
+    // that brand-new session rather than creating a second duplicate item.
+    let targetSession = activeSession;
+    if (opts.fromBurst && (!targetSession || !targetSession.item_id)) {
+      for (let i = 0; i < 6; i++) {
+        await new Promise((r) => setTimeout(r, 1500));
+        const latest = await getLatestActiveSession(contact.phone, contact.user_id);
+        if (latest?.item_id && (latest.stage === "clarifying" || latest.stage === "confirming")) {
+          targetSession = latest;
+          break;
+        }
+      }
+    }
+
     // If the seller just sent extra photos for a draft item still in clarifying/confirming,
     // attach them directly to that item instead of creating a duplicate item.
     if (
-      activeSession &&
-      activeSession.item_id &&
-      (activeSession.stage === "clarifying" || activeSession.stage === "confirming") &&
+      targetSession &&
+      targetSession.item_id &&
+      (targetSession.stage === "clarifying" || targetSession.stage === "confirming") &&
       !caption
     ) {
-      const existingItem = await getItemById(contact.user_id, activeSession.item_id);
+      const existingItem = await getItemById(contact.user_id, targetSession.item_id);
       if (existingItem) {
         const { count } = await admin
           .from("photos")
@@ -921,7 +1063,7 @@ async function processMediaIntake(
           contact.user_id,
           contact.phone,
           `Added ${uploadedIds.length} more photo${uploadedIds.length === 1 ? "" : "s"} to ${existingItem.title}. Text YES when ready to list, or send any edits.`,
-          activeSession.id
+          targetSession.id
         );
         return;
       }
@@ -1168,15 +1310,16 @@ async function processSellerDetails(
 }
 
 /**
- * Generate a 1-click first-party magic link straight into the seller's Flock
- * browser closet (`https://www.sellonflock.com/auth/callback?token_hash=...`).
+ * Mint a 1-click first-party magic link straight into the seller's Flock web
+ * workspace (e.g. `/` or `/vault`).
  *
  * Security: friends sharing the house account never receive a login link to the
  * house owner's admin account — only personal-account contacts or the explicit
  * house owner phone (`FLOCK_OWNER_PHONE`, or sole contact if unset) get a link.
  */
-async function handleWebLogin(contact: ContactRow): Promise<string> {
+async function mintFirstPartyLink(contact: ContactRow, nextPath = "/"): Promise<string | null> {
   const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://www.sellonflock.com").replace(/\/$/, "");
+  const safeNext = nextPath.startsWith("/") && !nextPath.startsWith("//") ? nextPath : "/";
   const admin = supabaseAdmin();
 
   const houseUserId = await resolveHouseUserId();
@@ -1193,30 +1336,103 @@ async function handleWebLogin(contact: ContactRow): Promise<string> {
         .eq("user_id", contact.user_id);
       allowedOwner = (count ?? 0) <= 1;
     }
-    if (!allowedOwner) {
-      return `Open the web app at ${siteUrl}/login with your email — or text CONNECT MY ACCOUNTS first to get your own private Flock closet & browser.`;
-    }
+    if (!allowedOwner) return null;
   }
 
   const { data: userRes, error: userErr } = await admin.auth.admin.getUserById(contact.user_id);
   const email = userRes?.user?.email;
-  if (userErr || !email) {
-    return `Open the Flock web app anytime at ${siteUrl}/login.`;
-  }
+  if (userErr || !email) return null;
 
   const { data: linkData, error: linkErr } = await admin.auth.admin.generateLink({
     type: "magiclink",
     email,
-    options: { redirectTo: `${siteUrl}/auth/callback?next=/` },
+    options: { redirectTo: `${siteUrl}/auth/callback?next=${encodeURIComponent(safeNext)}` },
   });
 
   const hashedToken = linkData?.properties?.hashed_token;
-  if (linkErr || !hashedToken) {
-    return `Couldn't mint a 1-click link right now — sign in with ${email} at ${siteUrl}/login.`;
+  if (linkErr || !hashedToken) return null;
+
+  return `${siteUrl}/auth/callback?token_hash=${encodeURIComponent(hashedToken)}&type=magiclink&next=${encodeURIComponent(safeNext)}`;
+}
+
+async function handleWebLogin(contact: ContactRow): Promise<string> {
+  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://www.sellonflock.com").replace(/\/$/, "");
+  const magicUrl = await mintFirstPartyLink(contact, "/");
+  if (!magicUrl) {
+    return `Open the web app at ${siteUrl}/login with your email — or text CONNECT MY ACCOUNTS first to get your own private Flock Vault & cloud browser.`;
+  }
+  return `Open your Flock browser closet (1-click sign-in, valid once):\n${magicUrl}`;
+}
+
+async function handleVaultSetup(contact: ContactRow): Promise<string> {
+  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://www.sellonflock.com").replace(/\/$/, "");
+  const magicUrl = await mintFirstPartyLink(contact, "/vault");
+  if (!magicUrl) {
+    return `Want to save your own Depop/Poshmark/eBay/FB logins in a private encrypted Vault? Text CONNECT MY ACCOUNTS (or sign in at ${siteUrl}/vault) — never text passwords here.`;
+  }
+  return [
+    "Connect your marketplace accounts once in your encrypted Vault (Flock signs in automatically & saves the session — never text passwords here):",
+    magicUrl,
+  ].join("\n");
+}
+
+async function handleVerifyCode(
+  contact: ContactRow,
+  code: string,
+  channel?: Channel
+): Promise<string> {
+  const admin = supabaseAdmin();
+  let query = admin
+    .from("vault_credentials")
+    .select("id, channel, session_status")
+    .eq("user_id", contact.user_id)
+    .order("updated_at", { ascending: false });
+
+  if (channel) {
+    query = query.eq("channel", channel);
+  } else {
+    query = query.eq("session_status", "needs_2fa");
   }
 
-  const magicUrl = `${siteUrl}/auth/callback?token_hash=${encodeURIComponent(hashedToken)}&type=magiclink&next=/`;
-  return `Open your Flock browser closet (1-click sign-in, valid once):\n${magicUrl}`;
+  const { data: cred, error } = await query.limit(1).maybeSingle();
+  if (error || !cred) {
+    return channel
+      ? `No ${CHANNEL_LABEL[channel]} login found in your Vault yet. Text VAULT to add it first.`
+      : "No marketplace is waiting for a 2FA code right now. Text VAULT to check your connected accounts.";
+  }
+
+  const targetChannel = cred.channel as Channel;
+  await admin
+    .from("vault_credentials")
+    .update({
+      session_status: "signing_in",
+      last_error: null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", cred.id)
+    .eq("user_id", contact.user_id);
+
+  // Cancel any stale open sign_in task for this channel before queueing the 2FA resume.
+  await admin
+    .from("node_tasks")
+    .update({ status: "cancelled", finished_at: new Date().toISOString() })
+    .eq("user_id", contact.user_id)
+    .eq("kind", "sign_in")
+    .eq("channel", targetChannel)
+    .in("status", ["queued", "running"]);
+
+  await admin.from("node_tasks").insert({
+    user_id: contact.user_id,
+    kind: "sign_in",
+    channel: targetChannel,
+    payload: {
+      verificationCode: code,
+      resume2fa: true,
+    },
+    status: "queued",
+  });
+
+  return `Got your ${CHANNEL_LABEL[targetChannel]} code — entering it in your cloud browser now. I'll text you as soon as the session is saved.`;
 }
 
 async function handleOfferResponse(
@@ -1535,10 +1751,19 @@ async function provisionPersonalNodeForSms(contact: ContactRow) {
       .update({ user_id: personalUserId, use_house_node: false })
       .eq("id", contact.id);
 
+    const personalContact: ContactRow = {
+      ...contact,
+      user_id: personalUserId,
+      use_house_node: false,
+    };
+    const vaultLink = await mintFirstPartyLink(personalContact, "/vault");
+
     await sendAndLogSms(
       personalUserId,
       contact.phone,
-      `Your private Flock browser is ready!\nURL: ${provisioned.url}\nUser: ${slug}\nPass: ${provisioned.password}\nSign into Depop/FB/eBay/etc. once, close tabs, then text photos as usual.`
+      vaultLink
+        ? `Your private Flock browser & Vault are ready! Save your Depop, Poshmark, eBay & FB logins once here so Flock signs in automatically (no popups, never text passwords):\n${vaultLink}`
+        : `Your private Flock browser & Vault are ready! Open ${apiBase}/vault to connect your marketplace accounts once, then text photos anytime.`
     );
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
