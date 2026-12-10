@@ -42,6 +42,8 @@ export const CHANNEL_BRIEF: Record<
 export type ListingDraft = {
   ebay: { title: string; description: string; category: string; specifics: Record<string, string> };
   depop: { title: string; description: string; tags: string[] };
+  poshmark: { title: string; description: string };
+  facebook: { title: string; description: string };
   vinted: { title: string; description: string };
   grailed: { title: string; description: string };
   price: { low: number; suggested: number; high: number; reasoning: string };
@@ -50,7 +52,7 @@ export type ListingDraft = {
 const SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["ebay", "depop", "vinted", "grailed", "price"],
+  required: ["ebay", "depop", "poshmark", "facebook", "vinted", "grailed", "price"],
   properties: {
     ebay: {
       type: "object",
@@ -101,6 +103,32 @@ const SCHEMA = {
         },
       },
     },
+    poshmark: {
+      type: "object",
+      additionalProperties: false,
+      required: ["title", "description"],
+      properties: {
+        title: { type: "string", description: "Maximum 80 characters. Brand, style, garment type, color, and size." },
+        description: {
+          type: "string",
+          description:
+            "Warm and personal with styling notes, clear condition, every flaw disclosed, and measurement placeholders like [pit to pit: __].",
+        },
+      },
+    },
+    facebook: {
+      type: "object",
+      additionalProperties: false,
+      required: ["title", "description"],
+      properties: {
+        title: { type: "string", description: "Short, plain-spoken local title (brand, garment, size)." },
+        description: {
+          type: "string",
+          description:
+            "Plain-spoken, mobile-friendly, no hashtags. Lead with item, size, and condition; state every flaw clearly.",
+        },
+      },
+    },
     vinted: {
       type: "object",
       additionalProperties: false,
@@ -147,12 +175,14 @@ const SCHEMA = {
 
 const SYSTEM = `You write listings for a secondhand clothing seller.
 
-You are given one garment's record. Produce copy for eBay, Depop, Vinted, and Grailed, plus a price range.
+You are given one garment's record. Produce tailored copy for eBay, Depop, Poshmark, Facebook Marketplace, Vinted, and Grailed, plus a price range.
 
-- Disclose every flaw in all four descriptions. A returned item costs the seller far more than a slightly lower price.
+- Disclose every flaw in every description. A returned item costs the seller far more than a slightly lower price.
 - Never invent facts. If the record has no material, don't guess one into the copy — write around it.
 - eBay: ${CHANNEL_BRIEF.ebay}
 - Depop: ${CHANNEL_BRIEF.depop}
+- Poshmark: ${CHANNEL_BRIEF.poshmark}
+- Facebook: ${CHANNEL_BRIEF.facebook}
 - Vinted: ${CHANNEL_BRIEF.vinted}
 - Grailed: ${CHANNEL_BRIEF.grailed}
 

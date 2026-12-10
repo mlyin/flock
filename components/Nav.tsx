@@ -6,11 +6,13 @@ import { openCommandPalette } from "./CommandPalette";
 import ThemeToggle from "./ThemeToggle";
 
 const LINKS = [
-  { href: "/", label: "Closet", icon: "closet" as const },
-  { href: "/add", label: "Upload", icon: "upload" as const },
-  { href: "/inbox", label: "Inbox", icon: "inbox" as const },
-  { href: "/vault", label: "Vault", icon: "vault" as const },
-  { href: "/settings", label: "Settings", icon: "settings" as const },
+  { href: "/", label: "Closet", icon: "closet" as const, mobile: true },
+  { href: "/add", label: "Upload", icon: "upload" as const, mobile: true },
+  { href: "/autopilot", label: "Autopilot", icon: "autopilot" as const, mobile: true },
+  { href: "/inbox", label: "Inbox", icon: "inbox" as const, mobile: true },
+  { href: "/vault", label: "Vault", icon: "vault" as const, mobile: true },
+  { href: "/identity", label: "Identities", icon: "identity" as const, mobile: false },
+  { href: "/settings", label: "Settings", icon: "settings" as const, mobile: false },
 ];
 
 const IMESSAGE_HREF = "sms:+19293649402";
@@ -31,6 +33,13 @@ function NavIcon({ kind }: { kind: (typeof LINKS)[number]["icon"] }) {
           <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
         </svg>
       );
+    case "autopilot":
+      return (
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+          <path d="M21 3v6h-6" />
+        </svg>
+      );
     case "inbox":
       return (
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -42,6 +51,13 @@ function NavIcon({ kind }: { kind: (typeof LINKS)[number]["icon"] }) {
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <rect x="4" y="11" width="16" height="10" rx="2" />
           <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+        </svg>
+      );
+    case "identity":
+      return (
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="3" y="5" width="18" height="14" rx="2" />
+          <path d="m3 7 9 6 9-6" />
         </svg>
       );
     case "settings":
@@ -119,14 +135,18 @@ export default function Nav({
           >
             Text Flock
           </a>
-          <Link href="/add" className="button button-sm navcta">
-            + Upload
-          </Link>
           {email && (
             <form action="/auth/signout" method="post" className="navuser">
               {avatar && (
                 /* eslint-disable-next-line @next/next/no-img-element */
-                <img className="navavatar" src={avatar} alt="" width={22} height={22} />
+                <img
+                  className="navavatar"
+                  src={avatar}
+                  alt=""
+                  width={22}
+                  height={22}
+                  referrerPolicy="no-referrer"
+                />
               )}
               <span title={email}>{name || email}</span>
               <button type="submit" className="navlink">
@@ -139,7 +159,7 @@ export default function Nav({
 
       {/* Apple HIG / Material 3 Compact Breakpoint (<600px) thumb-zone bottom bar */}
       <nav className="bottomnav" aria-label="Mobile navigation">
-        {LINKS.map((link) => {
+        {LINKS.filter((l) => l.mobile).map((link) => {
           const active = link.href === "/" ? pathname === "/" : pathname.startsWith(link.href);
           return (
             <Link

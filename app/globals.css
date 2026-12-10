@@ -323,11 +323,13 @@ a, button, input, select, textarea, summary, [tabindex] {
 .filters {
   display: flex;
   flex-wrap: wrap;
-  gap: 18px;
+  gap: 12px 18px;
   padding: 12px 0 14px;
   border-bottom: 1px solid var(--rule);
+  max-width: 100%;
+  min-width: 0;
 }
-.filtergroup { display: flex; align-items: center; gap: 6px; }
+.filtergroup { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; max-width: 100%; min-width: 0; }
 .filtergroup > span {
   font-family: var(--mono);
   font-size: 10px;
@@ -1192,20 +1194,20 @@ button.mchip:disabled { cursor: default; opacity: .5; }
 
 /* ---------- shell + top bar ---------- */
 
-.shell { max-width: 1180px; padding: 0 20px 96px; }
+.shell { max-width: 1220px; padding: 0 20px 96px; }
 
 .topbar {
   display: flex;
   align-items: center;
-  gap: 16px;
-  padding: 18px 0;
+  gap: 12px;
+  padding: 16px 0;
   margin-bottom: 4px;
   flex-wrap: wrap;
 }
 
 /* The stale "Stage 01 · photo intake" caption is gone from the markup; this
    keeps any stray span from reintroducing the clutter. */
-.brandmark { align-items: center; gap: 8px; }
+.brandmark { align-items: center; gap: 8px; flex-shrink: 0; }
 .brandmark strong { font-size: 17px; letter-spacing: -.025em; }
 .brandmark span { display: none; }
 
@@ -1226,12 +1228,13 @@ button.mchip:disabled { cursor: default; opacity: .5; }
   letter-spacing: 0;
   text-transform: none;
   color: var(--ink-2);
-  padding: 7px 14px;
+  padding: 6px 11px;
   border-radius: 999px;
-  min-height: 34px;
+  min-height: 32px;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  white-space: nowrap;
 }
 .navlink:hover { background: var(--raised); color: var(--ink); }
 .navlink-on, .navlink-on:hover { background: var(--ink); color: var(--ground); }
@@ -1244,12 +1247,12 @@ button.mchip:disabled { cursor: default; opacity: .5; }
   display: inline-block;
 }
 
-.navright { display: flex; align-items: center; gap: 14px; }
-.navuser { display: flex; align-items: center; gap: 8px; }
+.navright { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.navuser { display: flex; align-items: center; gap: 7px; }
 .navuser span {
   font-size: 12px;
   color: var(--ink-3);
-  max-width: 168px;
+  max-width: 120px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2735,8 +2738,8 @@ body { font-size: 15px; line-height: 1.55; }
 }
 .bulkbar-drop { display: flex; align-items: center; gap: 5px; font-size: 13px; }
 .bulkbar-drop input {
-  width: 5ch;
-  padding: 3px 5px;
+  width: 68px;
+  padding: 4px 8px;
   font-variant-numeric: tabular-nums;
 }
 .bulkbar-note { font-size: 12px; color: var(--sage); }
@@ -2745,7 +2748,8 @@ body { font-size: 15px; line-height: 1.55; }
 /* Row selection. Deliberately quiet — it's an occasional action, not the
    primary way to read the table. */
 td[data-cell="pick"] { width: 28px; padding-right: 0; }
-td[data-cell="pick"] input { cursor: pointer; accent-color: var(--sage); }
+td[data-cell="pick"] input,
+th input[data-bulk-all] { cursor: pointer; accent-color: var(--sage); }
 @media (max-width: 720px) {
   td[data-cell="pick"] { position: absolute; top: 10px; right: 10px; width: auto; }
 }
@@ -4700,9 +4704,11 @@ td[data-cell="pick"] input { cursor: pointer; accent-color: var(--sage); }
   gap: 8px;
   width: 100%;
   max-width: 440px;
+  min-width: 0;
 }
 .filter-search-input {
   flex: 1;
+  min-width: 0;
   min-height: 40px;
   padding: 8px 12px;
   border-radius: 8px;

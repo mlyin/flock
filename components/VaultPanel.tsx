@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useTransition } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   deleteVaultCredential,
@@ -520,6 +521,9 @@ export default function VaultPanel({
                       >
                         Email &amp; password
                       </button>
+                      <Link href="/identity" className="vault-link-btn">
+                        Create account →
+                      </Link>
                     </>
                   ) : (
                     <>

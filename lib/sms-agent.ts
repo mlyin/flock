@@ -113,6 +113,12 @@ export type AgentToolExecutors = {
   }) => Promise<Record<string, unknown>>;
   setupPersonalBrowser: () => Promise<Record<string, unknown>>;
   sendContactCard: () => Promise<Record<string, unknown>>;
+  getIdentityLink?: () => Promise<Record<string, unknown>>;
+  runAutopilot?: (opts: {
+    action: "refresh" | "share" | "send_offers" | "open_autopilot";
+    channels?: Channel[];
+    discountPct?: number;
+  }) => Promise<Record<string, unknown>>;
 };
 
 const CHANNEL_ENUM = [...VAULT_CHANNELS];
@@ -323,6 +329,42 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
     parameters: {
       type: "object",
       properties: {},
+    },
+  },
+  {
+    type: "function",
+    name: "get_identity_link",
+    description:
+      "Generate a 1-click link to Seller Identities (/identity) so a seller who doesn't have marketplace accounts yet can provision dedicated per-marketplace emails and start 1-click assisted account creation.",
+    parameters: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    type: "function",
+    name: "run_autopilot",
+    description:
+      "Run or open Flock's Listing Autopilot: refresh/relist stale live listings, bump/share closet, send floor-safe Offers to Likers, or return a 1-click link to /autopilot.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["refresh", "share", "send_offers", "open_autopilot"],
+          description: "Autopilot action requested by the seller.",
+        },
+        channels: {
+          type: "array",
+          items: { type: "string", enum: CHANNEL_ENUM },
+          description: "Optional specific marketplaces to target.",
+        },
+        discount_pct: {
+          type: "number",
+          description: "Optional Offer-to-Likers discount percentage (5-50, strictly floor-safe).",
+        },
+      },
+      required: ["action"],
     },
   },
 ];
@@ -586,6 +628,27 @@ export async function runConversationalSmsAgent(input: {
           }
           case "send_contact_card": {
             toolResult = await input.tools.sendContactCard();
+            break;
+          }
+          case "get_identity_link": {
+            toolResult = input.tools.getIdentityLink
+              ? await input.tools.getIdentityLink()
+              : { ok: false, error: "Seller Identities unavailable." };
+            break;
+          }
+          case "run_autopilot": {
+            const action =
+              typeof args.action === "string" &&
+              ["refresh", "share", "send_offers", "open_autopilot"].includes(args.action)
+                ? (args.action as "refresh" | "share" | "send_offers" | "open_autopilot")
+                : "open_autopilot";
+            toolResult = input.tools.runAutopilot
+              ? await input.tools.runAutopilot({
+                  action,
+                  channels: cleanChannelsArg(args.channels),
+                  discountPct: cleanNumberArg(args.discount_pct),
+                })
+              : { ok: false, error: "Autopilot unavailable." };
             break;
           }
           default:

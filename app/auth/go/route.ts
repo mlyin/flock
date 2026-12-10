@@ -13,6 +13,14 @@ function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
+function requestOrigin(request: NextRequest): string {
+  const url = new URL(request.url);
+  const host = request.headers.get("x-forwarded-host") ?? request.headers.get("host");
+  const proto = request.headers.get("x-forwarded-proto") ?? url.protocol.replace(/:$/, "");
+  if (host) return `${proto}://${host}`;
+  return url.origin;
+}
+
 function redirectToLogin(origin: string, message: string, next = "/") {
   const login = new URL("/login", origin);
   login.searchParams.set("error", message);
@@ -32,11 +40,12 @@ function redirectToLogin(origin: string, message: string, next = "/") {
  */
 export async function GET(request: NextRequest) {
   const url = new URL(request.url);
+  const origin = requestOrigin(request);
   const ticket = url.searchParams.get("t") ?? "";
   const secret = nodeTicketSigningSecret();
 
   if (!secret) {
-    return redirectToLogin(url.origin, "Sign-in links are not configured on this server.");
+    return redirectToLogin(origin, "Sign-in links are not configured on this server.");
   }
 
   const check = verifyWebLoginTicket(ticket, secret);
@@ -45,7 +54,7 @@ export async function GET(request: NextRequest) {
       check.reason === "expired"
         ? "That sign-in link expired. Text Flock for a fresh link or sign in with a 6-digit text code below."
         : "That sign-in link isn't valid. Text Flock for a fresh link or sign in with a 6-digit text code below.";
-    return redirectToLogin(url.origin, msg);
+    return redirectToLogin(origin, msg);
   }
 
   const label = check.next.startsWith("/vault")
@@ -97,10 +106,10 @@ export async function GET(request: NextRequest) {
  * Exchange a verified web-login ticket for a real Supabase browser session.
  */
 export async function POST(request: NextRequest) {
-  const url = new URL(request.url);
+  const origin = requestOrigin(request);
   const secret = nodeTicketSigningSecret();
   if (!secret) {
-    return redirectToLogin(url.origin, "Sign-in links are not configured on this server.");
+    return redirectToLogin(origin, "Sign-in links are not configured on this server.");
   }
 
   let ticket = "";
@@ -120,14 +129,14 @@ export async function POST(request: NextRequest) {
       check.reason === "expired"
         ? "That sign-in link expired. Sign in with a 6-digit text code or ask Flock for a fresh link."
         : "That sign-in link isn't valid. Sign in with a 6-digit text code or ask Flock for a fresh link.";
-    return redirectToLogin(url.origin, msg);
+    return redirectToLogin(origin, msg);
   }
 
   const admin = supabaseAdmin();
   const { data: userRes, error: userErr } = await admin.auth.admin.getUserById(check.userId);
   const email = userRes?.user?.email;
   if (userErr || !email) {
-    return redirectToLogin(url.origin, "Could not find your Flock account.", check.next);
+    return redirectToLogin(origin, "Could not find your Flock account.", check.next);
   }
 
   const { data: linkData, error: linkErr } = await admin.auth.admin.generateLink({
@@ -137,7 +146,7 @@ export async function POST(request: NextRequest) {
   const tokenHash = linkData?.properties?.hashed_token;
   if (linkErr || !tokenHash) {
     return redirectToLogin(
-      url.origin,
+      origin,
       linkErr?.message ?? "Could not create a sign-in session. Try again.",
       check.next
     );
@@ -149,10 +158,10 @@ export async function POST(request: NextRequest) {
     type: "magiclink",
   });
   if (verifyErr) {
-    return redirectToLogin(url.origin, verifyErr.message, check.next);
+    return redirectToLogin(origin, verifyErr.message, check.next);
   }
 
-  return NextResponse.redirect(new URL(check.next, url.origin), {
+  return NextResponse.redirect(new URL(check.next, origin), {
     status: 303,
     headers: { "cache-control": "no-store" },
   });

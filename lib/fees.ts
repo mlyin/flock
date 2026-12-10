@@ -123,12 +123,15 @@ export const CHANNEL_ACCESS: Record<Channel, "api" | "extension" | "manual"> = {
  */
 export const FILLABLE: Channel[] = [
   "depop",
+  "poshmark",
+  "ebay",
+  "facebook",
   "mercari",
   "vinted",
   "grailed",
+  "vestiaire",
+  "stockx",
   "therealreal",
-  "ebay",
-  "facebook",
 ];
 
 export const canFill = (channel: Channel) => FILLABLE.includes(channel);

@@ -47,7 +47,7 @@ const COMPUTER_USE_TOOLS = [
 
 const PIXEL_SYSTEM_INSTRUCTION = [
   "You operate a reseller browser visually using only pixel actions.",
-  "Never bypass CAPTCHAs, cookie/legal consent gates, or payment screens — stop immediately and reply BLOCKED: <reason>.",
+  "Never attempt to solve, click through, wait out, or bypass CAPTCHAs, Cloudflare Turnstile, anti-bot or human verification challenges, cookie/legal consent gates, or payment screens — stop immediately and reply BLOCKED: CAPTCHA or human verification required (or BLOCKED: <exact reason>).",
   "If a marketplace sign-in screen appears and the task permits Vault sign-in, type {{VAULT_USERNAME}} into the email/username input, {{VAULT_PASSWORD}} into the password input, and {{VAULT_TOTP}} if asked for an authenticator app code. The worker replaces these placeholders locally only on the marketplace's own domain.",
   "If a marketplace sends an SMS or email verification code (and none was provided in the prompt), stop immediately and reply BLOCKED: 2FA verification code required.",
   "Never invent item facts, brands, sizes, or prices not present in the task prompt.",
@@ -82,6 +82,43 @@ const LOGIN_URL = {
   vestiaire: "https://us.vestiairecollective.com/login/",
   stockx: "https://stockx.com/login",
   therealreal: "https://www.therealreal.com/users/sign_in",
+};
+
+const SIGNUP_URL = {
+  depop: "https://www.depop.com/signup/",
+  poshmark: "https://poshmark.com/signup",
+  ebay: "https://signup.ebay.com/pa/crte",
+  facebook: "https://www.facebook.com/r.php",
+  mercari: "https://www.mercari.com/signup/",
+  grailed: "https://www.grailed.com/users/sign_up",
+  vinted: "https://www.vinted.com/member/signup/select_type?ref_url=%2F",
+  vestiaire: "https://us.vestiairecollective.com/signup/",
+  stockx: "https://stockx.com/signup",
+  therealreal: "https://www.therealreal.com/users/sign_up",
+};
+
+const CLOSET_URL = {
+  depop: "https://www.depop.com/sellinghub/selling/",
+  poshmark: "https://poshmark.com/closet",
+  ebay: "https://www.ebay.com/sh/lst/active",
+  facebook: "https://www.facebook.com/marketplace/you/selling",
+  mercari: "https://www.mercari.com/mypage/listings/listing/",
+  grailed: "https://www.grailed.com/users/myitems",
+  vinted: "https://www.vinted.com/member/general/items",
+  vestiaire: "https://us.vestiairecollective.com/my-account/my-items/",
+  stockx: "https://stockx.com/selling",
+  therealreal: "https://www.therealreal.com/my_sales",
+};
+
+const OFFERS_URL = {
+  depop: "https://www.depop.com/sellinghub/selling/",
+  poshmark: "https://poshmark.com/closet",
+  ebay: "https://www.ebay.com/sh/lst/active",
+  facebook: "https://www.facebook.com/marketplace/you/selling",
+  mercari: "https://www.mercari.com/mypage/listings/listing/",
+  grailed: "https://www.grailed.com/users/myitems",
+  vinted: "https://www.vinted.com/inbox",
+  vestiaire: "https://us.vestiairecollective.com/my-account/my-items/",
 };
 
 // Domain lock: Vault blind-fill placeholders ONLY resolve when the active page
@@ -413,6 +450,7 @@ async function runPixelLoop(
     channel = null,
     allowVaultSignIn = false,
     skipNavigate = false,
+    detectPublishedUrl = false,
     maxSteps = MAX_STEPS,
   }
 ) {
@@ -460,7 +498,7 @@ async function runPixelLoop(
         const texts = extractInteractionText(interaction);
         const signal = parseTerminal(texts);
         const curUrl = page.url();
-        if (channel && PUBLISHED_RE[channel]?.test(curUrl)) {
+        if (detectPublishedUrl && channel && PUBLISHED_RE[channel]?.test(curUrl)) {
           return { signal: { kind: "published", url: curUrl }, trace, currentUrl: curUrl, photosAttached };
         }
         return {
@@ -498,7 +536,7 @@ async function runPixelLoop(
 
         const curUrl = page.url();
         // Early win: if we just published and landed on the live listing URL, return immediately.
-        if (channel && PUBLISHED_RE[channel]?.test(curUrl)) {
+        if (detectPublishedUrl && channel && PUBLISHED_RE[channel]?.test(curUrl)) {
           return {
             signal: { kind: "published", url: curUrl },
             trace,
@@ -539,7 +577,7 @@ async function runPixelLoop(
     }
 
     return {
-      signal: { kind: "ready_for_review", summary: `Reached step limit (${MAX_STEPS}). Check the browser tab.` },
+      signal: { kind: "ready_for_review", summary: `Reached step limit (${maxSteps}). Check the browser tab.` },
       trace,
       currentUrl: page.url(),
       photosAttached,
@@ -596,6 +634,7 @@ async function handleFillJob(context, job) {
       stagedFiles: staged.files,
       channel: payload.channel,
       allowVaultSignIn: true,
+      detectPublishedUrl: true,
     });
 
     if (signal.kind === "published" && signal.url) {
@@ -942,6 +981,300 @@ async function handleNodeTask(context, task) {
       return;
     }
 
+    if (task.kind === "create_account" && task.channel) {
+      const signupUrl = SIGNUP_URL[task.channel];
+      if (!signupUrl) {
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ok: false, status: "failed", error: `Unknown signup URL for ${task.channel}` }),
+        });
+        return;
+      }
+
+      const displayName =
+        typeof task.payload?.displayName === "string" ? task.payload.displayName.trim() : "";
+      const handle = typeof task.payload?.handle === "string" ? task.payload.handle.trim() : "";
+      const shipFromZip =
+        typeof task.payload?.shipFromZip === "string" ? task.payload.shipFromZip.trim() : "";
+
+      const prompt = [
+        `Create a new seller account on ${task.channel} visually using only pixel actions.`,
+        "If already signed in on an authenticated home, profile, or selling screen (not a login or signup form), reply immediately: DONE: account created.",
+        "If a sign-up / registration choice screen appears (e.g. 'Sign up with email'), choose email sign-up.",
+        displayName
+          ? `Display name / Full name: ${displayName} (if the form asks for First Name and Last Name separately, split it cleanly).`
+          : null,
+        handle ? `Username / Handle (if requested): ${handle}` : null,
+        "Email address: type {{VAULT_USERNAME}} (the worker blind-fills the seller's managed alias email strictly on this marketplace's own domain).",
+        "Password: type {{VAULT_PASSWORD}} (the worker blind-fills the seller's encrypted Vault password strictly on this marketplace's own domain).",
+        shipFromZip ? `Zip / Postal code (only if asked): ${shipFromZip}` : null,
+        "After filling the registration fields, click Sign Up / Create Account / Continue.",
+        "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, wait out, or bypass any CAPTCHA, reCAPTCHA, hCaptcha, Cloudflare Turnstile, puzzle/slider, 'verify you are human', or anti-bot challenge. If ANY such challenge appears, STOP IMMEDIATELY and reply: BLOCKED: CAPTCHA or human verification required",
+        "If a phone number or SMS verification code step appears, STOP IMMEDIATELY and reply: BLOCKED: phone verification code required",
+        "If an email verification code or confirmation step appears, STOP IMMEDIATELY and reply: BLOCKED: email verification code required",
+        "If a bank account, payout, SSN/tax, ID check, payment card, or required seller legal consent screen appears, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>",
+        "Once registration completes and lands on the authenticated home, profile, or selling screen, reply: DONE: account created",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const { signal, currentUrl } = await runPixelLoop(page, {
+        startUrl: signupUrl,
+        prompt,
+        channel: task.channel,
+        allowVaultSignIn: true,
+      });
+
+      if (signal.kind === "done") {
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: true,
+            status: "done",
+            result: { accountCreated: true, channel: task.channel, url: currentUrl },
+          }),
+        });
+      } else {
+        // Keep the signup/verification tab open and in front so the seller can
+        // tap 1-click /api/nodes/launch to complete CAPTCHA/phone/email steps.
+        await page.bringToFront().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: false,
+            status:
+              signal.kind === "blocked" || signal.kind === "ready_for_review"
+                ? "needs_seller"
+                : "failed",
+            error:
+              signal.reason ||
+              signal.summary ||
+              `Open your cloud browser to finish creating your ${task.channel} account.`,
+          }),
+        });
+      }
+      return;
+    }
+
+    if (task.kind === "refresh_listing" && task.channel) {
+      const listingUrl =
+        typeof task.payload?.url === "string" && /^https?:\/\//i.test(task.payload.url.trim())
+          ? task.payload.url.trim()
+          : "";
+      const startUrl = listingUrl || CLOSET_URL[task.channel];
+      if (!startUrl) {
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ok: false, status: "failed", error: `Unknown refresh URL for ${task.channel}` }),
+        });
+        return;
+      }
+
+      const title = typeof task.payload?.title === "string" ? task.payload.title.trim() : "";
+      const price = Number(task.payload?.price);
+
+      const prompt = [
+        `Refresh or bump this active listing on ${task.channel} so it moves back to the top of search feeds, WITHOUT changing its price or photos.`,
+        listingUrl ? `Listing URL: ${listingUrl}` : `Starting from your seller closet (${startUrl}), locate this active listing first.`,
+        title ? `Listing title: ${title}` : null,
+        Number.isFinite(price) && price > 0 ? `Current price (keep unchanged): $${price}` : null,
+        "How to refresh by marketplace: on Poshmark, use Copy Listing/Replace ONLY if the listing is 60+ days old (under 60 days, use Share to Followers so 'Just In' isn't wasted); on Depop, edit+save bump is deprecated so use Copy/Relist if available (or Edit -> Save if no relist button exists) without changing price or photos; on Grailed, click free Bump ONLY if available without a forced price drop (free bumps are 7-day-gated for the first 30 days — if Bump requires a price drop, do NOT drop the price, reply BLOCKED: Grailed bump requires price drop); on Mercari, Edit -> Update without lowering price (never click Promote if it forces a price drop); on eBay / Facebook / Vinted / Vestiaire, Edit -> Save / Renew / Relist.",
+        "NEVER lower the price or remove/alter photos.",
+        "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then refresh the listing.",
+        "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA, SMS/email 2FA, sold/missing listing, or forced price drop blocks you, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
+        "Once the refresh/bump/save succeeds and is confirmed on screen, reply: DONE: listing refreshed",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const { signal, currentUrl } = await runPixelLoop(page, {
+        startUrl,
+        prompt,
+        channel: task.channel,
+        allowVaultSignIn: true,
+      });
+
+      if (signal.kind === "done") {
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: true,
+            status: "done",
+            result: { refreshed: true, url: currentUrl || startUrl },
+          }),
+        });
+      } else {
+        await page.bringToFront().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: false,
+            status: "needs_seller",
+            error: signal.reason || signal.summary || `Could not refresh listing on ${task.channel}.`,
+          }),
+        });
+      }
+      return;
+    }
+
+    if (task.kind === "share_closet" && task.channel) {
+      const closetUrl = CLOSET_URL[task.channel];
+      if (!closetUrl) {
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ok: false, status: "failed", error: `Unknown closet URL for ${task.channel}` }),
+        });
+        return;
+      }
+
+      const maxListings = Math.max(
+        1,
+        Math.min(25, Number(task.payload?.maxItems ?? task.payload?.maxListings) || 10)
+      );
+      const promoteRequested = task.payload?.promote === true;
+
+      const prompt = [
+        `Share or bump up to ${maxListings} active listings in the seller's closet on ${task.channel}, using natural human pacing (wait 1–2 seconds between listings; do not spam clicks).`,
+        "If redirected to home or a dashboard instead of active listings, click Profile / Closet / Active Listings first.",
+        "How to share/bump by marketplace: on Poshmark, click Share -> To My Followers on each active unsold listing; on Depop, open active listings and use Repost/Relist or Edit -> Save/Update without changing price or photos; on Grailed, click free Bump on eligible listings (within 30d / 7d window — skip any listing where Bump requires a forced price drop); on Mercari, " +
+          (promoteRequested
+            ? "click Promote on eligible listings as requested, or Edit -> Update."
+            : "Edit -> Update active listings without lowering prices (do NOT click Promote if it forces a price drop)."),
+        "NEVER delete listings, change prices unexpectedly, or touch sold listings.",
+        "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then continue sharing.",
+        "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA, SMS/email 2FA, or a rate-limit block appears, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
+        `Once up to ${maxListings} active listings (or all available active listings if fewer) have been shared/bumped, reply: DONE: shared closet`,
+      ].join("\n");
+
+      const { signal } = await runPixelLoop(page, {
+        startUrl: closetUrl,
+        prompt,
+        channel: task.channel,
+        allowVaultSignIn: true,
+        maxSteps: Math.min(60, Math.max(MAX_STEPS, 45)),
+      });
+
+      if (signal.kind === "done") {
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: true,
+            status: "done",
+            result: { shared: true, channel: task.channel },
+          }),
+        });
+      } else {
+        await page.bringToFront().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: false,
+            status: "needs_seller",
+            error: signal.reason || signal.summary || `Could not finish sharing closet on ${task.channel}.`,
+          }),
+        });
+      }
+      return;
+    }
+
+    if (task.kind === "send_offers" && task.channel) {
+      const offerPrice = Number(task.payload?.offerPrice);
+      if (!Number.isFinite(offerPrice) || offerPrice <= 0) {
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ok: false, status: "failed", error: "Missing valid floor-safe offerPrice." }),
+        });
+        return;
+      }
+
+      const listingUrl =
+        typeof task.payload?.url === "string" && /^https?:\/\//i.test(task.payload.url.trim())
+          ? task.payload.url.trim()
+          : "";
+      const startUrl = listingUrl || OFFERS_URL[task.channel];
+      if (!startUrl) {
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ok: false, status: "failed", error: `Unknown offers URL for ${task.channel}` }),
+        });
+        return;
+      }
+
+      const formattedOfferPrice = Number.isInteger(offerPrice)
+        ? String(offerPrice)
+        : offerPrice.toFixed(2);
+      const shippingDiscount = task.payload?.shippingDiscount === true;
+      const title = typeof task.payload?.title === "string" ? task.payload.title.trim() : "";
+
+      const prompt = [
+        `Send an Offer to Likers / Watchers on ${task.channel} for this listing.`,
+        listingUrl ? `Listing URL: ${listingUrl}` : `Find the eligible listing in your seller dashboard (${startUrl}).`,
+        title ? `Listing title: ${title}` : null,
+        `STRICT FLOOR-SAFETY RULE: The offer price MUST be EXACTLY $${formattedOfferPrice}. NEVER enter, select, or submit any price lower than $${formattedOfferPrice}! Double-check the entered amount before clicking Send (especially on Depop where offers last 14 days and cannot be cancelled).`,
+        `If the marketplace requires a steeper discount that would push the offer below $${formattedOfferPrice}, DO NOT submit — STOP IMMEDIATELY and reply: BLOCKED: marketplace minimum discount would drop below floor price $${formattedOfferPrice}.`,
+        shippingDiscount
+          ? "Shipping discount: include the standard discounted shipping option if the marketplace prompts for shipping discount."
+          : "Shipping discount: DO NOT add a shipping discount — on Poshmark (where shipping discount is optional) and all other marketplaces, explicitly choose 'No shipping discount' / leave shipping discount OFF so margin is protected. If the marketplace strictly refuses submission without a mandatory shipping discount, STOP and reply: BLOCKED: shipping discount required by marketplace.",
+        "If there are no eligible likers/watchers or the Send Offer control is unavailable/disabled, STOP and reply: BLOCKED: no eligible likers or watchers available.",
+        "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then send the offer.",
+        "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA or SMS/email 2FA appears, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
+        `Once the offer at $${formattedOfferPrice} is submitted and confirmed on screen, reply: DONE: offer sent at $${formattedOfferPrice}`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const { signal } = await runPixelLoop(page, {
+        startUrl,
+        prompt,
+        channel: task.channel,
+        allowVaultSignIn: true,
+      });
+
+      if (signal.kind === "done") {
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: true,
+            status: "done",
+            result: { offerSent: true, offerPrice: task.payload.offerPrice },
+          }),
+        });
+      } else {
+        await page.bringToFront().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: false,
+            status: "needs_seller",
+            error: signal.reason || signal.summary || `Could not send offer on ${task.channel}.`,
+          }),
+        });
+      }
+      return;
+    }
+
     await page.close().catch(() => {});
     await api(`/api/ext/tasks/${task.id}`, {
       method: "POST",
@@ -970,10 +1303,14 @@ async function pollOnce() {
     const context = browser.contexts()[0] || (await browser.newContext({ viewport: VIEWPORT }));
 
     const signInTasks = tasks.filter((t) => t.kind === "sign_in");
-    const otherTasks = tasks.filter((t) => t.kind !== "sign_in");
+    const createAccountTasks = tasks.filter((t) => t.kind === "create_account");
+    const otherTasks = tasks.filter((t) => t.kind !== "sign_in" && t.kind !== "create_account");
 
-    // Sign in first so queued listings inherit the freshly cached session immediately.
+    // Sign in and create accounts first so queued listings inherit fresh sessions immediately.
     for (const task of signInTasks) {
+      await handleNodeTask(context, task);
+    }
+    for (const task of createAccountTasks) {
       await handleNodeTask(context, task);
     }
     for (const job of jobs) {

@@ -145,9 +145,11 @@ export default function CommandPalette() {
   const staticCommands = useMemo<CommandEntry[]>(
     () => [
       { id: "nav-closet", group: "Navigate", label: "Closet & Inventory", hint: "/", keywords: "home items dashboard", run: () => go("/") },
-      { id: "nav-upload", group: "Navigate", label: "Upload Photos", hint: "/add", keywords: "add new garment photo", run: () => go("/add") },
+      { id: "nav-upload", group: "Navigate", label: "Snap & List Photos", hint: "/add", keywords: "add new garment photo upload", run: () => go("/add") },
+      { id: "nav-autopilot", group: "Navigate", label: "Listing Autopilot", hint: "/autopilot", keywords: "refresh relist share bump offers likers markdown negotiate", run: () => go("/autopilot") },
       { id: "nav-inbox", group: "Navigate", label: "Inbox & Buyer Offers", hint: "/inbox", keywords: "messages offers counter", run: () => go("/inbox") },
       { id: "nav-vault", group: "Navigate", label: "Marketplace Vault", hint: "/vault", keywords: "passwords accounts logins connect depop ebay poshmark", run: () => go("/vault") },
+      { id: "nav-identity", group: "Navigate", label: "Seller Identities & Managed Emails", hint: "/identity", keywords: "create account alias email signup handle", run: () => go("/identity") },
       { id: "nav-settings", group: "Navigate", label: "Settings & Cloud Browser", hint: "/settings", keywords: "node browser imessage address calendar", run: () => go("/settings") },
       { id: "nav-browser", group: "Navigate", label: "Watch Cloud Browser ↗", hint: "Live Chrome", keywords: "node selkies chrome desktop", run: () => go("/api/nodes/launch", true) },
       { id: "nav-fees", group: "Navigate", label: "Marketplace Fee Table", hint: "/fees", keywords: "rates commission take rate", run: () => go("/fees") },

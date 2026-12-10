@@ -3097,6 +3097,136 @@ async function runAgentTurn(
         }
         return { ok: true, sent: false, cardUrl };
       },
+
+      getIdentityLink: async () => {
+        const link = await mintFirstPartyLink(contact, "/identity");
+        return {
+          ok: true,
+          identityUrl: link ?? `${siteUrl}/identity`,
+          note: "1-click link to Seller Identities to provision separate per-marketplace emails and start 1-click assisted account creation.",
+        };
+      },
+
+      runAutopilot: async (opts) => {
+        const link = await mintFirstPartyLink(contact, "/autopilot");
+        if (opts.action === "open_autopilot") {
+          return { ok: true, autopilotUrl: link ?? `${siteUrl}/autopilot` };
+        }
+        const { data: live } = await admin
+          .from("listings")
+          .select("id, channel, item_id, url, title, price, items ( floor_price )")
+          .eq("user_id", contact.user_id)
+          .eq("status", "live");
+        const rows = (live ?? []) as unknown as Array<{
+          id: string;
+          channel: Channel;
+          item_id: string;
+          url: string | null;
+          title: string | null;
+          price: number;
+          items: { floor_price: number | null } | null;
+        }>;
+        const filtered =
+          opts.channels && opts.channels.length > 0
+            ? rows.filter((r) => opts.channels!.includes(r.channel))
+            : rows;
+
+        if (opts.action === "share") {
+          const shareChannels = Array.from(
+            new Set(
+              (opts.channels && opts.channels.length > 0
+                ? opts.channels
+                : filtered.map((r) => r.channel)
+              ).filter((c) => ["poshmark", "depop", "grailed", "mercari"].includes(c))
+            )
+          );
+          let queued = 0;
+          for (const ch of shareChannels) {
+            const { error } = await admin.from("node_tasks").insert({
+              user_id: contact.user_id,
+              kind: "share_closet",
+              channel: ch,
+              payload: { maxItems: 10 },
+              status: "queued",
+            });
+            if (!error) queued++;
+          }
+          return {
+            ok: true,
+            action: "share",
+            queued,
+            channels: shareChannels,
+            autopilotUrl: link ?? `${siteUrl}/autopilot`,
+          };
+        }
+
+        if (opts.action === "refresh") {
+          let queued = 0;
+          for (const row of filtered.slice(0, 12)) {
+            const { error } = await admin.from("node_tasks").insert({
+              user_id: contact.user_id,
+              kind: "refresh_listing",
+              channel: row.channel,
+              item_id: row.item_id,
+              listing_id: row.id,
+              payload: { url: row.url, title: row.title, price: Number(row.price ?? 0) },
+              status: "queued",
+            });
+            if (!error) queued++;
+          }
+          return {
+            ok: true,
+            action: "refresh",
+            queued,
+            autopilotUrl: link ?? `${siteUrl}/autopilot`,
+          };
+        }
+
+        // send_offers (strictly floor-safe)
+        const discountPct = Math.min(50, Math.max(5, Math.round(opts.discountPct ?? 10)));
+        let queued = 0;
+        let skippedFloor = 0;
+        for (const row of filtered.slice(0, 12)) {
+          if (!["poshmark", "depop", "mercari", "ebay", "grailed"].includes(row.channel)) continue;
+          const ask = Number(row.price ?? 0);
+          const floor = row.items?.floor_price ? Number(row.items.floor_price) : null;
+          if (!(ask > 0) || floor === null || !(floor > 0) || ask <= floor) {
+            skippedFloor++;
+            continue;
+          }
+          const rawOffer = Math.floor(ask * (1 - discountPct / 100));
+          const offerPrice = Math.max(Math.ceil(floor), rawOffer);
+          if (offerPrice >= ask) {
+            skippedFloor++;
+            continue;
+          }
+          const { error } = await admin.from("node_tasks").insert({
+            user_id: contact.user_id,
+            kind: "send_offers",
+            channel: row.channel,
+            item_id: row.item_id,
+            listing_id: row.id,
+            payload: {
+              url: row.url,
+              title: row.title,
+              askPrice: ask,
+              offerPrice,
+              discountPct,
+              shippingDiscount: false,
+            },
+            status: "queued",
+          });
+          if (!error) queued++;
+        }
+        return {
+          ok: true,
+          action: "send_offers",
+          queued,
+          skippedFloor,
+          discountPct,
+          autopilotUrl: link ?? `${siteUrl}/autopilot`,
+        };
+      },
     };
 
     const reply = await runConversationalSmsAgent({

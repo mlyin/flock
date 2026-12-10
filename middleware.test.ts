@@ -32,7 +32,7 @@ describe("middleware during an authentication outage", () => {
   });
 
   it("leaves token/signature-authenticated routes and public assets to their own handlers", async () => {
-    for (const path of ["/api/ext/queue", "/api/ext/tasks", "/api/ext/vault/fill", "/api/nodes/verify", "/api/auth/phone-otp/request", "/api/calendar/token", "/api/stripe/webhook", "/api/sms/inbound", "/auth/callback", "/auth/go", "/sw.js", "/brand/hero-1080.mp4"])
+    for (const path of ["/api/ext/queue", "/api/ext/tasks", "/api/ext/vault/fill", "/api/nodes/verify", "/api/auth/phone-otp/request", "/api/inbound/email", "/api/cron/automation", "/api/calendar/token", "/api/stripe/webhook", "/api/sms/inbound", "/auth/callback", "/auth/go", "/sw.js", "/brand/hero-1080.mp4"])
       expect((await middleware(request(path, true))).status).toBe(200);
     expect(mock.createClient).not.toHaveBeenCalled();
   });

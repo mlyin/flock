@@ -1,0 +1,686 @@
+/* ==========================================================================
+   Listing Autopilot — calm editorial layout matching Flock's token system.
+   Zero neon effects, zero ALL-CAPS monospace kickers, full Light/Dark parity.
+   ========================================================================== */
+
+.ap-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  margin-bottom: 28px;
+}
+
+/* ---------- top summary grid ---------- */
+
+.ap-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ap-stat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 16px 18px;
+  border-radius: 14px;
+  border: 1px solid var(--rule);
+  background: var(--raised);
+  box-shadow: var(--shadow);
+}
+
+.ap-stat-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.ap-stat-value-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ap-stat-value {
+  font-size: 26px;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.ap-stat-value-warn {
+  color: var(--ochre);
+}
+
+.ap-stat-value-ok {
+  color: var(--sage);
+}
+
+.ap-stat-sub {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.ap-stat-channels {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.ap-stat-channels .chan-icon {
+  border-radius: 3px;
+  background: #ffffff;
+  box-shadow: 0 0 0 1px rgba(17, 17, 17, 0.08);
+}
+
+/* ---------- instant action bar ---------- */
+
+.ap-action-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px;
+  border-radius: 14px;
+  border: 1px solid var(--rule);
+  background: var(--raised);
+  box-shadow: var(--shadow);
+}
+
+.ap-action-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ap-action-head h2 {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+
+.ap-action-meta {
+  font-size: 12.5px;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.ap-action-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.ap-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 9px 15px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--raised);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 13.5px;
+  font-weight: 550;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+
+.ap-btn:hover:not(:disabled) {
+  background: var(--surface);
+  border-color: var(--ink);
+}
+
+.ap-btn:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+.ap-btn-primary {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: var(--brand-ink);
+}
+
+.ap-btn-primary:hover:not(:disabled) {
+  background: var(--brand);
+  border-color: var(--brand);
+  opacity: 0.88;
+}
+
+.ap-btn-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- status banner ---------- */
+
+.ap-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--rule);
+  background: var(--raised);
+  color: var(--ink);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.ap-banner-ok {
+  border-color: var(--sage);
+}
+
+.ap-banner-bad {
+  border-color: var(--brick);
+}
+
+.ap-banner-symbol {
+  font-weight: 700;
+  flex: none;
+}
+
+.ap-banner-ok .ap-banner-symbol {
+  color: var(--sage);
+}
+
+.ap-banner-bad .ap-banner-symbol {
+  color: var(--brick);
+}
+
+/* ---------- pills & badges ---------- */
+
+.ap-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  border: 1px solid var(--rule);
+  background: var(--surface);
+  color: var(--ink-2);
+}
+
+.ap-pill-ok {
+  background: var(--sage-soft);
+  border-color: var(--sage);
+  color: var(--sage);
+}
+
+.ap-pill-warn {
+  background: var(--ochre-soft);
+  border-color: var(--ochre);
+  color: var(--ochre);
+}
+
+.ap-pill-bad {
+  background: var(--brick-soft);
+  border-color: var(--brick);
+  color: var(--brick);
+}
+
+.ap-pill-muted {
+  background: var(--surface);
+  border-color: var(--rule);
+  color: var(--ink-2);
+}
+
+/* ---------- rule cards ---------- */
+
+.ap-section-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.ap-section-header h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.ap-section-header p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+.ap-rules-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.ap-rule-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 22px;
+  border-radius: 14px;
+  border: 1px solid var(--rule);
+  background: var(--raised);
+  box-shadow: var(--shadow);
+}
+
+.ap-rule-card-wide {
+  grid-column: 1 / -1;
+}
+
+.ap-rule-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.ap-rule-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ap-rule-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ap-rule-title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+
+.ap-rule-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+/* ---------- accessible editorial switch ---------- */
+
+.ap-switch {
+  position: relative;
+  flex: none;
+  width: 44px;
+  height: 26px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.ap-switch-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--ink-2);
+  transform: translateX(0);
+  transition: transform 0.16s ease, background 0.16s ease;
+}
+
+.ap-switch-on {
+  background: var(--brand);
+  border-color: var(--brand);
+}
+
+.ap-switch-on .ap-switch-thumb {
+  background: var(--brand-ink);
+  transform: translateX(18px);
+}
+
+.ap-switch:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* ---------- inline numeric & toggle fields ---------- */
+
+.ap-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 18px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--rule-2);
+}
+
+.ap-inline-field {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+
+.ap-num-input {
+  width: 74px;
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--raised);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.ap-num-input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-color: var(--focus-ring);
+}
+
+.ap-check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.ap-check-row input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--brand);
+  cursor: pointer;
+}
+
+/* ---------- channel chips inside rule cards ---------- */
+
+.ap-channel-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ap-channel-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--rule);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.ap-channel-chip-live {
+  background: var(--raised);
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.ap-channel-chip .chan-icon {
+  border-radius: 3px;
+  background: #ffffff;
+  box-shadow: 0 0 0 1px rgba(17, 17, 17, 0.08);
+}
+
+/* ---------- platform note & card footer ---------- */
+
+.ap-platform-note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-3);
+}
+
+.ap-rule-foot {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--rule-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ap-rule-state {
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+.ap-save-btn {
+  min-height: 36px;
+  padding: 7px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+/* ---------- wide smart negotiation & auto-delist split ---------- */
+
+.ap-split-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.ap-subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--rule-2);
+}
+
+.ap-subpanel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ap-subpanel-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.ap-subpanel-desc {
+  margin: 3px 0 0;
+  font-size: 13px;
+  line-height: 1.48;
+  color: var(--ink-2);
+}
+
+/* ---------- recent activity feed ---------- */
+
+.ap-feed-card {
+  border-radius: 14px;
+  border: 1px solid var(--rule);
+  background: var(--raised);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+.ap-feed-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.ap-feed-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--rule-2);
+}
+
+.ap-feed-item:last-child {
+  border-bottom: 0;
+}
+
+.ap-feed-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-width: 0;
+}
+
+.ap-feed-icon {
+  flex: none;
+  margin-top: 2px;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid var(--rule);
+  background: var(--surface);
+  display: grid;
+  place-items: center;
+}
+
+.ap-feed-icon .chan-icon {
+  border-radius: 3px;
+  background: #ffffff;
+}
+
+.ap-feed-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--ink-3);
+}
+
+.ap-feed-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ap-feed-summary {
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.ap-feed-meta {
+  font-size: 12px;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.ap-feed-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+
+.ap-feed-time {
+  font-size: 12.5px;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ap-feed-empty {
+  padding: 28px 20px;
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+
+/* ---------- responsive & accessibility ---------- */
+
+@media (max-width: 920px) {
+  .ap-summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ap-rules-grid,
+  .ap-split-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 600px), (pointer: coarse) {
+  .ap-summary-grid {
+    grid-template-columns: 1fr;
+  }
+  .ap-btn,
+  .ap-save-btn {
+    min-height: 48px;
+  }
+  .ap-num-input {
+    min-height: 48px;
+    font-size: 16px;
+  }
+  .ap-feed-item {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .ap-feed-right {
+    padding-left: 33px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ap-btn,
+  .ap-switch,
+  .ap-switch-thumb {
+    transition: none;
+  }
+}

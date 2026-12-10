@@ -270,6 +270,125 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         }
       }
     }
+
+    if (task.kind === "create_account" && task.channel) {
+      const ch = task.channel as Channel;
+      const aliasStatus =
+        nextStatus === "done"
+          ? "active"
+          : nextStatus === "needs_seller"
+            ? "awaiting_verification"
+            : "provisioned";
+      const vaultStatus =
+        nextStatus === "done"
+          ? "connected"
+          : nextStatus === "needs_seller"
+            ? "needs_2fa"
+            : "failed";
+
+      await Promise.all([
+        admin
+          .from("marketplace_aliases")
+          .update({
+            status: aliasStatus,
+            last_error: nextStatus === "done" ? null : errorText,
+            updated_at: now,
+          })
+          .eq("user_id", who.userId)
+          .eq("channel", ch),
+        admin
+          .from("vault_credentials")
+          .update({
+            session_status: vaultStatus,
+            last_login_at: nextStatus === "done" ? now : undefined,
+            last_error: nextStatus === "done" ? null : errorText,
+            updated_at: now,
+          })
+          .eq("user_id", who.userId)
+          .eq("channel", ch),
+      ]);
+
+      const { data: contact } = await admin
+        .from("sms_contacts")
+        .select("phone")
+        .eq("user_id", who.userId)
+        .order("last_inbound_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (contact?.phone) {
+        if (nextStatus === "done") {
+          await sendSms(
+            contact.phone as string,
+            `Created and connected your ${CHANNEL_LABEL[ch]} account! Your dedicated email and session are saved in Flock.`
+          );
+        } else if (nextStatus === "needs_seller") {
+          await sendSms(
+            contact.phone as string,
+            `${CHANNEL_LABEL[ch]} signup paused for a quick check${errorText ? ` (${errorText.slice(0, 110)})` : ""}. Open your cloud browser in Flock to finish, or reply with the code if it texted you one.`
+          );
+        }
+      }
+    }
+
+    if (
+      (task.kind === "refresh_listing" ||
+        task.kind === "share_closet" ||
+        task.kind === "send_offers") &&
+      task.channel
+    ) {
+      const ch = task.channel as Channel;
+      if (nextStatus === "done" && task.listing_id) {
+        if (task.kind === "refresh_listing") {
+          const newUrl =
+            typeof body.result?.url === "string" && /^https?:\/\//i.test(body.result.url)
+              ? body.result.url
+              : undefined;
+          await admin
+            .from("listings")
+            .update({
+              last_refreshed_at: now,
+              ...(newUrl ? { url: newUrl } : {}),
+            })
+            .eq("id", task.listing_id)
+            .eq("user_id", who.userId);
+        } else if (task.kind === "send_offers") {
+          await admin
+            .from("listings")
+            .update({ last_offer_sent_at: now })
+            .eq("id", task.listing_id)
+            .eq("user_id", who.userId);
+        }
+      }
+
+      // Stamp the latest matching queued automation_runs row.
+      const runQuery = admin
+        .from("automation_runs")
+        .select("id")
+        .eq("user_id", who.userId)
+        .eq("kind", task.kind)
+        .eq("channel", ch)
+        .eq("status", "queued")
+        .order("created_at", { ascending: false })
+        .limit(1);
+      const { data: runRow } = task.listing_id
+        ? await runQuery.eq("listing_id", task.listing_id).maybeSingle()
+        : await runQuery.maybeSingle();
+
+      if (runRow?.id) {
+        await admin
+          .from("automation_runs")
+          .update({
+            status: nextStatus === "done" ? "done" : "failed",
+            summary:
+              nextStatus === "done"
+                ? `${CHANNEL_LABEL[ch]} ${task.kind.replace("_", " ")} completed.`
+                : errorText ?? `${CHANNEL_LABEL[ch]} ${task.kind.replace("_", " ")} did not complete.`,
+          })
+          .eq("id", runRow.id)
+          .eq("user_id", who.userId);
+      }
+    }
   } catch (err) {
     console.warn("[flock/tasks] post-update hook failed:", err);
   }

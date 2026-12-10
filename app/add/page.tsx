@@ -1,71 +1,150 @@
 import Link from "next/link";
-import InboxClient, { type InboxPhoto } from "@/components/InboxClient";
+import ChannelIcon from "@/components/ChannelIcon";
+import { type InboxPhoto } from "@/components/InboxClient";
 import Uploader from "@/components/Uploader";
+import { getNode } from "@/app/node-actions";
+import { getVaultCredentials } from "@/app/vault-actions";
 import { getUnassignedPhotos, signPhotos } from "@/lib/data";
+import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
 import { currentUser, supabaseServer } from "@/lib/supabase/server";
+import "./add-studio.css";
 
 export const dynamic = "force-dynamic";
 
-export default async function InboxPage() {
+export default async function AddStudioPage() {
   const user = await currentUser();
-  if (!user) return null; // middleware redirects; this is belt and braces
+  if (!user) return null; // middleware redirects; belt and braces
 
-  const photos = await getUnassignedPhotos();
+  const supabase = await supabaseServer();
+  const [photos, credentials, node, unreviewedRes] = await Promise.all([
+    getUnassignedPhotos(),
+    getVaultCredentials(),
+    getNode(),
+    supabase
+      .from("items")
+      .select("id, sku, title, brand, list_price")
+      .eq("review_state", "unreviewed")
+      .order("created_at", { ascending: false })
+      .limit(12),
+  ]);
+
   const signed = await signPhotos(photos.map((p) => p.storage_path));
 
   const inbox: InboxPhoto[] = photos
     .filter((p) => signed[p.storage_path])
-    .map((p) => ({ id: p.id, url: signed[p.storage_path], bytes: p.bytes, createdAt: p.created_at }));
+    .map((p) => ({
+      id: p.id,
+      url: signed[p.storage_path],
+      bytes: p.bytes,
+      createdAt: p.created_at,
+    }));
 
-  const supabase = await supabaseServer();
-  const { data: unreviewed } = await supabase
-    .from("items")
-    .select("id, sku, title, brand")
-    .eq("review_state", "unreviewed")
-    .order("created_at", { ascending: false });
+  const unreviewed = unreviewedRes.data ?? [];
+  const connectedChannels: Channel[] = credentials
+    .filter((c) => c.sessionStatus === "connected")
+    .map((c) => c.channel);
+  const hasReadyNode = Boolean(node && node.status === "ready" && !node.tokenRevoked);
 
   return (
-    <>
-      {/* Was "Inbox", which is the name of a DIFFERENT page — /inbox is buyer
-          messages. Two pages called the same thing in the same nav is a
-          navigation bug wearing a heading. */}
-      <div className="sectionhead">
-        <h2>Photos waiting</h2>
-        <p>Shot but not yet identified. Pick the ones that are the same garment.</p>
-      </div>
-
-      <Uploader userId={user.id} />
-
-      {(unreviewed?.length ?? 0) > 0 && (
-        <div className="notice notice-warn">
-          <strong>
-            {unreviewed!.length} draft{unreviewed!.length === 1 ? "" : "s"} waiting on you
-          </strong>
+    <div className="add-studio">
+      <header className="studio-head">
+        <div>
+          <h1>Photo studio</h1>
           <p>
-            {unreviewed!.map((item, index) => (
-              <span key={item.id}>
-                {index > 0 && " · "}
-                <Link href={`/items/${item.id}`} className="link">
-                  {item.sku} {item.brand ?? item.title}
-                </Link>
-              </span>
+            Snap or drop photos of a garment — Flock reads the tag, prices it, drafts every
+            marketplace, and queues your listings in one click.
+          </p>
+        </div>
+
+        {connectedChannels.length > 0 && (
+          <Link href="/vault" className="studio-connected-pill">
+            <span className="studio-connected-icons" aria-hidden>
+              {connectedChannels.slice(0, 5).map((ch) => (
+                <ChannelIcon key={ch} channel={ch} size={16} />
+              ))}
+            </span>
+            <span className="studio-num">
+              {connectedChannels.length} marketplace{connectedChannels.length === 1 ? "" : "s"}{" "}
+              connected
+            </span>
+          </Link>
+        )}
+      </header>
+
+      {/* Calm connection nudge when 0 marketplaces are connected */}
+      {connectedChannels.length === 0 && (
+        <section className="studio-nudge" aria-label="Connect marketplaces">
+          <div className="studio-nudge-copy">
+            <strong>
+              {credentials.length === 0
+                ? "Connect marketplaces to publish in one click"
+                : "Finish connecting your marketplace accounts"}
+            </strong>
+            <p>
+              You can photograph, identify, and draft garments right now. Connect accounts you
+              already sell on, or let Flock spin up dedicated accounts with managed emails.
+            </p>
+          </div>
+          <div className="studio-nudge-actions">
+            <Link href="/vault" className="studio-btn studio-btn-secondary">
+              Connect existing accounts →
+            </Link>
+            <Link href="/identity" className="studio-btn studio-btn-primary">
+              Create accounts for me →
+            </Link>
+          </div>
+        </section>
+      )}
+
+      <Uploader
+        userId={user.id}
+        waitingPhotos={inbox}
+        connectedChannels={connectedChannels}
+        hasReadyNode={hasReadyNode}
+      />
+
+      {unreviewed.length > 0 && (
+        <section className="studio-drafts" aria-label="Drafts waiting for review">
+          <div className="studio-drafts-head">
+            <h2>
+              Drafts waiting for review{" "}
+              <span className="studio-num studio-muted">({unreviewed.length})</span>
+            </h2>
+            <p>Open any piece to check its tag details, set a floor price, or publish.</p>
+          </div>
+          <div className="studio-drafts-list">
+            {unreviewed.map((item) => (
+              <Link key={item.id} href={`/items/${item.id}`} className="studio-draft-chip">
+                <span className="studio-draft-sku">{item.sku}</span>
+                <span className="studio-draft-name">
+                  {item.brand ? `${item.brand} · ${item.title}` : item.title}
+                </span>
+                {item.list_price ? (
+                  <span className="studio-num studio-muted">
+                    ${Math.round(Number(item.list_price))}
+                  </span>
+                ) : null}
+              </Link>
             ))}
-          </p>
-        </div>
+          </div>
+        </section>
       )}
 
-      {inbox.length === 0 ? (
-        <div className="notice">
-          <strong>Nothing waiting</strong>
-          <p>
-            Photograph a garment from every angle you&apos;d want a buyer to see, plus its tag.
-            Select the shots that are the same piece, hit Identify, and they become one garment
-            with a listing drafted for each channel.
-          </p>
-        </div>
-      ) : (
-        <InboxClient photos={inbox} />
+      {connectedChannels.length > 0 && (
+        <footer className="studio-foot">
+          <span>
+            Ready to post on{" "}
+            {connectedChannels.map((ch) => CHANNEL_LABEL[ch]).join(", ")}.
+          </span>
+          <div className="studio-foot-links">
+            <Link href="/vault">Manage logins</Link>
+            <span aria-hidden>·</span>
+            <Link href="/identity">Managed emails</Link>
+            <span aria-hidden>·</span>
+            <Link href="/autopilot">Autopilot</Link>
+          </div>
+        </footer>
       )}
-    </>
+    </div>
   );
 }
