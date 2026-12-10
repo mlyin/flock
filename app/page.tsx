@@ -28,8 +28,9 @@ import SaleQuestions from "@/components/SaleQuestions";
 import SyncHealth from "@/components/SyncHealth";
 import { getSaleCandidates } from "@/app/actions";
 import { getNode, openFillJobs } from "@/app/node-actions";
-import { getVaultCredentials } from "@/app/vault-actions";
+import { getOnboardingPreferences, getVaultCredentials } from "@/app/vault-actions";
 import BulkController from "@/components/BulkController";
+import OnboardingPicker from "@/components/OnboardingPicker";
 import PendingFills from "@/components/PendingFills";
 import VaultPanel from "@/components/VaultPanel";
 
@@ -74,7 +75,11 @@ export default async function Inventory({
     [...heroes.values()].filter(Boolean).map((p) => p!.storage_path)
   );
 
-  const [node, vaultCreds] = await Promise.all([getNode(), getVaultCredentials()]);
+  const [node, vaultCreds, onboarding] = await Promise.all([
+    getNode(),
+    getVaultCredentials(),
+    getOnboardingPreferences(),
+  ]);
   const hasNode = Boolean(
     node && (node.status === "ready" || node.status === "paused") && !node.tokenRevoked
   );
@@ -96,9 +101,13 @@ export default async function Inventory({
         <div className="empty-studio-step">
           <div className="empty-studio-step-head">
             <span className="empty-studio-step-num">Step 1</span>
-            <h2>Connect your selling accounts (optional)</h2>
+            <h2>Pick where you sell &amp; sign in once</h2>
           </div>
-          <VaultPanel credentials={vaultCreds} hasReadyNode={hasReadyNode} compact />
+          {!onboarding.onboarded && vaultCreds.length === 0 ? (
+            <OnboardingPicker initialChannels={onboarding.preferredChannels} />
+          ) : (
+            <VaultPanel credentials={vaultCreds} hasReadyNode={hasReadyNode} compact />
+          )}
         </div>
 
         <div className="empty-studio-step">
@@ -157,6 +166,10 @@ export default async function Inventory({
 
   return (
     <>
+      {!onboarding.onboarded && vaultCreds.length === 0 && (
+        <OnboardingPicker initialChannels={onboarding.preferredChannels} />
+      )}
+
       <div className="syncbar">
         <div>
           <strong>

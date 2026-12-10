@@ -141,6 +141,8 @@ if (vaultTable[0].vault) {
     "insert into public.vault_credentials (user_id, channel, login_identifier, password_enc) values ($1, 'depop', 'x', 'y')", [seller]);
   await asSeller(seller, "vault metadata readable", "permitted",
     "select id, channel, login_identifier, session_status from public.vault_credentials where user_id = $1 limit 1", [seller]);
+  await asSeller(seller, "seller can save preferred marketplaces", "permitted",
+    "update public.profiles set preferred_channels = preferred_channels where id = $1 returning 1", [seller]);
 }
 
 console.log("\nBrowser nodes: the session sees, asks, and nothing more");

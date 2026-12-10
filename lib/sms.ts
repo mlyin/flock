@@ -439,6 +439,10 @@ export function formatOfferSms(input: {
   return `${input.buyerHandle} on ${label} (${input.itemTitle}): "${snippet}" — reply with your answer and I'll send it.`;
 }
 
+export function formatOnboardingPrompt(): string {
+  return "Hey! Where do you want to sell clothes? Reply with the ones you use — Depop, Poshmark, eBay, Mercari, Vinted, Grailed, Facebook, Vestiaire, StockX, or The RealReal.";
+}
+
 export function formatHelpSms(opts: { vaultUrl?: string | null; connectedCount?: number } = {}): string {
   const vaultLine =
     opts.connectedCount && opts.connectedCount > 0

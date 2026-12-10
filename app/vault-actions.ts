@@ -1,7 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { CHANNEL_LABEL, CHANNELS, type Channel } from "@/lib/fees";
+import { CHANNEL_LABEL, CHANNELS, isConsignment, type Channel } from "@/lib/fees";
 import { encryptToken, tokenEncryptionReady } from "@/lib/secrets";
 import { supabaseAdmin, supabaseServer } from "@/lib/supabase/server";
 import {
@@ -44,6 +44,63 @@ async function currentAuthedUser() {
     data: { user },
   } = await supabase.auth.getUser();
   return { supabase, user };
+}
+
+export async function getOnboardingPreferences(): Promise<{
+  preferredChannels: Channel[];
+  onboarded: boolean;
+}> {
+  const { supabase, user } = await currentAuthedUser();
+  if (!user) return { preferredChannels: [], onboarded: false };
+
+  const { data } = await supabase
+    .from("profiles")
+    .select("preferred_channels, onboarded_at")
+    .eq("id", user.id)
+    .maybeSingle();
+
+  const raw = Array.isArray(data?.preferred_channels) ? data.preferred_channels : [];
+  const preferredChannels = raw.filter(
+    (c): c is Channel => typeof c === "string" && CHANNELS.includes(c as Channel)
+  );
+  return {
+    preferredChannels,
+    onboarded: Boolean(data?.onboarded_at) || preferredChannels.length > 0,
+  };
+}
+
+export async function savePreferredChannels(
+  channelsInput: Channel[]
+): Promise<{ ok: true; channels: Channel[] } | ActionErr> {
+  const { user } = await currentAuthedUser();
+  if (!user) return fail("You're signed out. Sign in and try again.");
+
+  const channels = channelsInput.filter(
+    (ch, idx, arr) => CHANNELS.includes(ch) && VAULT_CHANNELS.includes(ch) && arr.indexOf(ch) === idx
+  );
+  const admin = supabaseAdmin();
+  const now = new Date().toISOString();
+
+  const { error } = await admin
+    .from("profiles")
+    .update({ preferred_channels: channels, onboarded_at: now })
+    .eq("id", user.id);
+
+  if (error) return fail(error.message);
+
+  const smsChannels = channels.filter((c) => !isConsignment(c));
+  await admin
+    .from("sms_contacts")
+    .update({
+      ...(smsChannels.length > 0 ? { default_channels: smsChannels } : {}),
+      onboarding_stage: "done",
+    })
+    .eq("user_id", user.id);
+
+  revalidatePath("/");
+  revalidatePath("/vault");
+  revalidatePath("/settings");
+  return { ok: true, channels };
 }
 
 export async function getVaultCredentials(): Promise<VaultCredentialView[]> {

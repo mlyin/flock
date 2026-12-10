@@ -35,9 +35,11 @@ import {
   formatIntakeReply,
   formatJobNotification,
   formatOfferSms,
+  formatOnboardingPrompt,
   parseSmsCommand,
   suggestSmsPricing,
 } from "./sms";
+import { extractOnboardingChannels, formatMarketplaceNames } from "./vault";
 import {
   downloadTwilioMedia,
   isImageMedia,
@@ -64,6 +66,7 @@ type ContactRow = {
   use_house_node: boolean;
   default_channels: Channel[];
   auto_negotiate: boolean;
+  onboarding_stage?: "ask_channels" | "done" | null;
 };
 
 type SessionRow = {
@@ -158,7 +161,7 @@ export async function resolveSmsContact(phone: string): Promise<ContactRow | nul
   const admin = supabaseAdmin();
   const { data: existing } = await admin
     .from("sms_contacts")
-    .select("id, phone, user_id, display_name, use_house_node, default_channels, auto_negotiate")
+    .select("id, phone, user_id, display_name, use_house_node, default_channels, auto_negotiate, onboarding_stage")
     .eq("phone", normalized)
     .maybeSingle();
 
@@ -181,9 +184,10 @@ export async function resolveSmsContact(phone: string): Promise<ContactRow | nul
       use_house_node: true,
       default_channels: DEFAULT_SMS_CHANNELS,
       auto_negotiate: true,
+      onboarding_stage: "ask_channels",
       last_inbound_at: new Date().toISOString(),
     })
-    .select("id, phone, user_id, display_name, use_house_node, default_channels, auto_negotiate")
+    .select("id, phone, user_id, display_name, use_house_node, default_channels, auto_negotiate, onboarding_stage")
     .single();
 
   if (error || !created) return null;
@@ -691,6 +695,12 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
   // 1. Photo(s) attached -> kick off vision intake asynchronously so webhooks never time out.
   const imageMedia = inbound.media.filter((m) => isImageMedia(m.contentType));
   if (imageMedia.length > 0) {
+    if (contact.onboarding_stage === "ask_channels") {
+      await admin
+        .from("sms_contacts")
+        .update({ onboarding_stage: "done" })
+        .eq("id", contact.id);
+    }
     const burst = await checkRecentPhotoBurst(
       contact.phone,
       claim.id,
@@ -751,6 +761,39 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
     const reply = await handleVerifyCode(contact, cmd.code, cmd.channel);
     await logSms({ userId: contact.user_id, sessionId: activeSession?.id, phone: contact.phone, direction: "outbound", body: reply });
     return { immediateReply: reply };
+  }
+
+  // First-time conversational onboarding ("Hey! Where do you want to sell clothes?")
+  // Lets new sellers reply naturally ("depop, mercari, vinted, therealreal") and
+  // jump straight into one-time Vault sign-in without ever typing LOGIN or VAULT.
+  if (
+    contact.onboarding_stage === "ask_channels" &&
+    !activeSession?.item_id &&
+    !["web_login", "status", "vault_setup", "connect_own", "use_house", "cancel"].includes(cmd.kind)
+  ) {
+    let connectedCount = 0;
+    try {
+      const { count } = await admin
+        .from("vault_credentials")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", contact.user_id)
+        .in("session_status", ["saved", "signing_in", "connected"]);
+      connectedCount = count ?? 0;
+    } catch {
+      connectedCount = 0;
+    }
+
+    if (connectedCount === 0) {
+      const picked = extractOnboardingChannels(inbound.body);
+      if (picked.length > 0) {
+        const reply = await completeOnboardingSelection(contact, picked);
+        await logSms({ userId: contact.user_id, phone: contact.phone, direction: "outbound", body: reply });
+        return { immediateReply: reply };
+      }
+      const prompt = formatOnboardingPrompt();
+      await logSms({ userId: contact.user_id, phone: contact.phone, direction: "outbound", body: prompt });
+      return { immediateReply: prompt };
+    }
   }
 
   if (cmd.kind === "help") {
@@ -845,7 +888,16 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
   }
 
   if (!activeSession || !activeSession.item_id) {
-    const reply = "Text a photo of what you want to sell to get started (or text STATUS / HELP).";
+    // Even after onboarding, naming marketplaces with no active draft updates
+    // preferred channels and opens one-time Vault sign-in directly.
+    const picked = extractOnboardingChannels(inbound.body);
+    if (picked.length > 0) {
+      const reply = await completeOnboardingSelection(contact, picked);
+      await logSms({ userId: contact.user_id, phone: contact.phone, direction: "outbound", body: reply });
+      return { immediateReply: reply };
+    }
+    const reply =
+      "Text a photo of what you want to sell to get started — or reply with marketplaces (like Depop, Mercari, Vinted, The RealReal) to connect your logins.";
     await logSms({ userId: contact.user_id, phone: contact.phone, direction: "outbound", body: reply });
     return { immediateReply: reply };
   }
@@ -1476,6 +1528,38 @@ async function handleWebLogin(contact: ContactRow): Promise<string> {
     return `Open the web app at ${siteUrl}/login with your email — or text CONNECT MY ACCOUNTS first to get your own private Flock Vault & cloud browser.`;
   }
   return `Open your Flock browser closet (1-click sign-in, valid once):\n${magicUrl}`;
+}
+
+async function completeOnboardingSelection(contact: ContactRow, picked: Channel[]): Promise<string> {
+  const admin = supabaseAdmin();
+  const now = new Date().toISOString();
+  const smsChannels = picked.filter((c) => !isConsignment(c));
+
+  await admin
+    .from("sms_contacts")
+    .update({
+      ...(smsChannels.length > 0 ? { default_channels: smsChannels } : {}),
+      onboarding_stage: "done",
+    })
+    .eq("id", contact.id);
+
+  await admin
+    .from("profiles")
+    .update({
+      preferred_channels: picked,
+      onboarded_at: now,
+    })
+    .eq("id", contact.user_id);
+
+  const names = formatMarketplaceNames(picked);
+  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://www.sellonflock.com").replace(/\/$/, "");
+  const connectPath = `/vault?connect=${picked.join(",")}`;
+  const magicUrl = await mintFirstPartyLink(contact, connectPath);
+
+  if (magicUrl) {
+    return `Got it — ${names}. Tap once to save those logins in your encrypted Vault and I'll sign in for you (one time, then you're set):\n${magicUrl}\n\nAfter that, just text me a photo of anything you want to sell.`;
+  }
+  return `Got it — ${names}. Save those logins once in your encrypted Vault at ${siteUrl}${connectPath} (or text CONNECT MY ACCOUNTS for your own private browser), then text a photo whenever you're ready.`;
 }
 
 async function handleVaultSetup(contact: ContactRow): Promise<string> {

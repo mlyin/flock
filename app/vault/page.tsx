@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { getNode } from "@/app/node-actions";
-import { getVaultCredentials } from "@/app/vault-actions";
+import { getOnboardingPreferences, getVaultCredentials } from "@/app/vault-actions";
+import OnboardingPicker from "@/components/OnboardingPicker";
 import VaultPanel from "@/components/VaultPanel";
 import type { Channel } from "@/lib/fees";
 import { VAULT_CHANNELS } from "@/lib/vault";
@@ -12,9 +13,10 @@ export default async function VaultPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
-  const [credentials, node, sp] = await Promise.all([
+  const [credentials, node, onboarding, sp] = await Promise.all([
     getVaultCredentials(),
     getNode(),
+    getOnboardingPreferences(),
     searchParams,
   ]);
   const hasReadyNode = Boolean(node && node.status === "ready" && !node.tokenRevoked);
@@ -34,6 +36,10 @@ export default async function VaultPage({
           browser and keeps your sessions alive.
         </p>
       </div>
+
+      {initialConnectChannels.length === 0 && credentials.length === 0 && !onboarding.onboarded && (
+        <OnboardingPicker initialChannels={onboarding.preferredChannels} />
+      )}
 
       <VaultPanel
         credentials={credentials}

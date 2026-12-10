@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   extractNodeSlugFromPath,
+  extractOnboardingChannels,
+  formatMarketplaceNames,
   maskLoginIdentifier,
   parseTotpSecret,
+  VAULT_CHANNELS,
 } from "./vault";
 import {
   generateTotpCode,
@@ -80,5 +83,29 @@ describe("signed node launch tickets", () => {
     expect(extractNodeSlugFromPath("/n/n1a2b3c4/websockify?token=1")).toBe("n1a2b3c4");
     expect(extractNodeSlugFromPath("/provision")).toBeNull();
     expect(extractNodeSlugFromPath("/n/bad-slug/")).toBeNull();
+  });
+});
+
+describe("conversational onboarding channel extraction", () => {
+  it("extracts natural marketplace lists including The RealReal", () => {
+    expect(VAULT_CHANNELS).toContain("therealreal");
+    expect(extractOnboardingChannels("depop, therealreal, mercari and vinted")).toEqual([
+      "depop",
+      "mercari",
+      "vinted",
+      "therealreal",
+    ]);
+    expect(extractOnboardingChannels("the real real + poshmark + fb")).toEqual([
+      "poshmark",
+      "facebook",
+      "therealreal",
+    ]);
+    expect(extractOnboardingChannels("hey")).toEqual([]);
+  });
+
+  it("formats readable marketplace names", () => {
+    expect(formatMarketplaceNames(["depop", "mercari", "therealreal"])).toBe(
+      "Depop, Mercari and The RealReal"
+    );
   });
 });
