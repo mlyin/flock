@@ -122,8 +122,9 @@ async function queueOneTimeSignIn(
 export async function saveVaultCredential(input: {
   channel: string;
   loginIdentifier: string;
-  password: string;
+  password?: string;
   totpSecret?: string;
+  clearTotp?: boolean;
 }): Promise<{ ok: true; status: VaultSessionStatus; hasReadyNode: boolean } | ActionErr> {
   const { user } = await currentAuthedUser();
   if (!user) return fail("You're signed out. Sign in and try again.");
@@ -144,14 +145,36 @@ export async function saveVaultCredential(input: {
     return fail("Enter the email or username you use to sign in.");
   }
 
-  const password = input.password;
-  if (!password || password.length < 2 || password.length > 512) {
+  const admin = supabaseAdmin();
+  const { data: existing } = await admin
+    .from("vault_credentials")
+    .select("id, password_enc, totp_secret_enc, has_totp")
+    .eq("user_id", user.id)
+    .eq("channel", channel)
+    .maybeSingle();
+
+  const rawPassword = input.password ?? "";
+  let passwordEnc: string;
+  if (rawPassword) {
+    if (rawPassword.length < 2 || rawPassword.length > 512) {
+      return fail("Enter your marketplace password.");
+    }
+    passwordEnc = encryptToken(rawPassword);
+  } else if (existing?.password_enc) {
+    passwordEnc = existing.password_enc as string;
+  } else {
     return fail("Enter your marketplace password.");
   }
 
-  let totpEnc: string | null = null;
-  let hasTotp = false;
-  if (input.totpSecret && input.totpSecret.trim()) {
+  let totpEnc: string | null = existing?.totp_secret_enc
+    ? (existing.totp_secret_enc as string)
+    : null;
+  let hasTotp = Boolean(existing?.has_totp && totpEnc);
+
+  if (input.clearTotp) {
+    totpEnc = null;
+    hasTotp = false;
+  } else if (input.totpSecret && input.totpSecret.trim()) {
     const cleaned = parseTotpSecret(input.totpSecret);
     if (!cleaned) {
       return fail(
@@ -162,7 +185,6 @@ export async function saveVaultCredential(input: {
     hasTotp = true;
   }
 
-  const admin = supabaseAdmin();
   const now = new Date().toISOString();
 
   const { queued, hasReadyNode } = await queueOneTimeSignIn(user.id, channel);
@@ -173,7 +195,7 @@ export async function saveVaultCredential(input: {
       user_id: user.id,
       channel,
       login_identifier: loginIdentifier,
-      password_enc: encryptToken(password),
+      password_enc: passwordEnc,
       totp_secret_enc: totpEnc,
       has_totp: hasTotp,
       session_status: nextStatus,

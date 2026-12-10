@@ -137,13 +137,16 @@ export default function NodeCard({
             <div className="notice notice-warn">
               <strong>Before you create one, know what it is</strong>
               <p>
-                This browser runs on Flock&apos;s servers, not your machine, and holds the
-                marketplace sessions you sign in to inside it. Flock never sees a password: you
-                type them into the browser itself. Marketplaces may treat listings from a hosted
-                browser differently from ones made on your own laptop, and Facebook and Mercari
-                in particular are stricter. Facebook and Mercari listings always wait for you to
-                press the final button; Depop, Vinted and Grailed can publish by themselves only
-                if you switch that on.
+                This browser runs on Flock&apos;s servers, not your machine, and holds your
+                marketplace sessions so listings work while your laptop is shut. You can either
+                save logins in your encrypted{" "}
+                <Link href="/vault" className="link">
+                  Marketplace Vault
+                </Link>{" "}
+                (AES-256-GCM encrypted, blind-filled once on the marketplace&apos;s own domain) or
+                sign in directly inside the browser screen. Facebook and Mercari listings always
+                wait for you to press the final button; Depop, Vinted and Grailed publish
+                automatically only if you switch that on.
               </p>
             </div>
             <div className="review-actions" style={{ margin: "18px 0" }}>

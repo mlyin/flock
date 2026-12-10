@@ -121,8 +121,14 @@ async function resolveVaultPlaceholders(text, currentUrl, vaultCtx) {
   if (!isAllowedVaultOrigin(currentUrl, vaultCtx.channel)) {
     throw new Error(`Refusing Vault fill on untrusted origin for ${vaultCtx.channel}.`);
   }
-  if (!vaultCtx.loaded) {
+  const needsFreshTotp =
+    raw.includes("{{VAULT_TOTP}}") &&
+    vaultCtx.loaded &&
+    Date.now() - (vaultCtx.fetchedAt || 0) > 10_000;
+
+  if (!vaultCtx.loaded || needsFreshTotp) {
     vaultCtx.loaded = true;
+    vaultCtx.fetchedAt = Date.now();
     try {
       vaultCtx.creds = await api("/api/ext/vault/fill", {
         method: "POST",
@@ -130,7 +136,7 @@ async function resolveVaultPlaceholders(text, currentUrl, vaultCtx) {
         body: JSON.stringify({ channel: vaultCtx.channel }),
       });
     } catch {
-      vaultCtx.creds = null;
+      if (!needsFreshTotp) vaultCtx.creds = null;
     }
   }
   if (!vaultCtx.creds?.available) {
@@ -700,11 +706,17 @@ async function handleNodeTask(context, task) {
       const prompt = [
         `Send this EXACT reply to buyer "${task.payload.buyerHandle || "buyer"}" on ${task.channel}:`,
         task.payload.replyText,
+        "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then send the reply.",
         "Click Send and confirm the message appears in the thread, then reply: DONE: sent.",
-        "If logged out or CAPTCHA'd, stop and reply: BLOCKED: <reason>.",
+        "If 2FA SMS/email code, CAPTCHA, or missing Vault login blocks you, stop and reply: BLOCKED: <reason>.",
       ].join("\n");
 
-      const { signal } = await runPixelLoop(page, { startUrl, prompt });
+      const { signal } = await runPixelLoop(page, {
+        startUrl,
+        prompt,
+        channel: task.channel,
+        allowVaultSignIn: true,
+      });
       if (signal.kind === "done") {
         await page.close().catch(() => {});
         await api(`/api/ext/tasks/${task.id}`, {
@@ -729,11 +741,17 @@ async function handleNodeTask(context, task) {
     if (task.kind === "delist" && task.payload?.url) {
       const prompt = [
         `Remove / delete / mark as sold this listing on ${task.channel}: ${task.payload.url}.`,
+        "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then finish delisting.",
         "Complete any confirmation modal, then reply: DONE: delisted.",
-        "If logged out or unable to confirm, reply: BLOCKED: <reason>.",
+        "If 2FA SMS/email code, CAPTCHA, or unable to confirm, reply: BLOCKED: <reason>.",
       ].join("\n");
 
-      const { signal } = await runPixelLoop(page, { startUrl: task.payload.url, prompt });
+      const { signal } = await runPixelLoop(page, {
+        startUrl: task.payload.url,
+        prompt,
+        channel: task.channel,
+        allowVaultSignIn: true,
+      });
       if (signal.kind === "done") {
         await page.close().catch(() => {});
         await api(`/api/ext/tasks/${task.id}`, {

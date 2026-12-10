@@ -116,6 +116,11 @@ export function verifyNodeLaunchTicket(
 
 /** Derive the HMAC signing secret for node launch tickets from server-only env vars. */
 export function nodeTicketSigningSecret(): string | null {
-  const s = (process.env.NODE_PROVISION_SECRET ?? process.env.CHANNEL_TOKEN_KEY ?? "").trim();
+  const s = (
+    process.env.NODE_TICKET_SECRET ??
+    process.env.NODE_PROVISION_SECRET ??
+    process.env.CHANNEL_TOKEN_KEY ??
+    ""
+  ).trim();
   return s || null;
 }

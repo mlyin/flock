@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useEffect, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import {
   deleteVaultCredential,
@@ -50,6 +50,7 @@ export default function VaultPanel({
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
   const [totpSecret, setTotpSecret] = useState("");
+  const [clearTotp, setClearTotp] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [codeInputs, setCodeInputs] = useState<Record<string, string>>({});
   const [banner, setBanner] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
@@ -57,7 +58,21 @@ export default function VaultPanel({
   const byChannel = new Map(credentials.map((c) => [c.channel, c]));
   const channelsToShow = compact ? PRIMARY_CHANNELS : VAULT_CHANNELS;
   const connectedCount = credentials.filter((c) => c.sessionStatus === "connected").length;
+  const signingInCount = credentials.filter((c) => c.sessionStatus === "signing_in").length;
   const savedCount = credentials.length;
+
+  // Gently poll for updated sign-in / 2FA status while any channel is signing in.
+  useEffect(() => {
+    if (signingInCount === 0) return;
+    let polls = 0;
+    const id = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      polls += 1;
+      router.refresh();
+      if (polls >= 45) window.clearInterval(id);
+    }, 4000);
+    return () => window.clearInterval(id);
+  }, [signingInCount, router]);
 
   const openEditor = (ch: Channel) => {
     const existing = byChannel.get(ch);
@@ -66,6 +81,7 @@ export default function VaultPanel({
     setIdentifier(existing?.loginIdentifier ?? "");
     setPassword("");
     setTotpSecret("");
+    setClearTotp(false);
     setShowAdvanced(Boolean(existing?.hasTotp));
     setBanner(null);
   };
@@ -77,8 +93,9 @@ export default function VaultPanel({
       const res = await saveVaultCredential({
         channel: ch,
         loginIdentifier: identifier,
-        password,
+        password: password || undefined,
         totpSecret: totpSecret.trim() || undefined,
+        clearTotp,
       });
       if (!res.ok) {
         setBanner({ tone: "bad", text: res.error });
@@ -87,6 +104,7 @@ export default function VaultPanel({
       setEditing(null);
       setPassword("");
       setTotpSecret("");
+      setClearTotp(false);
       setBanner({
         tone: "ok",
         text: res.hasReadyNode
@@ -163,11 +181,15 @@ export default function VaultPanel({
             so your sessions stay signed in.
           </p>
         </div>
-        {!hasReadyNode && (
+        {signingInCount > 0 ? (
+          <span className="vault-pill vault-pill-warn" role="status" aria-live="polite">
+            <span aria-hidden="true">↻</span> Checking cloud browser ({signingInCount})…
+          </span>
+        ) : !hasReadyNode ? (
           <span className="vault-pill vault-pill-muted" role="status">
             <span aria-hidden="true">○</span> Cloud browser offline — logins queued
           </span>
-        )}
+        ) : null}
       </div>
 
       {banner && (
@@ -261,17 +283,17 @@ export default function VaultPanel({
 
                   <div className="vault-field">
                     <label className="vault-field-label" htmlFor={`vault-pw-${ch}`}>
-                      Password {cred ? "(enter to update)" : ""}
+                      Password {cred ? "(leave blank to keep current)" : ""}
                     </label>
                     <input
                       id={`vault-pw-${ch}`}
                       type="password"
                       autoComplete="current-password"
-                      placeholder="••••••••••••"
+                      placeholder={cred ? "Leave blank to keep saved password" : "••••••••••••"}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       className="vault-input"
-                      required
+                      required={!cred}
                     />
                   </div>
 
@@ -289,17 +311,35 @@ export default function VaultPanel({
                   {showAdvanced && (
                     <div className="vault-field">
                       <label className="vault-field-label" htmlFor={`vault-totp-${ch}`}>
-                        Authenticator key or otpauth:// URI (optional)
+                        Authenticator key or otpauth:// URI {cred?.hasTotp ? "(leave blank to keep saved key)" : "(optional)"}
                       </label>
                       <input
                         id={`vault-totp-${ch}`}
                         type="password"
                         autoComplete="off"
-                        placeholder="JBSWY3DPEHPK3PXP or otpauth://totp/..."
+                        placeholder={
+                          cred?.hasTotp
+                            ? "Saved in Vault — paste new key to replace"
+                            : "JBSWY3DPEHPK3PXP or otpauth://totp/..."
+                        }
                         value={totpSecret}
+                        disabled={clearTotp}
                         onChange={(e) => setTotpSecret(e.target.value)}
                         className="vault-input"
                       />
+                      {cred?.hasTotp && (
+                        <label className="checkline" style={{ marginTop: 4 }}>
+                          <input
+                            type="checkbox"
+                            checked={clearTotp}
+                            onChange={(e) => {
+                              setClearTotp(e.target.checked);
+                              if (e.target.checked) setTotpSecret("");
+                            }}
+                          />
+                          <span>Remove saved 2FA authenticator key</span>
+                        </label>
+                      )}
                     </div>
                   )}
 
