@@ -1,16 +1,23 @@
 "use client";
 
 import { useEffect, useState, useTransition } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { bulkDraftListings, bulkDropPrices } from "@/app/actions";
-import { queueFillsForItems } from "@/app/node-actions";
+import {
+  bulkDropPrices,
+  categorizeAndListItems,
+  mergeAndListItems,
+} from "@/app/actions";
+
+type BusyAction = "merge-list" | "merge-only" | "list-all" | "drop" | null;
 
 /**
- * Act on many garments at once with Bill.com-style action safety.
+ * Contextual bulk bar when 1+ garments are checked in the closet table.
  *
- * Contextual bar that appears only when rows are selected, validates drop
- * percentages inline, requires an explicit summary confirmation before
- * bulk-repricing money values, and announces outcomes via aria-live.
+ * Designed for the two real-world reseller workflows:
+ *   1. Selected 2+ photos of the same garment -> Merge, categorize & list everywhere (1 click)
+ *   2. Selected 1+ garments -> Categorize, price & list everywhere on all platforms (1 click)
+ *   3. Safe floor-respecting bulk price drop with inline confirmation
  */
 export default function BulkBar({
   selected,
@@ -24,7 +31,10 @@ export default function BulkBar({
 }) {
   const [percent, setPercent] = useState("10");
   const [confirmingDrop, setConfirmingDrop] = useState(false);
-  const [note, setNote] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
+  const [busyAction, setBusyAction] = useState<BusyAction>(null);
+  const [note, setNote] = useState<{ tone: "ok" | "bad"; text: string; itemId?: string } | null>(
+    null
+  );
   const [pending, start] = useTransition();
   const router = useRouter();
 
@@ -33,27 +43,92 @@ export default function BulkBar({
     setConfirmingDrop(false);
   }, [selected.length, percent]);
 
-  if (selected.length === 0) return null;
+  if (selected.length === 0 && !note) return null;
+
+  if (selected.length === 0 && note) {
+    return (
+      <div className="bulkbar" role="region" aria-label="Bulk action result">
+        <span
+          className={note.tone === "bad" ? "bulkbar-note bulkbar-note-bad" : "bulkbar-note"}
+          role="status"
+          aria-live="polite"
+        >
+          {note.tone === "bad" ? "✕ " : "✓ "}
+          {note.text}
+          {note.itemId && (
+            <>
+              {" "}
+              <Link href={`/items/${note.itemId}`} className="linkbtn">
+                Open item →
+              </Link>
+            </>
+          )}
+        </span>
+        <button type="button" className="linkbtn" onClick={() => setNote(null)}>
+          Dismiss
+        </button>
+      </div>
+    );
+  }
 
   const pctNum = Number(percent);
   const pctValid = Number.isFinite(pctNum) && pctNum >= 1 && pctNum <= 89;
+  const canMerge = selected.length >= 2;
 
-  const draft = () => {
+  const runMerge = (listEverywhere: boolean) => {
     setNote(null);
     setConfirmingDrop(false);
+    setBusyAction(listEverywhere ? "merge-list" : "merge-only");
     start(async () => {
-      const outcome = await bulkDraftListings(selected);
+      const outcome = await mergeAndListItems(selected, { listEverywhere });
+      setBusyAction(null);
       if (!outcome.ok) {
-        setNote({ tone: "bad", text: outcome.error ?? "That did not work." });
+        setNote({ tone: "bad", text: outcome.error });
         return;
       }
-      setNote({
-        tone: "ok",
-        text:
-          outcome.failed > 0
-            ? `${outcome.drafted} drafted · ${outcome.failed} could not be`
-            : `${outcome.drafted} drafted on every channel`,
-      });
+      const priceLabel = outcome.askPrice ? ` · $${outcome.askPrice}` : "";
+      const parts = [
+        `Merged ${outcome.mergedCount} items into "${outcome.title}" (${outcome.category}${priceLabel})`,
+      ];
+      if (listEverywhere) {
+        if (outcome.queued > 0) {
+          parts.push(`listing across ${outcome.queued} platforms now`);
+        } else if (outcome.queueError) {
+          parts.push(`drafted everywhere (${outcome.queueError})`);
+        } else {
+          parts.push("drafted everywhere");
+        }
+      } else {
+        parts.push("categorized & drafted on every platform");
+      }
+      setNote({ tone: "ok", text: parts.join(" · "), itemId: outcome.itemId });
+      onClear();
+      router.refresh();
+    });
+  };
+
+  const runCategorizeAndList = () => {
+    setNote(null);
+    setConfirmingDrop(false);
+    setBusyAction("list-all");
+    start(async () => {
+      const outcome = await categorizeAndListItems(selected);
+      setBusyAction(null);
+      if (!outcome.ok) {
+        setNote({ tone: "bad", text: outcome.error });
+        return;
+      }
+      const parts = [
+        `${outcome.categorized} ${outcome.categorized === 1 ? "item" : "items"} categorized & drafted`,
+      ];
+      if (outcome.queued > 0) {
+        parts.push(`listing across ${outcome.queued} platform slots now`);
+      } else if (outcome.queueError) {
+        parts.push(outcome.queueError);
+      } else if (outcome.skipped > 0) {
+        parts.push(`${outcome.skipped} already queued or live`);
+      }
+      setNote({ tone: "ok", text: parts.join(" · ") });
       router.refresh();
     });
   };
@@ -65,8 +140,10 @@ export default function BulkBar({
     }
     setNote(null);
     setConfirmingDrop(false);
+    setBusyAction("drop");
     start(async () => {
       const outcome = await bulkDropPrices(selected, pctNum);
+      setBusyAction(null);
       if (!outcome.ok) {
         setNote({ tone: "bad", text: outcome.error });
         return;
@@ -74,24 +151,6 @@ export default function BulkBar({
       const parts = [`${outcome.changed} repriced`];
       if (outcome.floored > 0) parts.push(`${outcome.floored} stopped at their floor`);
       if (outcome.skipped > 0) parts.push(`${outcome.skipped} left alone`);
-      setNote({ tone: "ok", text: parts.join(" · ") });
-      router.refresh();
-    });
-  };
-
-  const sendToNode = () => {
-    setNote(null);
-    setConfirmingDrop(false);
-    start(async () => {
-      const outcome = await queueFillsForItems(selected);
-      if (!outcome.ok) {
-        setNote({ tone: "bad", text: outcome.error ?? "That did not work." });
-        return;
-      }
-      const parts = [`${outcome.queued} sent to your browser`];
-      if (outcome.skipped > 0) {
-        parts.push(`${outcome.skipped} skipped (not a draft, already queued, or over your plan's cap)`);
-      }
       setNote({ tone: "ok", text: parts.join(" · ") });
       router.refresh();
     });
@@ -119,7 +178,7 @@ export default function BulkBar({
             never breached.
           </span>
           <button type="button" className="button button-sm" disabled={pending} onClick={executeDrop}>
-            {pending ? "Dropping…" : `Confirm −${pctNum}%`}
+            {busyAction === "drop" ? "Dropping…" : `Confirm −${pctNum}%`}
           </button>
           <button
             type="button"
@@ -132,6 +191,54 @@ export default function BulkBar({
         </div>
       ) : (
         <>
+          {canMerge ? (
+            <>
+              <button
+                type="button"
+                className="button button-sm"
+                disabled={pending}
+                onClick={() => runMerge(true)}
+              >
+                {busyAction === "merge-list"
+                  ? "Merging & listing…"
+                  : hasNode
+                    ? "Merge, categorize & list everywhere"
+                    : "Merge, categorize & draft everywhere"}
+              </button>
+
+              <button
+                type="button"
+                className="pill"
+                disabled={pending}
+                onClick={() => runMerge(false)}
+              >
+                {busyAction === "merge-only" ? "Merging…" : "Merge into 1 item"}
+              </button>
+
+              <button
+                type="button"
+                className="pill"
+                disabled={pending}
+                onClick={runCategorizeAndList}
+              >
+                {busyAction === "list-all" ? "Categorizing…" : "List separately everywhere"}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="button button-sm"
+              disabled={pending}
+              onClick={runCategorizeAndList}
+            >
+              {busyAction === "list-all"
+                ? "Categorizing & listing…"
+                : hasNode
+                  ? "Categorize & list everywhere"
+                  : "Categorize & draft everywhere"}
+            </button>
+          )}
+
           <label className="bulkbar-drop">
             <span>Drop</span>
             <input
@@ -147,26 +254,16 @@ export default function BulkBar({
 
           <button
             type="button"
-            className="button button-sm"
+            className="pill"
             disabled={pending || !pctValid}
             onClick={() => setConfirmingDrop(true)}
           >
-            {pending ? "Dropping…" : "Drop price…"}
+            {busyAction === "drop" ? "Dropping…" : "Drop price…"}
           </button>
-
-          <button type="button" className="pill" disabled={pending} onClick={draft}>
-            {pending ? "Drafting…" : "Draft listing copy"}
-          </button>
-
-          {hasNode && (
-            <button type="button" className="pill" disabled={pending} onClick={sendToNode}>
-              {pending ? "Sending…" : "Fill in my browser"}
-            </button>
-          )}
         </>
       )}
 
-      <button type="button" className="linkbtn" onClick={onClear}>
+      <button type="button" className="linkbtn" onClick={onClear} disabled={pending}>
         Clear selection
       </button>
 
@@ -178,14 +275,21 @@ export default function BulkBar({
         >
           {note.tone === "bad" ? "✕ " : "✓ "}
           {note.text}
+          {note.itemId && (
+            <>
+              {" "}
+              <Link href={`/items/${note.itemId}`} className="linkbtn">
+                Open item →
+              </Link>
+            </>
+          )}
         </span>
       )}
 
       <span className="muted bulkbar-fine">
-        Never goes below a garment&apos;s floor. Live listings are repriced here; the marketplace
-        still needs the change made on its own form.
-        {hasNode &&
-          " Filling in your browser is not publishing: Facebook and Mercari wait for you to press their button, and the rest publish only if auto-submit is on."}
+        {canMerge
+          ? "Same garment split across rows? Merge combines all photos, categorizes & prices with AI, and lists across every platform in one click."
+          : "Categorizes, fills in a suggested ask & floor if blank, writes copy, and lists across all platforms in one click."}
       </span>
     </div>
   );

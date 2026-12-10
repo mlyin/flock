@@ -4,7 +4,10 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { supabaseServer } from "@/lib/supabase/server";
 import { BUCKET, createItemByHand, identifyAndDraft, type IdentifyOutcome } from "@/lib/intake";
+import { identifyGarment } from "@/lib/inference";
+import { geminiConfigured } from "@/lib/ai";
 import { LISTABLE, draftListings } from "@/lib/listing";
+import { queueFillsForItems } from "@/app/node-actions";
 import { issueToken } from "@/lib/exttoken";
 import { closeOpenJobsForListing } from "@/lib/nodes-server";
 import { issueFeedToken, revokeFeed } from "@/lib/calfeed";
@@ -1706,6 +1709,512 @@ export async function bulkDraftListings(
 
   revalidatePath("/");
   return { ok: true, drafted, failed };
+}
+
+type CategorizeResult =
+  | {
+      ok: true;
+      itemId: string;
+      title: string;
+      category: string;
+      askPrice: number | null;
+      floorPrice: number | null;
+    }
+  | { ok: false; error: string };
+
+/**
+ * Categorize a single garment from all of its attached photos (via Gemini vision),
+ * fill in a suggested ask + floor if missing, and draft copy for every listable
+ * marketplace without touching any already-live listing.
+ */
+async function categorizeAndDraftOneItem(
+  supabase: Awaited<ReturnType<typeof supabaseServer>>,
+  userId: string,
+  itemId: string,
+  opts: { forceReidentify?: boolean } = {}
+): Promise<CategorizeResult> {
+  const { data: item, error: readErr } = await supabase
+    .from("items")
+    .select(
+      "id, title, brand, category, size, color, material, condition, flaws, notes, list_price, floor_price, review_state"
+    )
+    .eq("id", itemId)
+    .single();
+
+  if (readErr || !item) {
+    return { ok: false, error: readErr?.message ?? "Garment not found." };
+  }
+
+  let title = (item.title as string | null) ?? "Untitled";
+  let brand = (item.brand as string | null) ?? null;
+  let category = (item.category as string | null) ?? "Other";
+  let size = (item.size as string | null) ?? null;
+  let color = (item.color as string | null) ?? null;
+  let material = (item.material as string | null) ?? null;
+  let condition = (item.condition as string | null) ?? "good";
+  let flaws = (Array.isArray(item.flaws) ? (item.flaws as string[]) : []).filter(
+    (f) => f && !/^(none|n\/?a|no flaws?|none noted)\.?$/i.test(f.trim())
+  );
+  let notes = (item.notes as string | null) ?? null;
+  let askPrice = item.list_price ? Number(item.list_price) : null;
+  let floorPrice = item.floor_price ? Number(item.floor_price) : null;
+
+  const needsVision =
+    Boolean(opts.forceReidentify) ||
+    item.review_state === "unreviewed" ||
+    !category ||
+    category === "Other" ||
+    !size ||
+    /^untitled/i.test(title);
+
+  if (needsVision && geminiConfigured()) {
+    const { data: photos } = await supabase
+      .from("photos")
+      .select("id, storage_path")
+      .eq("item_id", itemId)
+      .order("sort_order", { ascending: true })
+      .limit(6);
+
+    const files: Array<{ name: string; data: Buffer }> = [];
+    for (const p of photos ?? []) {
+      const { data: blob } = await supabase.storage.from(BUCKET).download(p.storage_path as string);
+      if (!blob) continue;
+      files.push({
+        name: (p.storage_path as string).split("/").pop() ?? "photo.jpg",
+        data: Buffer.from(await blob.arrayBuffer()),
+      });
+    }
+
+    if (files.length > 0) {
+      const result = await identifyGarment(files);
+      const x = result.extraction;
+
+      title = x.title || title;
+      brand = x.brand || brand;
+      category = x.category || category || "Other";
+      size = x.size || size;
+      color = x.color || color;
+      material = x.material || material;
+      condition = x.condition || condition || "good";
+
+      const freshFlaws = (x.flaws ?? []).filter(
+        (f) => f && !/^(none|n\/?a|no flaws?|none noted)\.?$/i.test(f.trim())
+      );
+      flaws = Array.from(new Set([...flaws, ...freshFlaws]));
+
+      const aiNotes = [x.era && `Era: ${x.era}`, x.notes].filter(Boolean).join("\n");
+      if (aiNotes && !notes) notes = aiNotes;
+
+      await supabase
+        .from("items")
+        .update({
+          title,
+          brand,
+          category,
+          size,
+          sizes: x.sizes ?? {},
+          style_code: x.style_code || null,
+          fit: x.fit || null,
+          color,
+          color_primary: x.color_primary || null,
+          swatch: /^#[0-9a-fA-F]{6}$/.test(x.swatch) ? x.swatch : null,
+          material,
+          material_primary: x.material_primary || null,
+          department: x.department || null,
+          condition,
+          flaws,
+          notes,
+          review_state: "confirmed",
+        })
+        .eq("id", itemId);
+
+      await supabase.from("inferences").insert({
+        user_id: userId,
+        item_id: itemId,
+        model: result.model,
+        fields: x,
+        confidence: x.confidence ?? {},
+        raw: result.raw,
+        input_tokens: result.usage.input,
+        output_tokens: result.usage.output,
+      });
+    } else if (item.review_state === "unreviewed") {
+      await supabase.from("items").update({ review_state: "confirmed" }).eq("id", itemId);
+    }
+  }
+
+  // Generate AI per-channel copy + suggested price (populates Ask & Floor when blank).
+  let aiDraft: Awaited<ReturnType<typeof draftListings>> | null = null;
+  if (geminiConfigured()) {
+    try {
+      aiDraft = await draftListings({
+        title,
+        brand,
+        category,
+        size,
+        color,
+        material,
+        condition,
+        flaws,
+        notes,
+      });
+      const suggested = Number(aiDraft.draft.price.suggested);
+      if ((!askPrice || askPrice <= 0) && Number.isFinite(suggested) && suggested > 0) {
+        askPrice = Math.max(10, Math.round(suggested));
+        if (!floorPrice || floorPrice <= 0) {
+          floorPrice = Math.max(5, Math.round(askPrice * 0.8));
+        }
+        await supabase
+          .from("items")
+          .update({ list_price: askPrice, floor_price: floorPrice, review_state: "confirmed" })
+          .eq("id", itemId);
+      }
+    } catch (err) {
+      console.warn("[flock] AI listing draft fell back to basic copy:", err);
+    }
+  }
+
+  // First ensure ALL 9 listable channels have a draft with the up-to-date ask price.
+  const basic = await createBasicListings(itemId);
+  if (!basic.ok) return { ok: false, error: basic.error };
+
+  // Overlay AI-tailored copy for eBay, Depop, Vinted, Grailed & Vestiaire.
+  if (aiDraft) {
+    const { data: defaultsRow } = await supabase
+      .from("listing_defaults")
+      .select("footer, preamble, per_channel")
+      .eq("user_id", userId)
+      .maybeSingle();
+    const defaults = parseDefaults(defaultsRow);
+    const { draft, model } = aiDraft;
+    const now = new Date().toISOString();
+    const finalPrice = askPrice && askPrice > 0 ? askPrice : draft.price.suggested;
+
+    const aiRows: DraftRow[] = [
+      {
+        user_id: userId,
+        item_id: itemId,
+        channel: "ebay",
+        title: draft.ebay.title,
+        description: applyDefaults(draft.ebay.description, defaults, "ebay"),
+        price: finalPrice,
+        status: "draft",
+        draft: {
+          category: draft.ebay.category,
+          specifics: draft.ebay.specifics,
+          price: draft.price,
+        },
+        drafted_by: model,
+        drafted_at: now,
+      },
+      {
+        user_id: userId,
+        item_id: itemId,
+        channel: "depop",
+        title: draft.depop.title,
+        description: applyDefaults(draft.depop.description, defaults, "depop"),
+        price: finalPrice,
+        status: "draft",
+        draft: { tags: draft.depop.tags, price: draft.price },
+        drafted_by: model,
+        drafted_at: now,
+      },
+      {
+        user_id: userId,
+        item_id: itemId,
+        channel: "vinted",
+        title: draft.vinted.title,
+        description: applyDefaults(draft.vinted.description, defaults, "vinted"),
+        price: finalPrice,
+        status: "draft",
+        draft: { price: draft.price },
+        drafted_by: model,
+        drafted_at: now,
+      },
+      {
+        user_id: userId,
+        item_id: itemId,
+        channel: "grailed",
+        title: draft.grailed.title,
+        description: applyDefaults(draft.grailed.description, defaults, "grailed"),
+        price: finalPrice,
+        status: "draft",
+        draft: { price: draft.price },
+        drafted_by: model,
+        drafted_at: now,
+      },
+      {
+        user_id: userId,
+        item_id: itemId,
+        channel: "vestiaire",
+        title: draft.grailed.title,
+        description: applyDefaults(draft.grailed.description, defaults, "vestiaire"),
+        price: finalPrice,
+        status: "draft",
+        draft: { price: draft.price },
+        drafted_by: model,
+        drafted_at: now,
+      },
+    ];
+    await writeDrafts(supabase, itemId, aiRows);
+  }
+
+  return { ok: true, itemId, title, category, askPrice, floorPrice };
+}
+
+export type MergeAndListOutcome =
+  | {
+      ok: true;
+      itemId: string;
+      title: string;
+      category: string;
+      askPrice: number | null;
+      mergedCount: number;
+      photoCount: number;
+      queued: number;
+      skipped: number;
+      queueError?: string;
+    }
+  | { ok: false; error: string };
+
+/**
+ * Combine 2+ selected garment rows (e.g., separate tag + full-garment photos)
+ * into a single item, re-identify & categorize across all combined photos with
+ * Gemini, draft every platform with a real ask price, and optionally queue all
+ * platforms immediately on the cloud browser.
+ */
+export async function mergeAndListItems(
+  itemIds: string[],
+  opts: { listEverywhere?: boolean } = {}
+): Promise<MergeAndListOutcome> {
+  const uniqueIds = Array.from(new Set(itemIds.filter(Boolean)));
+  if (uniqueIds.length < 2) {
+    return { ok: false, error: "Select at least 2 items to merge together." };
+  }
+
+  const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "You're signed out." };
+
+  const { data: items, error: itemsErr } = await supabase
+    .from("items")
+    .select(
+      "id, title, status, review_state, custody, list_price, floor_price, cost_basis, flaws, notes, created_at"
+    )
+    .in("id", uniqueIds);
+
+  if (itemsErr) return { ok: false, error: itemsErr.message };
+  if (!items || items.length < 2) {
+    return { ok: false, error: "Couldn't find those items in your closet." };
+  }
+
+  for (const row of items) {
+    if (row.status === "sold") {
+      return { ok: false, error: "Sold items can't be merged into another garment." };
+    }
+    if (row.custody === "consigned") {
+      return { ok: false, error: "Consigned items can't be merged while out on consignment." };
+    }
+  }
+
+  const { data: allListings } = await supabase
+    .from("listings")
+    .select("id, item_id, status")
+    .in("item_id", uniqueIds);
+
+  const liveByItem = new Map<string, number>();
+  for (const l of allListings ?? []) {
+    if (l.status === "live" || l.status === "sold") {
+      liveByItem.set(l.item_id as string, (liveByItem.get(l.item_id as string) ?? 0) + 1);
+    }
+  }
+
+  // Pick the strongest primary item: live listings first, then priced, then
+  // confirmed/non-unreviewed, then longest title (usually full garment vs tag).
+  const ranked = [...items].sort((a, b) => {
+    const liveDiff = (liveByItem.get(b.id as string) ?? 0) - (liveByItem.get(a.id as string) ?? 0);
+    if (liveDiff !== 0) return liveDiff;
+    const priceDiff = (Number(b.list_price ?? 0) > 0 ? 1 : 0) - (Number(a.list_price ?? 0) > 0 ? 1 : 0);
+    if (priceDiff !== 0) return priceDiff;
+    const revDiff = (b.review_state !== "unreviewed" ? 1 : 0) - (a.review_state !== "unreviewed" ? 1 : 0);
+    if (revDiff !== 0) return revDiff;
+    const titleDiff = String(b.title ?? "").length - String(a.title ?? "").length;
+    if (titleDiff !== 0) return titleDiff;
+    return String(a.created_at ?? "").localeCompare(String(b.created_at ?? ""));
+  });
+
+  const primary = ranked[0];
+  const secondaries = ranked.slice(1);
+  const secondaryIds = secondaries.map((r) => r.id as string);
+
+  for (const secId of secondaryIds) {
+    if ((liveByItem.get(secId) ?? 0) > 0) {
+      return {
+        ok: false,
+        error: "Two selected items already have live listings — end one before merging.",
+      };
+    }
+  }
+
+  // Gather all photos across primary + secondaries, keeping primary photos first.
+  const { data: rawPhotos, error: photoReadErr } = await supabase
+    .from("photos")
+    .select("id, item_id, sort_order")
+    .in("item_id", uniqueIds)
+    .order("sort_order", { ascending: true });
+
+  if (photoReadErr) return { ok: false, error: photoReadErr.message };
+
+  const orderedPhotos = [
+    ...(rawPhotos ?? []).filter((p) => p.item_id === primary.id),
+    ...(rawPhotos ?? []).filter((p) => p.item_id !== primary.id),
+  ];
+
+  for (const [idx, photo] of orderedPhotos.entries()) {
+    const { error: movePhotoErr } = await supabase
+      .from("photos")
+      .update({
+        item_id: primary.id,
+        role: idx === 0 ? "hero" : "detail",
+        sort_order: idx,
+      })
+      .eq("id", photo.id);
+    if (movePhotoErr) return { ok: false, error: movePhotoErr.message };
+  }
+
+  // Preserve any seller-entered prices/notes/flaws from merged rows.
+  const mergedFlaws = Array.from(
+    new Set(
+      items.flatMap((r) =>
+        (Array.isArray(r.flaws) ? (r.flaws as string[]) : []).filter(
+          (f) => f && !/^(none|n\/?a|no flaws?|none noted)\.?$/i.test(f.trim())
+        )
+      )
+    )
+  );
+  const mergedNotes = items
+    .map((r) => (typeof r.notes === "string" ? r.notes.trim() : ""))
+    .filter(Boolean)
+    .filter((v, i, a) => a.indexOf(v) === i)
+    .join("\n") || null;
+
+  const firstAsk = items.map((r) => Number(r.list_price ?? 0)).find((n) => n > 0) ?? null;
+  const firstFloor = items.map((r) => Number(r.floor_price ?? 0)).find((n) => n > 0) ?? null;
+  const maxCost = Math.max(0, ...items.map((r) => Number(r.cost_basis ?? 0)));
+
+  await supabase
+    .from("items")
+    .update({
+      flaws: mergedFlaws,
+      notes: mergedNotes,
+      list_price: firstAsk,
+      floor_price: firstFloor,
+      cost_basis: maxCost,
+    })
+    .eq("id", primary.id);
+
+  // Remove the redundant secondary item rows (all their photos now belong to primary).
+  const { error: delErr } = await supabase.from("items").delete().in("id", secondaryIds);
+  if (delErr) return { ok: false, error: delErr.message };
+
+  const cat = await categorizeAndDraftOneItem(supabase, user.id, primary.id as string, {
+    forceReidentify: true,
+  });
+  if (!cat.ok) {
+    revalidatePath("/");
+    return { ok: false, error: cat.error };
+  }
+
+  let queued = 0;
+  let skipped = 0;
+  let queueError: string | undefined;
+
+  if (opts.listEverywhere) {
+    const q = await queueFillsForItems([primary.id as string]);
+    queued = q.queued;
+    skipped = q.skipped;
+    if (!q.ok && q.error) queueError = q.error;
+  }
+
+  revalidatePath("/");
+  revalidatePath(`/items/${primary.id}`);
+
+  return {
+    ok: true,
+    itemId: primary.id as string,
+    title: cat.title,
+    category: cat.category,
+    askPrice: cat.askPrice,
+    mergedCount: items.length,
+    photoCount: orderedPhotos.length,
+    queued,
+    skipped,
+    queueError,
+  };
+}
+
+export type CategorizeAndListOutcome =
+  | {
+      ok: true;
+      categorized: number;
+      failed: number;
+      queued: number;
+      skipped: number;
+      queueError?: string;
+    }
+  | { ok: false; error: string };
+
+/**
+ * 1-click categorize, price, draft copy, and queue across all platforms for
+ * 1 or more selected garments.
+ */
+export async function categorizeAndListItems(
+  itemIds: string[]
+): Promise<CategorizeAndListOutcome> {
+  const uniqueIds = Array.from(new Set(itemIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return { ok: false, error: "Nothing selected." };
+
+  const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "You're signed out." };
+
+  const { data: mine } = await supabase.from("items").select("id").in("id", uniqueIds);
+  const allowed = (mine ?? []).map((r) => r.id as string);
+  if (allowed.length === 0) return { ok: false, error: "Couldn't find those items." };
+
+  let categorized = 0;
+  let failed = 0;
+  const readyIds: string[] = [];
+
+  for (const id of allowed) {
+    const res = await categorizeAndDraftOneItem(supabase, user.id, id, { forceReidentify: false });
+    if (res.ok) {
+      categorized++;
+      readyIds.push(id);
+    } else {
+      failed++;
+    }
+  }
+
+  if (readyIds.length === 0) {
+    return { ok: false, error: "Couldn't categorize the selected garments." };
+  }
+
+  const q = await queueFillsForItems(readyIds);
+  revalidatePath("/");
+
+  return {
+    ok: true,
+    categorized,
+    failed,
+    queued: q.queued,
+    skipped: q.skipped,
+    queueError: !q.ok ? q.error : undefined,
+  };
 }
 
 /**
