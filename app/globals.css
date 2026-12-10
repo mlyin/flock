@@ -3575,6 +3575,22 @@ td[data-cell="pick"] input { cursor: pointer; accent-color: var(--sage); }
   gap: 12px;
 }
 
+.gate-modern .google,
+.gate-modern .applebtn {
+  border-radius: 10px;
+  border-color: #E6E6E0;
+  background: #FFFFFF;
+  color: #111111;
+  font-weight: 550;
+  padding: 11px 16px;
+}
+
+.gate-modern .google:hover:not(:disabled),
+.gate-modern .applebtn:hover:not(:disabled) {
+  border-color: #111111;
+  background: #FAFAF8;
+}
+
 .signin-tabs {
   display: grid;
   grid-template-columns: 1fr 1fr;
