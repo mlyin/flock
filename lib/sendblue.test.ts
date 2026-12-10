@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseSendbluePayload, verifySendblueSignature } from "./sendblue";
+import { flockContactCardUrl, parseSendbluePayload, verifySendblueSignature } from "./sendblue";
 
 describe("verifySendblueSignature", () => {
   it("matches exact signing secret in constant time", () => {
@@ -98,5 +98,9 @@ describe("parseSendbluePayload", () => {
       media: [],
     });
     expect(parseSendbluePayload({ content: "no handle", from_number: "+16015948002" })).toBeNull();
+  });
+
+  it("builds a clean HTTPS vCard URL ending in .vcf", () => {
+    expect(flockContactCardUrl()).toMatch(/^https:\/\/.+\/flock\.vcf$/);
   });
 });

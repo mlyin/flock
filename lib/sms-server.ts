@@ -56,6 +56,7 @@ import {
   type InboundTwilioSms,
 } from "./twilio";
 import { normalizeImageUpload } from "./heic";
+import { flockContactCardUrl, sendSendblueMessage, sendblueConfigured } from "./sendblue";
 
 /**
  * Server-side Rid.me-style SMS/MMS orchestrator.
@@ -3062,6 +3063,26 @@ async function runAgentTurn(
           note: "Started spinning up their private browser node and Vault; they'll get a text once it's ready.",
         };
       },
+
+      sendContactCard: async () => {
+        const cardUrl = flockContactCardUrl();
+        if (sendblueConfigured()) {
+          const sent = await sendSendblueMessage(contact.phone, "", cardUrl);
+          if (sent.ok) {
+            await logSms({
+              userId: contact.user_id,
+              sessionId: activeSession?.id ?? null,
+              phone: contact.phone,
+              direction: "outbound",
+              twilioSid: sent.sid || null,
+              body: "[Flock contact card]",
+              mediaUrls: [cardUrl],
+            });
+            return { ok: true, sent: true, cardUrl };
+          }
+        }
+        return { ok: true, sent: false, cardUrl };
+      },
     };
 
     const reply = await runConversationalSmsAgent({
@@ -3072,6 +3093,34 @@ async function runAgentTurn(
     });
 
     await sendAndLogSms(contact.user_id, contact.phone, reply, activeSession?.id ?? null);
+
+    // On a contact's very first iMessage conversation, also drop Flock's
+    // tappable contact card (.vcf with name + lime logo) once so they see
+    // "Flock" instead of a raw phone number.
+    if (sendblueConfigured()) {
+      const cardUrl = flockContactCardUrl();
+      const { count: sentCardCount } = await admin
+        .from("sms_messages")
+        .select("id", { count: "exact", head: true })
+        .eq("phone", contact.phone)
+        .eq("direction", "outbound")
+        .contains("media_urls", [cardUrl]);
+
+      if ((sentCardCount ?? 0) === 0) {
+        const sent = await sendSendblueMessage(contact.phone, "", cardUrl);
+        if (sent.ok) {
+          await logSms({
+            userId: contact.user_id,
+            sessionId: activeSession?.id ?? null,
+            phone: contact.phone,
+            direction: "outbound",
+            twilioSid: sent.sid || null,
+            body: "[Flock contact card]",
+            mediaUrls: [cardUrl],
+          });
+        }
+      }
+    }
   } catch (err) {
     console.error("[flock/sms-agent] turn failed:", err);
     await sendAndLogSms(

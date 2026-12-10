@@ -112,6 +112,7 @@ export type AgentToolExecutors = {
     price?: number;
   }) => Promise<Record<string, unknown>>;
   setupPersonalBrowser: () => Promise<Record<string, unknown>>;
+  sendContactCard: () => Promise<Record<string, unknown>>;
 };
 
 const CHANNEL_ENUM = [...VAULT_CHANNELS];
@@ -309,6 +310,16 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
     name: "setup_personal_browser",
     description:
       "Provision an isolated private cloud browser and Vault when a seller using shared house accounts asks to switch to their own accounts.",
+    parameters: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    type: "function",
+    name: "send_contact_card",
+    description:
+      "Send Flock's tappable iMessage contact card (.vcf with name 'Flock' and logo) so the seller can save Flock to their contacts in one tap.",
     parameters: {
       type: "object",
       properties: {},
@@ -570,6 +581,10 @@ export async function runConversationalSmsAgent(input: {
           }
           case "setup_personal_browser": {
             toolResult = await input.tools.setupPersonalBrowser();
+            break;
+          }
+          case "send_contact_card": {
+            toolResult = await input.tools.sendContactCard();
             break;
           }
           default:

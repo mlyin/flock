@@ -6,7 +6,9 @@ import { normalizePhone, type InboundTwilioSms, type TwilioMedia } from "./twili
  *
  * Inbound webhook endpoint: POST /api/sms/sendblue
  * Outbound API endpoint:    POST https://api.sendblue.com/api/send-message
+ * Read receipt endpoint:    POST https://api.sendblue.com/api/mark-read
  * Typing indicator:         POST https://api.sendblue.com/api/send-typing-indicator
+ * Contact profile sharing:  POST https://api.sendblue.com/api/v2/contact-sharing/profile
  *
  * Auth headers:
  *   sb-api-key-id:     SENDBLUE_API_KEY_ID
@@ -161,8 +163,8 @@ export async function sendSendblueMessage(
 
   const payload: Record<string, string> = {
     number: normalizedTo,
-    content: trimmed,
   };
+  if (trimmed) payload.content = trimmed;
   const fromNumber = normalizePhone(process.env.SENDBLUE_FROM_NUMBER);
   if (fromNumber) payload.from_number = fromNumber;
   if (mediaUrl) payload.media_url = mediaUrl;
@@ -228,5 +230,88 @@ export async function sendSendblueTypingIndicator(
     });
   } catch {
     // Typing indicator is purely cosmetic; ignore transient failures.
+  }
+}
+
+/**
+ * Send a native iMessage "Read" receipt for an inbound 1:1 conversation.
+ * Best-effort, never throws.
+ */
+export async function markSendblueRead(to: string): Promise<boolean> {
+  const keyId = (process.env.SENDBLUE_API_KEY_ID ?? "").trim();
+  const secretKey = (process.env.SENDBLUE_API_SECRET_KEY ?? "").trim();
+  const normalizedTo = normalizePhone(to);
+  if (!keyId || !secretKey || !normalizedTo) return false;
+
+  const payload: Record<string, string> = { number: normalizedTo };
+  const fromNumber = normalizePhone(process.env.SENDBLUE_FROM_NUMBER);
+  if (fromNumber) payload.from_number = fromNumber;
+
+  try {
+    const res = await fetch(`${SENDBLUE_API_BASE}/api/mark-read`, {
+      method: "POST",
+      headers: {
+        "sb-api-key-id": keyId,
+        "sb-api-secret-key": secretKey,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5_000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Public URL of Flock's downloadable vCard (.vcf) with embedded lime logo. */
+export function flockContactCardUrl(): string {
+  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://www.sellonflock.com").replace(/\/$/, "");
+  return `${siteUrl}/flock.vcf`;
+}
+
+/**
+ * Configure native iMessage "Share Name & Photo" profile on a dedicated paid
+ * Sendblue line (returns 403 on shared free sandbox numbers).
+ */
+export async function configureSendblueProfile(opts: {
+  firstName?: string;
+  lastName?: string;
+  photoUrl?: string;
+} = {}): Promise<{ ok: boolean; status: number; message: string }> {
+  const keyId = (process.env.SENDBLUE_API_KEY_ID ?? "").trim();
+  const secretKey = (process.env.SENDBLUE_API_SECRET_KEY ?? "").trim();
+  const fromNumber = normalizePhone(process.env.SENDBLUE_FROM_NUMBER);
+  if (!keyId || !secretKey || !fromNumber) {
+    return { ok: false, status: 400, message: "Sendblue line credentials are not configured." };
+  }
+
+  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://www.sellonflock.com").replace(/\/$/, "");
+  const payload: Record<string, string> = {
+    fromNumber,
+    firstName: opts.firstName ?? "Flock",
+    photoUrl: opts.photoUrl ?? `${siteUrl}/icons/icon-512.png`,
+  };
+  if (opts.lastName) payload.lastName = opts.lastName;
+
+  try {
+    const res = await fetch(`${SENDBLUE_API_BASE}/api/v2/contact-sharing/profile`, {
+      method: "POST",
+      headers: {
+        "sb-api-key-id": keyId,
+        "sb-api-secret-key": secretKey,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const text = await res.text().catch(() => "");
+    return { ok: res.ok, status: res.status, message: text.slice(0, 300) };
+  } catch (error) {
+    return {
+      ok: false,
+      status: 0,
+      message: error instanceof Error ? error.message : String(error),
+    };
   }
 }

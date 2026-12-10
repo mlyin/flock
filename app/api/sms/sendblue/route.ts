@@ -1,6 +1,7 @@
 import { after } from "next/server";
 import { NextResponse } from "next/server";
 import {
+  markSendblueRead,
   parseSendbluePayload,
   sendSendblueMessage,
   sendSendblueTypingIndicator,
@@ -42,11 +43,13 @@ export async function POST(request: Request) {
 
   const { immediateReply, asyncWork } = await prepareInboundSms(parsed);
 
-  // Deliver the immediate ack (and/or typing indicator) and run heavy Gemini vision
-  // inside Next.js `after()` so Sendblue always receives a fast 200 OK.
+  // Deliver read receipt, immediate ack (and/or typing indicator), and run
+  // Gemini agent / vision work inside Next.js `after()` so Sendblue always
+  // receives a fast 200 OK.
   if (immediateReply || asyncWork) {
     after(async () => {
       try {
+        await markSendblueRead(parsed.from);
         if (asyncWork) {
           await sendSendblueTypingIndicator(parsed.from, "start", 25_000);
         }

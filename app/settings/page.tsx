@@ -51,9 +51,14 @@ export default async function SettingsPage() {
             prices, check what&apos;s live, or let it know when something sells.
           </p>
         </div>
-        <a href="sms:+19293649402" className="l2-btn l2-btn-blue l2-btn-sm">
-          Open in Messages
-        </a>
+        <div className="syncbar-actions">
+          <a href="/flock.vcf" className="button button-sm button-quiet">
+            Save contact
+          </a>
+          <a href="sms:+19293649402" className="l2-btn l2-btn-blue l2-btn-sm">
+            Open in Messages
+          </a>
+        </div>
       </div>
 
       <div className="sectionhead">
