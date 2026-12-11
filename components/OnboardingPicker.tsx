@@ -4,11 +4,12 @@ import { useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import ChannelIcon from "@/components/ChannelIcon";
+import CloudBrowserModal from "@/components/CloudBrowserModal";
 import { startBulkAssistedAccountCreation } from "@/app/identity-actions";
 import type { AutoOnboardQueuedAccount } from "@/lib/auto-onboard";
 import type { Channel } from "@/lib/fees";
 import { VAULT_CHANNELS, VAULT_CHANNEL_SHORT, formatMarketplaceNames } from "@/lib/vault";
-import { savePreferredChannels } from "@/app/vault-actions";
+import { savePreferredChannels, verifyBrowserSessionSignIn } from "@/app/vault-actions";
 
 /**
  * First-time conversational marketplace picker:
@@ -28,6 +29,7 @@ export default function OnboardingPicker({
   const [creating, setCreating] = useState(false);
   const [picked, setPicked] = useState<Channel[]>(initialChannels);
   const [error, setError] = useState<string | null>(null);
+  const [browserOpen, setBrowserOpen] = useState(false);
   const [createdResult, setCreatedResult] = useState<{
     handle: string;
     aliasDomain: string;
@@ -135,19 +137,32 @@ export default function OnboardingPicker({
             Upload your first photo →
           </Link>
           {createdResult.hasReadyNode && createdResult.queued.length > 0 ? (
-            <a
-              href={createdResult.launchUrl}
-              target="_blank"
-              rel="noreferrer"
+            <button
+              type="button"
               className="button button-sm button-quiet"
+              onClick={() => setBrowserOpen(true)}
             >
-              Watch cloud browser
-            </a>
+              Finish in cloud browser
+            </button>
           ) : null}
           <Link href="/identity" className="button button-sm button-quiet">
             Manage aliases &amp; setup
           </Link>
         </div>
+
+        <CloudBrowserModal
+          open={browserOpen}
+          channels={createdResult.queued.map((q) => q.channel)}
+          mode="create_account"
+          onClose={() => {
+            setBrowserOpen(false);
+            router.refresh();
+          }}
+          onVerifyChannel={async (ch) => {
+            await verifyBrowserSessionSignIn(ch);
+            router.refresh();
+          }}
+        />
       </section>
     );
   }

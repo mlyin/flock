@@ -141,6 +141,8 @@ handle /n/$slug/* {
 		reverse_proxy 127.0.0.1:$port {
 			header_up Authorization {http.request.header.X-Flock-Node-Auth}
 			header_up -X-Flock-Node-Auth
+			header_down Content-Security-Policy "frame-ancestors 'self' https://www.sellonflock.com https://sellonflock.com"
+			header_down -X-Frame-Options
 		}
 	}
 }

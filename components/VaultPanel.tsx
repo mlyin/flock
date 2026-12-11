@@ -14,6 +14,7 @@ import {
 import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
 import { VAULT_CHANNELS, type VaultSessionStatus } from "@/lib/vault";
 import ChannelIcon from "./ChannelIcon";
+import CloudBrowserModal from "./CloudBrowserModal";
 
 const STATUS_META: Record<
   VaultSessionStatus | "not_connected",
@@ -70,6 +71,7 @@ export default function VaultPanel({
   });
   const [codeInputs, setCodeInputs] = useState<Record<string, string>>({});
   const [banner, setBanner] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
+  const [modalChannels, setModalChannels] = useState<Channel[]>([]);
 
   const byChannel = new Map(credentials.map((c) => [c.channel, c]));
   const baseChannels = compact ? PRIMARY_CHANNELS : VAULT_CHANNELS;
@@ -109,15 +111,14 @@ export default function VaultPanel({
   };
 
   const handleBrowserSso = (ch: Channel) => {
-    // Open the signed cloud-browser tab synchronously inside the click handler so
-    // Safari / Chrome never block it as a popup while the server opens the login URL.
     if (hasReadyNode) {
-      window.open("/api/nodes/launch", "_blank", "noopener");
+      setModalChannels([ch]);
     }
     start(async () => {
       setBanner(null);
       const res = await startBrowserSessionSignIn(ch);
       if (!res.ok) {
+        setModalChannels([]);
         setBanner({ tone: "bad", text: res.error });
         return;
       }
@@ -125,9 +126,38 @@ export default function VaultPanel({
       setBanner({
         tone: "ok",
         text: res.hasReadyNode
-          ? `Opened ${CHANNEL_LABEL[ch]} in your cloud browser — sign in once with Google or Apple, then click "I'm signed in — verify" below. No password is stored.`
+          ? `Opened ${CHANNEL_LABEL[ch]} in your cloud browser — sign in once with Google or Apple, then click "I'm signed in — verify". No password is stored.`
           : `Saved ${CHANNEL_LABEL[ch]} for browser sign-in. Bring your cloud browser online first, then sign in once with Google or Apple.`,
       });
+      router.refresh();
+    });
+  };
+
+  const unconnectedPrimary = PRIMARY_CHANNELS.filter(
+    (ch) => byChannel.get(ch)?.sessionStatus !== "connected"
+  );
+
+  const handleRapidGoogleWizard = () => {
+    const queue =
+      connectQueue.length > 0
+        ? connectQueue
+        : unconnectedPrimary.length > 0
+          ? unconnectedPrimary
+          : PRIMARY_CHANNELS;
+    if (queue.length === 0) return;
+    setEditing(null);
+    if (hasReadyNode) {
+      setModalChannels(queue);
+    }
+    const first = queue[0];
+    start(async () => {
+      setBanner(null);
+      const res = await startBrowserSessionSignIn(first);
+      if (!res.ok) {
+        setModalChannels([]);
+        setBanner({ tone: "bad", text: res.error });
+        return;
+      }
       router.refresh();
     });
   };
@@ -263,6 +293,15 @@ export default function VaultPanel({
           <span className="vault-pill vault-pill-muted" role="status">
             <span aria-hidden="true">○</span> Cloud browser offline — logins queued
           </span>
+        ) : unconnectedPrimary.length >= 2 ? (
+          <button
+            type="button"
+            className="button button-sm"
+            disabled={pending}
+            onClick={handleRapidGoogleWizard}
+          >
+            Connect {unconnectedPrimary.length} with Google →
+          </button>
         ) : null}
       </div>
 
@@ -363,14 +402,14 @@ export default function VaultPanel({
                       I&apos;m signed in — verify ✓
                     </button>
                     {hasReadyNode && (
-                      <a
-                        href="/api/nodes/launch"
-                        target="_blank"
-                        rel="noreferrer"
+                      <button
+                        type="button"
                         className="button button-quiet vault-btn"
+                        disabled={pending}
+                        onClick={() => setModalChannels([ch])}
                       >
-                        Open cloud browser ↗
-                      </a>
+                        Open cloud browser
+                      </button>
                     )}
                   </div>
                 </div>
@@ -625,6 +664,32 @@ export default function VaultPanel({
           );
         })}
       </div>
+
+      <CloudBrowserModal
+        open={modalChannels.length > 0}
+        channels={modalChannels}
+        mode="sso"
+        onClose={() => {
+          setModalChannels([]);
+          router.refresh();
+        }}
+        onActivateChannel={async (ch) => {
+          await startBrowserSessionSignIn(ch);
+        }}
+        onVerifyChannel={async (ch) => {
+          const res = await verifyBrowserSessionSignIn(ch);
+          if (res.ok) {
+            setConnectQueue((prev) => prev.filter((q) => q !== ch));
+            setBanner({
+              tone: "ok",
+              text: `Checking your ${CHANNEL_LABEL[ch]} session in the cloud browser now…`,
+            });
+          } else {
+            setBanner({ tone: "bad", text: res.error });
+          }
+          router.refresh();
+        }}
+      />
     </section>
   );
 }

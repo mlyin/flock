@@ -22,8 +22,10 @@ import {
   sanitizeHandle,
   type AliasEmailEventKind,
 } from "@/lib/identity";
+import { verifyBrowserSessionSignIn } from "@/app/vault-actions";
 import { VAULT_CHANNEL_SHORT, VAULT_CHANNELS } from "@/lib/vault";
 import ChannelIcon from "./ChannelIcon";
+import CloudBrowserModal from "./CloudBrowserModal";
 
 type CardStatusDisplay = {
   label: string;
@@ -110,6 +112,7 @@ export default function IdentityManager({
   const [inboxChannel, setInboxChannel] = useState<Channel | "all">("all");
   const [alertsOnly, setAlertsOnly] = useState(false);
   const [banner, setBanner] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
+  const [modalChannel, setModalChannel] = useState<Channel | null>(null);
 
   const aliasByChannel = new Map<Channel, MarketplaceAliasView>(
     initial.aliases.map((a) => [a.channel, a])
@@ -212,23 +215,23 @@ export default function IdentityManager({
     });
   };
 
-  const handleAssistedCreate = (channel: Channel) => {
-    // Open the signed cloud browser synchronously on click so Chrome/Safari
-    // never block the popup while the seller watches or finishes any CAPTCHA.
+  const handleAssistedCreate = (channel: Channel, alreadyInFlight = false) => {
     if (initial.hasReadyNode) {
-      window.open("/api/nodes/launch", "_blank", "noopener");
+      setModalChannel(channel);
     }
+    if (alreadyInFlight) return;
     start(async () => {
       setBanner(null);
       const res = await startAssistedAccountCreation(channel);
       if (!res.ok) {
+        setModalChannel(null);
         setBanner({ tone: "bad", text: res.error });
         return;
       }
       setBanner({
         tone: "ok",
         text: res.hasReadyNode
-          ? `Started ${CHANNEL_LABEL[channel]} signup with ${res.aliasEmail} and a new encrypted Vault password. Watch your cloud browser tab to finish any CAPTCHA, phone SMS, or payout prompt.`
+          ? `Started ${CHANNEL_LABEL[channel]} signup with ${res.aliasEmail} and a new encrypted Vault password. Complete any CAPTCHA, phone SMS, or payout prompt right inside the browser modal.`
           : `Provisioned ${res.aliasEmail} and encrypted a new Vault password for ${CHANNEL_LABEL[channel]}. Bring your cloud browser online in Settings to run signup.`,
       });
       router.refresh();
@@ -672,9 +675,9 @@ export default function IdentityManager({
                       type="button"
                       className="button button-sm"
                       disabled={pending}
-                      onClick={() => handleAssistedCreate(ch)}
+                      onClick={() => handleAssistedCreate(ch, isCreating)}
                     >
-                      {isCreating ? "Open cloud browser ↗" : "Create account for me ✨"}
+                      {isCreating ? "Finish in cloud browser" : "Create account for me ✨"}
                     </button>
                   ) : (
                     <Link href={`/vault?connect=${ch}`} className="button button-sm button-quiet">
@@ -830,6 +833,28 @@ export default function IdentityManager({
           </div>
         )}
       </section>
+
+      <CloudBrowserModal
+        open={modalChannel !== null}
+        channels={modalChannel ? [modalChannel] : []}
+        mode="create_account"
+        onClose={() => {
+          setModalChannel(null);
+          router.refresh();
+        }}
+        onVerifyChannel={async (ch) => {
+          const res = await verifyBrowserSessionSignIn(ch);
+          if (res.ok) {
+            setBanner({
+              tone: "ok",
+              text: `Checking your ${CHANNEL_LABEL[ch]} session in the cloud browser now…`,
+            });
+          } else {
+            setBanner({ tone: "bad", text: res.error });
+          }
+          router.refresh();
+        }}
+      />
     </div>
   );
 }
