@@ -114,6 +114,10 @@ export type AgentToolExecutors = {
   setupPersonalBrowser: () => Promise<Record<string, unknown>>;
   sendContactCard: () => Promise<Record<string, unknown>>;
   getIdentityLink?: () => Promise<Record<string, unknown>>;
+  createMarketplaceAccounts?: (opts: {
+    channels?: Channel[];
+    handleHint?: string;
+  }) => Promise<Record<string, unknown>>;
   runAutopilot?: (opts: {
     action: "refresh" | "share" | "send_offers" | "open_autopilot";
     channels?: Channel[];
@@ -335,10 +339,31 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
     type: "function",
     name: "get_identity_link",
     description:
-      "Generate a 1-click link to Seller Identities (/identity) so a seller who doesn't have marketplace accounts yet can provision dedicated per-marketplace emails and start 1-click assisted account creation.",
+      "Generate a 1-click link to Seller Identities (/identity) so a seller can inspect or edit their dedicated per-marketplace alias emails and alias inbox.",
     parameters: {
       type: "object",
       properties: {},
+    },
+  },
+  {
+    type: "function",
+    name: "create_marketplace_accounts",
+    description:
+      "Automatically provision a Seller Identity handle, dedicated per-marketplace @mail.sellonflock.com alias emails, encrypted Vault credentials, and queue cloud-browser account creation for marketplaces the seller doesn't have yet. Call this immediately when the seller says 'yes' / 'go ahead' / 'make them for me' to creating new accounts (or says they don't have accounts on their chosen sites). Never overwrites already-connected accounts.",
+    parameters: {
+      type: "object",
+      properties: {
+        channels: {
+          type: "array",
+          items: { type: "string", enum: CHANNEL_ENUM },
+          description:
+            "Optional specific marketplaces to create accounts on; omit to use the seller's preferred marketplaces (or default Depop, Poshmark, eBay, Mercari).",
+        },
+        handle_hint: {
+          type: "string",
+          description: "Optional preferred shop username/handle if the seller mentioned one.",
+        },
+      },
     },
   },
   {
@@ -378,7 +403,8 @@ export function buildSmsAgentSystemInstruction(state: AgentStateSnapshot): strin
     "- NEVER list commands, ALL-CAPS keywords, or syntax hints (NO 'YES', 'VAULT', 'WEB', 'STATUS', 'ASK 95 FLOOR 75', 'DROP 10%', 'LIQUIDATE', 'ACCEPT / COUNTER / PASS', 'SOLD', 'HELP', 'LOGIN').",
     "- Write short, natural iMessage replies (usually 1–3 brief sentences). No walls of text, no bulleted command menus, no markdown formatting or asterisks.",
     "- If this is a first-time seller who hasn't picked marketplaces or connected any accounts yet and they just say hi / ask how it works, greet them casually and ask which marketplaces they want to sell clothes on (e.g. Depop, Poshmark, eBay, Mercari, Vinted, The RealReal, etc.).",
-    "- When they tell you which marketplaces they use, call `save_marketplaces` right away and share the returned 1-click Vault link so they can connect once (either via 1-time Google/Apple sign-in in their cloud browser with zero passwords stored, or email/password in their encrypted Vault) and never have to think about logging in again.",
+    "- When they tell you which marketplaces they want to sell on, call `save_marketplaces` right away. Offer both fast paths naturally in 1–2 sentences: ask if they want you to create new accounts for them automatically with dedicated Flock emails (just say yes), OR share the returned 1-click Vault link if they already have accounts they want to sign into once.",
+    "- If the seller says 'yes', 'go ahead', 'do it', 'make them for me', or says they don't have accounts yet and wants you to create them, call `create_marketplace_accounts` immediately — NEVER ask them to go click through /identity first. Tell them which marketplaces are spinning up, invite them to text a photo of an item right now so their draft is ready, and mention honestly that if any site asks for a CAPTCHA or phone code you'll text a quick link or grab the code here.",
     "- NEVER ask for or accept a password in chat. If they try to share a password, ask about Google/Apple SSO, or ask to connect a marketplace, call `get_vault_link` and mention they can either tap Google/Apple sign-in right inside their cloud browser (no password saved) or save an email/password in their encrypted Vault.",
     "- Always use tools for real actions and live numbers — NEVER invent prices, fee math, listing URLs, or claim an item was posted/updated/sold without calling the matching tool.",
     "- Only call `publish_current_item` when the seller clearly says to list/post it (e.g. 'yeah send it', 'post it', 'go ahead', 'looks good'). If they only tweak details or prices, call `update_current_item` and ask if it looks good to put up.",
@@ -634,6 +660,18 @@ export async function runConversationalSmsAgent(input: {
             toolResult = input.tools.getIdentityLink
               ? await input.tools.getIdentityLink()
               : { ok: false, error: "Seller Identities unavailable." };
+            break;
+          }
+          case "create_marketplace_accounts": {
+            toolResult = input.tools.createMarketplaceAccounts
+              ? await input.tools.createMarketplaceAccounts({
+                  channels: cleanChannelsArg(args.channels),
+                  handleHint:
+                    typeof args.handle_hint === "string" && args.handle_hint.trim()
+                      ? args.handle_hint.trim()
+                      : undefined,
+                })
+              : { ok: false, error: "Automatic account creation unavailable." };
             break;
           }
           case "run_autopilot": {

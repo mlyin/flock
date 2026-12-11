@@ -1,10 +1,13 @@
 "use client";
 
 import { useState, useTransition } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import ChannelIcon from "@/components/ChannelIcon";
+import { startBulkAssistedAccountCreation } from "@/app/identity-actions";
+import type { AutoOnboardQueuedAccount } from "@/lib/auto-onboard";
 import type { Channel } from "@/lib/fees";
-import { VAULT_CHANNELS, VAULT_CHANNEL_SHORT } from "@/lib/vault";
+import { VAULT_CHANNELS, VAULT_CHANNEL_SHORT, formatMarketplaceNames } from "@/lib/vault";
 import { savePreferredChannels } from "@/app/vault-actions";
 
 /**
@@ -22,8 +25,17 @@ export default function OnboardingPicker({
 }) {
   const router = useRouter();
   const [pending, start] = useTransition();
+  const [creating, setCreating] = useState(false);
   const [picked, setPicked] = useState<Channel[]>(initialChannels);
   const [error, setError] = useState<string | null>(null);
+  const [createdResult, setCreatedResult] = useState<{
+    handle: string;
+    aliasDomain: string;
+    queued: AutoOnboardQueuedAccount[];
+    alreadyConnected: Channel[];
+    hasReadyNode: boolean;
+    launchUrl: string;
+  } | null>(null);
 
   function toggle(ch: Channel) {
     setError(null);
@@ -50,6 +62,35 @@ export default function OnboardingPicker({
     });
   }
 
+  function handleAutoCreate() {
+    if (picked.length === 0) {
+      setError("Pick at least one marketplace to create accounts for.");
+      return;
+    }
+    setError(null);
+    setCreating(true);
+    start(async () => {
+      try {
+        const res = await startBulkAssistedAccountCreation(picked);
+        if (!res.ok) {
+          setError(res.error);
+          return;
+        }
+        setCreatedResult({
+          handle: res.handle,
+          aliasDomain: res.aliasDomain,
+          queued: res.queued,
+          alreadyConnected: res.alreadyConnected,
+          hasReadyNode: res.hasReadyNode,
+          launchUrl: res.launchUrl,
+        });
+        router.refresh();
+      } finally {
+        setCreating(false);
+      }
+    });
+  }
+
   function handleSkip() {
     setError(null);
     start(async () => {
@@ -62,13 +103,62 @@ export default function OnboardingPicker({
     });
   }
 
+  if (createdResult) {
+    const queuedNames = formatMarketplaceNames(createdResult.queued.map((q) => q.channel));
+    return (
+      <section className="onboard-card" aria-label="Marketplace accounts queued">
+        <div className="onboard-head">
+          <h2>
+            {createdResult.queued.length > 0
+              ? `Creating ${createdResult.queued.length} marketplace account${createdResult.queued.length === 1 ? "" : "s"}`
+              : "You're already connected"}
+          </h2>
+          <p>
+            {createdResult.queued.length > 0 ? (
+              <>
+                Provisioned dedicated emails under{" "}
+                <code>
+                  {createdResult.handle}.*@{createdResult.aliasDomain}
+                </code>{" "}
+                and queued signup for <strong>{queuedNames}</strong>. Upload your first photo now —
+                listings will auto-resume as soon as each account finishes. If any site asks for a
+                CAPTCHA or SMS code, Flock pauses and pings you.
+              </>
+            ) : (
+              "Your selected marketplaces are already connected — upload a photo to start listing."
+            )}
+          </p>
+        </div>
+
+        <div className="onboard-actions">
+          <Link href="/add" className="button button-sm">
+            Upload your first photo →
+          </Link>
+          {createdResult.hasReadyNode && createdResult.queued.length > 0 ? (
+            <a
+              href={createdResult.launchUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="button button-sm button-quiet"
+            >
+              Watch cloud browser
+            </a>
+          ) : null}
+          <Link href="/identity" className="button button-sm button-quiet">
+            Manage aliases &amp; setup
+          </Link>
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section className="onboard-card" aria-label="Choose selling marketplaces">
       <div className="onboard-head">
         <h2>Where do you want to sell clothes?</h2>
         <p>
-          Pick the marketplaces you use and sign in once. After that, just text a photo — Flock
-          keeps your sessions alive automatically.
+          Pick your marketplaces — let Flock create new accounts for you automatically with
+          dedicated emails, or sign in once to accounts you already have.
         </p>
       </div>
 
@@ -98,13 +188,25 @@ export default function OnboardingPicker({
           type="button"
           className="button button-sm"
           disabled={pending}
+          onClick={handleAutoCreate}
+        >
+          {pending && creating
+            ? "Creating accounts…"
+            : picked.length > 0
+              ? `Create accounts for me (${picked.length}) →`
+              : "Create accounts for me →"}
+        </button>
+        <button
+          type="button"
+          className="button button-sm button-quiet"
+          disabled={pending}
           onClick={handleContinue}
         >
-          {pending
+          {pending && !creating
             ? "Opening Vault…"
             : picked.length > 0
-              ? `Sign in once (${picked.length}) →`
-              : "Continue to one-time sign-in →"}
+              ? `Sign in to existing (${picked.length})`
+              : "Sign in to existing"}
         </button>
         <button
           type="button"

@@ -311,6 +311,36 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           .eq("channel", ch),
       ]);
 
+      // Instinct loop: once account creation succeeds, automatically resume any
+      // waiting listings the seller already uploaded while signup was running.
+      let resumedCount = 0;
+      if (nextStatus === "done") {
+        const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+        const { data: waiting } = await admin
+          .from("fill_jobs")
+          .select("id")
+          .eq("user_id", who.userId)
+          .eq("channel", ch)
+          .in("status", ["needs_seller", "failed"])
+          .gte("created_at", sinceIso)
+          .limit(10);
+
+        const waitingIds = (waiting ?? []).map((r) => r.id as string);
+        if (waitingIds.length > 0) {
+          const { error: resumeErr } = await admin
+            .from("fill_jobs")
+            .update({
+              status: "queued",
+              attempts: 0,
+              error: null,
+              finished_at: null,
+            })
+            .in("id", waitingIds)
+            .eq("user_id", who.userId);
+          if (!resumeErr) resumedCount = waitingIds.length;
+        }
+      }
+
       const { data: contact } = await admin
         .from("sms_contacts")
         .select("phone")
@@ -321,9 +351,13 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
       if (contact?.phone) {
         if (nextStatus === "done") {
+          const resumeNote =
+            resumedCount > 0
+              ? ` Automatically resuming your ${resumedCount} waiting listing${resumedCount === 1 ? "" : "s"} now.`
+              : " Text a photo anytime to list right away.";
           await sendSms(
             contact.phone as string,
-            `Created and connected your ${CHANNEL_LABEL[ch]} account! Your dedicated email and session are saved in Flock.`
+            `Created and connected your ${CHANNEL_LABEL[ch]} account! Your dedicated email and session are saved in Flock.${resumeNote}`
           );
         } else if (nextStatus === "needs_seller") {
           await sendSms(

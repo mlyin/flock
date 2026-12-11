@@ -13,6 +13,8 @@ import {
   type AliasEmailEventKind,
   type MarketplaceAliasStatus,
 } from "@/lib/identity";
+import { autoCreateMarketplaceAccountsForUser } from "@/lib/auto-onboard-server";
+import type { AutoOnboardQueuedAccount } from "@/lib/auto-onboard";
 import { encryptToken, tokenEncryptionReady } from "@/lib/secrets";
 import { supabaseAdmin, supabaseServer } from "@/lib/supabase/server";
 import {
@@ -791,6 +793,46 @@ export async function startAssistedAccountCreation(
     aliasEmail,
     launchUrl: "/api/nodes/launch",
     hasReadyNode,
+  };
+}
+
+export async function startBulkAssistedAccountCreation(
+  channelsRaw: string[],
+  handleHint?: string
+): Promise<
+  | {
+      ok: true;
+      handle: string;
+      aliasDomain: string;
+      queued: AutoOnboardQueuedAccount[];
+      alreadyConnected: Channel[];
+      failed: Array<{ channel: Channel; error: string }>;
+      hasReadyNode: boolean;
+      launchUrl: string;
+    }
+  | ActionErr
+> {
+  const { user } = await currentAuthedUser();
+  if (!user) return fail("You're signed out. Sign in and try again.");
+
+  const outcome = await autoCreateMarketplaceAccountsForUser({
+    userId: user.id,
+    channels: channelsRaw,
+    handleHint,
+    emailHint: user.email ?? null,
+    source: "web_onboarding",
+  });
+
+  if (!outcome.ok) return outcome;
+
+  revalidatePath("/identity");
+  revalidatePath("/vault");
+  revalidatePath("/add");
+  revalidatePath("/");
+
+  return {
+    ...outcome,
+    launchUrl: "/api/nodes/launch",
   };
 }
 

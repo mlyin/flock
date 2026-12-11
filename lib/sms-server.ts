@@ -19,6 +19,11 @@ import {
   type Channel,
 } from "./fees";
 import { priceFromComps, trustworthy, type CompStats } from "./comps";
+import {
+  buildAutoOnboardSmsSummary,
+  DEFAULT_AUTO_ONBOARD_CHANNELS,
+} from "./auto-onboard";
+import { autoCreateMarketplaceAccountsForUser } from "./auto-onboard-server";
 import { queueAutoCompsForItems } from "./auto-comps-server";
 import { judgeOffer, type Verdict } from "./negotiate";
 import { draftReply } from "./negotiate-reply";
@@ -892,8 +897,68 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
       await logSms({ userId: contact.user_id, phone: contact.phone, direction: "outbound", body: reply });
       return { immediateReply: reply };
     }
+
+    // Saying "yes" with no active draft and zero connected accounts creates
+    // managed marketplace accounts automatically in one step.
+    if (cmd.kind === "confirm") {
+      let connectedCount = 0;
+      try {
+        const { count } = await admin
+          .from("vault_credentials")
+          .select("id", { count: "exact", head: true })
+          .eq("user_id", contact.user_id)
+          .eq("session_status", "connected");
+        connectedCount = count ?? 0;
+      } catch {
+        connectedCount = 0;
+      }
+
+      if (connectedCount === 0) {
+        const channelsToUse =
+          contact.default_channels && contact.default_channels.length > 0
+            ? contact.default_channels
+            : DEFAULT_AUTO_ONBOARD_CHANNELS;
+        const created = await autoCreateMarketplaceAccountsForUser({
+          userId: contact.user_id,
+          channels: channelsToUse,
+          displayNameHint: contact.display_name,
+          source: "sms_yes_fallback",
+        });
+
+        let reply: string;
+        if (!created.ok) {
+          reply = `Couldn't auto-create your accounts yet: ${created.error}`;
+        } else {
+          await admin
+            .from("sms_contacts")
+            .update({ onboarding_stage: "done" })
+            .eq("id", contact.id);
+
+          let spinningUpNode = false;
+          if (!created.hasReadyNode && !contact.use_house_node) {
+            spinningUpNode = true;
+            void provisionPersonalNodeForSms(contact);
+          }
+
+          const identityUrl = await mintFirstPartyLink(contact, "/identity");
+          reply = buildAutoOnboardSmsSummary({
+            handle: created.handle,
+            aliasDomain: created.aliasDomain,
+            queued: created.queued,
+            alreadyConnected: created.alreadyConnected,
+            hasReadyNode: created.hasReadyNode,
+            spinningUpNode,
+            identityUrl,
+          });
+        }
+
+        await logSms({ userId: contact.user_id, phone: contact.phone, direction: "outbound", body: reply });
+        return { immediateReply: reply };
+      }
+    }
+
     const reply =
-      "Text a photo of what you want to sell to get started — or reply with marketplaces (like Depop, Mercari, Vinted, The RealReal) to connect your logins.";
+      "Text a photo of what you want to sell to get started — or reply with marketplaces (like Depop, Mercari, Vinted, The RealReal) to connect or auto-create accounts.";
     await logSms({ userId: contact.user_id, phone: contact.phone, direction: "outbound", body: reply });
     return { immediateReply: reply };
   }
@@ -1578,9 +1643,9 @@ async function completeOnboardingSelection(contact: ContactRow, picked: Channel[
   const magicUrl = await mintFirstPartyLink(contact, connectPath);
 
   if (magicUrl) {
-    return `Got it — ${names}. Tap once to save those logins in your encrypted Vault and I'll sign in for you (one time, then you're set):\n${magicUrl}\n\nAfter that, just text me a photo of anything you want to sell.`;
+    return `Got it — ${names}. Reply "yes" if you want me to create new accounts for you automatically with dedicated Flock emails, or tap once to connect accounts you already have:\n${magicUrl}\n\nYou can also text me a photo of anything you want to sell right away.`;
   }
-  return `Got it — ${names}. Save those logins once in your encrypted Vault at ${siteUrl}${connectPath} (or text CONNECT MY ACCOUNTS for your own private browser), then text a photo whenever you're ready.`;
+  return `Got it — ${names}. Reply "yes" to have me create new accounts for you automatically, or connect existing logins at ${siteUrl}${connectPath} — then text a photo whenever you're ready.`;
 }
 
 async function handleVaultSetup(contact: ContactRow): Promise<string> {
@@ -3092,7 +3157,69 @@ async function runAgentTurn(
         return {
           ok: true,
           identityUrl: link ?? `${siteUrl}/identity`,
-          note: "1-click link to Seller Identities to provision separate per-marketplace emails and start 1-click assisted account creation.",
+          note: "1-click link to Seller Identities to view or manage per-marketplace emails and inbox.",
+        };
+      },
+
+      createMarketplaceAccounts: async (opts) => {
+        const targetChannels =
+          opts.channels && opts.channels.length > 0
+            ? opts.channels
+            : preferredChannels.length > 0
+              ? preferredChannels
+              : DEFAULT_AUTO_ONBOARD_CHANNELS;
+
+        const outcome = await autoCreateMarketplaceAccountsForUser({
+          userId: contact.user_id,
+          channels: targetChannels,
+          handleHint: opts.handleHint ?? null,
+          displayNameHint: contact.display_name,
+          source: "sms_agent_yes",
+        });
+
+        if (!outcome.ok) {
+          return { ok: false, error: outcome.error };
+        }
+
+        const smsChannels = targetChannels.filter((c) => !isConsignment(c));
+        await admin
+          .from("sms_contacts")
+          .update({
+            ...(smsChannels.length > 0 ? { default_channels: smsChannels } : {}),
+            onboarding_stage: "done",
+          })
+          .eq("id", contact.id);
+
+        let spinningUpNode = false;
+        if (!outcome.hasReadyNode && !contact.use_house_node) {
+          spinningUpNode = true;
+          void provisionPersonalNodeForSms(contact);
+        }
+
+        const identityUrl = await mintFirstPartyLink(contact, "/identity");
+        const launchUrl = outcome.hasReadyNode
+          ? await mintFirstPartyLink(contact, "/api/nodes/launch")
+          : null;
+
+        return {
+          ok: true,
+          handle: outcome.handle,
+          aliasDomain: outcome.aliasDomain,
+          queuedMarketplaces: outcome.queued.map((q) => ({
+            channel: CHANNEL_LABEL[q.channel],
+            aliasEmail: q.aliasEmail,
+          })),
+          alreadyConnected: formatMarketplaceNames(outcome.alreadyConnected),
+          failed: outcome.failed.map((f) => ({
+            channel: CHANNEL_LABEL[f.channel],
+            error: f.error,
+          })),
+          hasReadyNode: outcome.hasReadyNode,
+          spinningUpNode,
+          identityUrl: identityUrl ?? `${siteUrl}/identity`,
+          launchUrl,
+          nextStep:
+            "Invite the seller to text a photo of an item right now so their draft is ready and auto-publishes once accounts finish; note that Flock will pause and ping them if any marketplace asks for a CAPTCHA or phone code.",
         };
       },
 

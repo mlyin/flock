@@ -36,10 +36,11 @@ describe("sms-agent conversation builder & tools", () => {
     expect(steps[2].type).toBe("user_input");
   });
 
-  it("embeds anti-command instructions and live seller context cleanly", () => {
+  it("embeds anti-command instructions, 1-word 'yes' account creation, and live seller context cleanly", () => {
     const prompt = buildSmsAgentSystemInstruction(EMPTY_STATE);
     expect(prompt).toContain("NEVER list commands");
     expect(prompt).toContain("NEVER ask for or accept a password in chat");
+    expect(prompt).toContain("create_marketplace_accounts");
     expect(prompt).toContain('"onboardingDone":false');
   });
 
@@ -48,6 +49,7 @@ describe("sms-agent conversation builder & tools", () => {
     expect(names).toEqual(
       expect.arrayContaining([
         "save_marketplaces",
+        "create_marketplace_accounts",
         "get_vault_link",
         "get_web_closet_link",
         "submit_verification_code",
