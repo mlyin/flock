@@ -48,7 +48,13 @@ export default {
     }
 
     if (forwardTo) {
-      await message.forward(forwardTo);
+      try {
+        await message.forward(forwardTo);
+      } catch (err) {
+        // Forwarding requires a verified destination address in Cloudflare Email Routing;
+        // never fail the inbound webhook delivery if forwarding isn't verified yet.
+        console.warn("[flock-email-worker] forward skipped:", err);
+      }
     }
   },
 };
