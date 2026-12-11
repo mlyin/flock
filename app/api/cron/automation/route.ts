@@ -15,7 +15,31 @@ import {
   type AutomationRunStatus,
 } from "@/lib/automation";
 import { CHANNEL_LABEL, isConsignment, type Channel } from "@/lib/fees";
+import { notify } from "@/lib/push";
+import {
+  DEFAULT_APP_URL,
+  HOUR_MS,
+  REAUTH_ALERT_COOLDOWN_HOURS,
+  SESSION_CHECK_COOLDOWN_HOURS,
+  STALE_DELIST_THRESHOLD_HOURS,
+  assessVaultSessions,
+  buildReauthAlert,
+  buildStaleDelistReminder,
+  filterReauthAlerts,
+  findLastReauthAlertAt,
+  findStaleDelistGroups,
+  hasSentStaleDelistAlertToday,
+  pickChannelsDueForSessionCheck,
+  shouldNotifyReauth,
+  utcDateKey,
+  type OpenDelistTaskRow,
+  type OutboundAlertLog,
+  type RecentSignInTaskRow,
+  type VaultSessionRow,
+} from "@/lib/session-health";
 import { supabaseAdmin } from "@/lib/supabase/server";
+import { sendSms } from "@/lib/twilio";
+import type { VaultSessionStatus } from "@/lib/vault";
 
 export const dynamic = "force-dynamic";
 
@@ -68,6 +92,23 @@ function unwrapItem(row: LiveListingRow) {
   return Array.isArray(row.items) ? row.items[0] ?? null : row.items;
 }
 
+type RawDelistTaskRow = {
+  id: string;
+  user_id: string;
+  item_id: string;
+  listing_id: string;
+  channel: Channel;
+  sold_on: Channel;
+  created_at: string;
+  items: { title: string | null } | Array<{ title: string | null }> | null;
+  listings: { url: string | null } | Array<{ url: string | null }> | null;
+};
+
+function unwrapSingle<T>(value: T | T[] | null | undefined): T | null {
+  if (!value) return null;
+  return Array.isArray(value) ? value[0] ?? null : value;
+}
+
 function toNum(v: number | string | null | undefined): number | null {
   if (v == null) return null;
   const n = Number(v);
@@ -104,36 +145,7 @@ async function runScheduledAutomation(request: NextRequest) {
   }
 
   const candidates = (ruleRows ?? []) as Array<AutomationRulesRow & { user_id: string }>;
-  if (candidates.length === 0) {
-    return NextResponse.json(
-      {
-        ok: true,
-        usersProcessed: 0,
-        totals: {
-          refreshesQueued: 0,
-          sharesQueued: 0,
-          offersQueued: 0,
-          priceDropsApplied: 0,
-          skipped: 0,
-        },
-        ranAt: nowIso,
-      },
-      { headers: { "cache-control": "no-store" } }
-    );
-  }
-
-  // Only queue unattended browser work for sellers who have a ready cloud browser node.
-  const userIds = candidates.map((r) => r.user_id);
-  const { data: readyNodes } = await admin
-    .from("nodes")
-    .select("user_id, token_id")
-    .in("user_id", userIds)
-    .eq("status", "ready")
-    .not("token_id", "is", null);
-
-  const readyUserIds = new Set(
-    ((readyNodes ?? []) as Array<{ user_id: string }>).map((n) => n.user_id)
-  );
+  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? DEFAULT_APP_URL).replace(/\/+$/, "");
 
   const totals = {
     refreshesQueued: 0,
@@ -141,10 +153,27 @@ async function runScheduledAutomation(request: NextRequest) {
     offersQueued: 0,
     priceDropsApplied: 0,
     skipped: 0,
+    sessionChecksQueued: 0,
+    reauthAlertsSent: 0,
+    staleDelistRemindersSent: 0,
   };
   let usersProcessed = 0;
 
-  for (const row of candidates) {
+  if (candidates.length > 0) {
+    // Only queue unattended browser work for sellers who have a ready cloud browser node.
+    const userIds = candidates.map((r) => r.user_id);
+    const { data: readyNodes } = await admin
+      .from("nodes")
+      .select("user_id, token_id")
+      .in("user_id", userIds)
+      .eq("status", "ready")
+      .not("token_id", "is", null);
+
+    const readyUserIds = new Set(
+      ((readyNodes ?? []) as Array<{ user_id: string }>).map((n) => n.user_id)
+    );
+
+    for (const row of candidates) {
     const userId = row.user_id;
     if (!readyUserIds.has(userId)) continue;
     usersProcessed++;
@@ -501,6 +530,324 @@ async function runScheduledAutomation(request: NextRequest) {
       .from("automation_rules")
       .update({ last_run_at: nowIso, updated_at: nowIso })
       .eq("user_id", userId);
+    }
+  }
+
+  // Pass A — Proactive Session Health & 1-Tap Re-auth Alerts.
+  // Scoped to sellers with a ready cloud browser node; never selects Vault
+  // secret columns (`password_enc` / `totp_secret_enc`).
+  try {
+    const { data: sessionReadyNodes, error: nodesErr } = await admin
+      .from("nodes")
+      .select("user_id, token_id")
+      .eq("status", "ready")
+      .not("token_id", "is", null);
+
+    const readySessionUserIds = nodesErr
+      ? []
+      : [
+          ...new Set(
+            ((sessionReadyNodes ?? []) as Array<{ user_id: string }>)
+              .map((n) => n.user_id)
+              .filter(Boolean)
+          ),
+        ];
+
+    if (readySessionUserIds.length > 0) {
+      const cutoff24hIso = new Date(
+        nowMs - SESSION_CHECK_COOLDOWN_HOURS * HOUR_MS
+      ).toISOString();
+      const cutoff12hIso = new Date(
+        nowMs - REAUTH_ALERT_COOLDOWN_HOURS * HOUR_MS
+      ).toISOString();
+
+      const [credsRes, signInTasksRes, contactsRes, recentSmsRes] = await Promise.all([
+        admin
+          .from("vault_credentials")
+          .select("user_id, channel, session_status, last_login_at, last_error, updated_at")
+          .in("user_id", readySessionUserIds),
+        admin
+          .from("node_tasks")
+          .select("user_id, channel, status, requested_at, finished_at, payload")
+          .in("user_id", readySessionUserIds)
+          .eq("kind", "sign_in")
+          .or(
+            `status.in.(queued,running),requested_at.gte.${cutoff24hIso},finished_at.gte.${cutoff24hIso}`
+          ),
+        admin
+          .from("sms_contacts")
+          .select("user_id, phone, last_inbound_at")
+          .in("user_id", readySessionUserIds)
+          .order("last_inbound_at", { ascending: false }),
+        admin
+          .from("sms_messages")
+          .select("user_id, body, created_at")
+          .in("user_id", readySessionUserIds)
+          .eq("direction", "outbound")
+          .gte("created_at", cutoff12hIso)
+          .order("created_at", { ascending: false }),
+      ]);
+
+      const credsByUser = new Map<string, VaultSessionRow[]>();
+      for (const row of (credsRes.data ?? []) as Array<{
+        user_id: string;
+        channel: Channel;
+        session_status: VaultSessionStatus;
+        last_login_at: string | null;
+        last_error: string | null;
+        updated_at: string;
+      }>) {
+        const list = credsByUser.get(row.user_id) ?? [];
+        list.push({
+          channel: row.channel,
+          session_status: row.session_status,
+          last_login_at: row.last_login_at,
+          last_error: row.last_error,
+          updated_at: row.updated_at,
+        });
+        credsByUser.set(row.user_id, list);
+      }
+
+      const tasksByUser = new Map<string, RecentSignInTaskRow[]>();
+      for (const row of (signInTasksRes.data ?? []) as Array<
+        RecentSignInTaskRow & { user_id: string }
+      >) {
+        const list = tasksByUser.get(row.user_id) ?? [];
+        list.push(row);
+        tasksByUser.set(row.user_id, list);
+      }
+
+      const phoneByUser = new Map<string, string>();
+      for (const row of (contactsRes.data ?? []) as Array<{
+        user_id: string;
+        phone: string | null;
+      }>) {
+        if (row.phone && !phoneByUser.has(row.user_id)) {
+          phoneByUser.set(row.user_id, row.phone);
+        }
+      }
+
+      const outboundLogsByUser = new Map<string, OutboundAlertLog[]>();
+      for (const row of (recentSmsRes.data ?? []) as Array<
+        OutboundAlertLog & { user_id: string }
+      >) {
+        const list = outboundLogsByUser.get(row.user_id) ?? [];
+        list.push({ body: row.body, created_at: row.created_at });
+        outboundLogsByUser.set(row.user_id, list);
+      }
+
+      const canQueueSessionChecks = !credsRes.error && !signInTasksRes.error;
+      const canSendReauthAlerts = !credsRes.error && !recentSmsRes.error;
+
+      for (const userId of readySessionUserIds) {
+        const userCreds = credsByUser.get(userId) ?? [];
+        if (userCreds.length === 0) continue;
+
+        const assessed = assessVaultSessions(userCreds, now);
+
+        // 1. Queue throttled proactive `verify_session` checks for stale connected channels.
+        if (canQueueSessionChecks) {
+          const channelsToCheck = pickChannelsDueForSessionCheck({
+            sessions: assessed,
+            recentSignInTasks: tasksByUser.get(userId) ?? [],
+            now,
+          });
+
+          for (const channel of channelsToCheck) {
+            const { error: insErr } = await admin.from("node_tasks").insert({
+              user_id: userId,
+              kind: "sign_in",
+              channel,
+              payload: {
+                mode: "verify_session",
+                source: "session_health_cron",
+              },
+              status: "queued",
+            });
+            // Safely ignore unique-index collisions (`node_tasks_one_open_signin_per_channel`).
+            if (!insErr) {
+              totals.sessionChecksQueued++;
+            }
+          }
+        }
+
+        // 2. Send 1-tap re-auth alerts for broken/stuck channels outside the 12h cooldown.
+        if (!canSendReauthAlerts) continue;
+        const reauthAlerts = filterReauthAlerts(assessed);
+        const userLogs = outboundLogsByUser.get(userId) ?? [];
+        const userPhone = phoneByUser.get(userId) ?? null;
+
+        for (const sessionAlert of reauthAlerts) {
+          const lastAlertedAt = findLastReauthAlertAt(userLogs, sessionAlert.channel);
+          if (!shouldNotifyReauth(lastAlertedAt, now)) continue;
+
+          const alert = buildReauthAlert(sessionAlert, {
+            hasReadyNode: true,
+            appUrl: siteUrl,
+          });
+
+          let deliveredAny = false;
+          try {
+            const pushDelivered = await notify(userId, alert.push);
+            if (pushDelivered > 0) deliveredAny = true;
+          } catch {
+            // Best-effort Web Push; never abort SMS or remaining channels.
+          }
+
+          if (userPhone) {
+            try {
+              const smsRes = await sendSms(userPhone, alert.smsBody);
+              if (smsRes.ok) {
+                deliveredAny = true;
+                userLogs.push({ body: alert.smsBody, created_at: nowIso });
+                try {
+                  await admin.from("sms_messages").insert({
+                    user_id: userId,
+                    phone: userPhone,
+                    direction: "outbound",
+                    twilio_sid: smsRes.sid || null,
+                    body: alert.smsBody,
+                    media_urls: [],
+                  });
+                } catch {
+                  // Best-effort cooldown audit log.
+                }
+              }
+            } catch {
+              // Best-effort SMS; never abort the cron tick.
+            }
+          }
+
+          if (deliveredAny) {
+            totals.reauthAlertsSent++;
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("[flock/cron/automation] session health pass warning:", err);
+  }
+
+  // Pass B — Stale Delist Queue Reminders (>= 6 hours open).
+  try {
+    const delistCutoffIso = new Date(
+      nowMs - STALE_DELIST_THRESHOLD_HOURS * HOUR_MS
+    ).toISOString();
+
+    const { data: rawDelistRows, error: delistErr } = await admin
+      .from("delist_tasks")
+      .select(
+        "id, user_id, item_id, listing_id, channel, sold_on, created_at, items ( title ), listings ( url )"
+      )
+      .eq("state", "open")
+      .lte("created_at", delistCutoffIso)
+      .order("created_at", { ascending: true });
+
+    if (!delistErr && rawDelistRows && rawDelistRows.length > 0) {
+      const delistByUser = new Map<string, OpenDelistTaskRow[]>();
+      for (const raw of rawDelistRows as unknown as RawDelistTaskRow[]) {
+        if (!raw.user_id) continue;
+        const item = unwrapSingle(raw.items);
+        const listing = unwrapSingle(raw.listings);
+        const list = delistByUser.get(raw.user_id) ?? [];
+        list.push({
+          id: raw.id,
+          item_id: raw.item_id,
+          listing_id: raw.listing_id,
+          channel: raw.channel,
+          created_at: raw.created_at,
+          item_title: item?.title ?? null,
+          sold_on: raw.sold_on,
+          url: listing?.url ?? null,
+        });
+        delistByUser.set(raw.user_id, list);
+      }
+
+      const delistUserIds = [...delistByUser.keys()];
+      if (delistUserIds.length > 0) {
+        const utcDayStartIso = `${utcDateKey(now)}T00:00:00.000Z`;
+        const [delistContactsRes, todaySmsRes] = await Promise.all([
+          admin
+            .from("sms_contacts")
+            .select("user_id, phone, last_inbound_at")
+            .in("user_id", delistUserIds)
+            .order("last_inbound_at", { ascending: false }),
+          admin
+            .from("sms_messages")
+            .select("user_id, body, created_at")
+            .in("user_id", delistUserIds)
+            .eq("direction", "outbound")
+            .gte("created_at", utcDayStartIso),
+        ]);
+
+        const phoneByUser = new Map<string, string>();
+        for (const row of (delistContactsRes.data ?? []) as Array<{
+          user_id: string;
+          phone: string | null;
+        }>) {
+          if (row.phone && !phoneByUser.has(row.user_id)) {
+            phoneByUser.set(row.user_id, row.phone);
+          }
+        }
+
+        const todayLogsByUser = new Map<string, OutboundAlertLog[]>();
+        for (const row of (todaySmsRes.data ?? []) as Array<
+          OutboundAlertLog & { user_id: string }
+        >) {
+          const list = todayLogsByUser.get(row.user_id) ?? [];
+          list.push({ body: row.body, created_at: row.created_at });
+          todayLogsByUser.set(row.user_id, list);
+        }
+
+        for (const [userId, rows] of delistByUser) {
+          const groups = findStaleDelistGroups(rows, now, STALE_DELIST_THRESHOLD_HOURS);
+          const reminder = buildStaleDelistReminder(groups, now, { appUrl: siteUrl });
+          if (!reminder) continue;
+
+          let deliveredAny = false;
+          try {
+            const pushDelivered = await notify(userId, reminder.push);
+            if (pushDelivered > 0) deliveredAny = true;
+          } catch {
+            // Best-effort Web Push.
+          }
+
+          const userPhone = phoneByUser.get(userId) ?? null;
+          const alreadySentSms =
+            Boolean(todaySmsRes.error) ||
+            hasSentStaleDelistAlertToday(todayLogsByUser.get(userId) ?? [], now);
+
+          if (userPhone && !alreadySentSms) {
+            try {
+              const smsRes = await sendSms(userPhone, reminder.smsBody);
+              if (smsRes.ok) {
+                deliveredAny = true;
+                try {
+                  await admin.from("sms_messages").insert({
+                    user_id: userId,
+                    phone: userPhone,
+                    direction: "outbound",
+                    twilio_sid: smsRes.sid || null,
+                    body: reminder.smsBody,
+                    media_urls: [],
+                  });
+                } catch {
+                  // Best-effort daily dedup audit log.
+                }
+              }
+            } catch {
+              // Best-effort SMS.
+            }
+          }
+
+          if (deliveredAny) {
+            totals.staleDelistRemindersSent++;
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("[flock/cron/automation] stale delist pass warning:", err);
   }
 
   return NextResponse.json(

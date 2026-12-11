@@ -65,6 +65,7 @@ type StudioOutcome = {
   queued: number;
   skipped: number;
   photoCount: number;
+  compsQueued?: number;
   queueError?: string;
 };
 
@@ -368,6 +369,8 @@ export default function Uploader({
       setLocalShots((prev) => prev.filter((s) => !s.photoId || !ids.includes(s.photoId)));
       router.refresh();
 
+      const analyzedComps = analyzed.compsQueued ?? 0;
+
       if (!listed.ok) {
         setStudioSuccess({
           itemId: analyzed.itemId,
@@ -375,6 +378,7 @@ export default function Uploader({
           queued: 0,
           skipped: 0,
           photoCount: ids.length,
+          compsQueued: analyzedComps,
           queueError: listed.error,
         });
         return;
@@ -386,6 +390,7 @@ export default function Uploader({
         queued: listed.queued,
         skipped: listed.skipped,
         photoCount: ids.length,
+        compsQueued: analyzedComps + (listed.compsQueued ?? 0),
         queueError: listed.queueError,
       });
     });
@@ -645,6 +650,12 @@ export default function Uploader({
                         ? `Created from ${studioSuccess.photoCount} photo${studioSuccess.photoCount === 1 ? "" : "s"}. Your cloud browser is filling your listings automatically.`
                         : `Created from ${studioSuccess.photoCount} photo${studioSuccess.photoCount === 1 ? "" : "s"} with channel-tailored titles, descriptions, and pricing.`}
                   </p>
+                  {(studioSuccess.compsQueued ?? 0) > 0 && (
+                    <p style={{ marginTop: 4, color: "var(--st-sage)", fontWeight: 500 }}>
+                      Fetching live eBay sold comps in the background — completed sales will appear
+                      on the garment page shortly.
+                    </p>
+                  )}
                 </div>
               </div>
               <div className="studio-result-actions">

@@ -1,5 +1,6 @@
 import ImportClient from "@/components/ImportClient";
 import { getExternalListings } from "@/app/actions";
+import { getClosetImportState } from "@/app/import-actions";
 
 export const dynamic = "force-dynamic";
 
@@ -10,19 +11,27 @@ export const dynamic = "force-dynamic";
  * bounce off cross-listers on day one.
  */
 export default async function ImportPage() {
-  const listings = await getExternalListings();
+  const [listings, importState] = await Promise.all([
+    getExternalListings(),
+    getClosetImportState(),
+  ]);
 
   return (
     <>
       <div className="pagehead">
         <h1>Bring your closet in</h1>
         <p>
-          Read what you already have live on Depop and turn it into Flock garments, with the
-          listing URLs already attached — so sale detection works from the first sync.
+          Import what you already have live across Depop, eBay, Poshmark, Mercari, Vinted, and
+          Grailed — with listing URLs attached so sale detection and cross-listing work from day
+          one.
         </p>
       </div>
 
-      <ImportClient listings={listings} depopUsername="" />
+      <ImportClient
+        listings={listings}
+        importState={importState}
+        depopUsername=""
+      />
     </>
   );
 }

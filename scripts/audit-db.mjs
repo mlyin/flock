@@ -11,10 +11,10 @@
  * grant.
  *
  * So every check below actually performs the operation, as the `authenticated`
- * role, with a forged `request.jwt.claims` — exactly the context PostgREST
- * builds for a request carrying the publishable key and a session. Everything
- * runs inside a transaction that is always rolled back, so the audit never
- * changes a row.
+ * or `anon` role, with a forged `request.jwt.claims` — exactly the context
+ * PostgREST builds for a request carrying the publishable key (with or without
+ * a session). Everything runs inside a transaction that is always rolled back,
+ * so the audit never changes a row.
  *
  * Exit 1 on any violation, so CI or an agent can run it unattended.
  */
@@ -50,7 +50,8 @@ const violations = [];
 const notes = [];
 
 /**
- * Run one statement as a signed-in seller and report what happened.
+ * Run one statement as a specific PostgREST role (`authenticated` or `anon`)
+ * and report what happened.
  *
  * Always rolled back. Three outcomes, not two, because conflating them is a
  * bug I wrote into the first version of this script: a read that returns
@@ -66,11 +67,13 @@ const notes = [];
  * since a table nobody has written to yet cannot return rows — but it says so,
  * because a check that cannot fail is not evidence.
  */
-async function asSeller(userId, description, expect, sql, params = []) {
+async function asRole(role, claims, description, expect, sql, params = []) {
   await client.query("begin");
-  await client.query("set local role authenticated");
+  await client.query(
+    role === "anon" ? "set local role anon" : "set local role authenticated"
+  );
   await client.query("select set_config('request.jwt.claims', $1, true)", [
-    JSON.stringify({ sub: userId, role: "authenticated" }),
+    JSON.stringify(claims),
   ]);
 
   let outcome;
@@ -97,6 +100,21 @@ async function asSeller(userId, description, expect, sql, params = []) {
   if (!ok) violations.push(`${description}: expected ${expect}, got ${outcome}`);
 }
 
+function asSeller(userId, description, expect, sql, params = []) {
+  return asRole(
+    "authenticated",
+    { sub: userId, role: "authenticated" },
+    description,
+    expect,
+    sql,
+    params
+  );
+}
+
+function asAnon(description, expect, sql, params = []) {
+  return asRole("anon", { role: "anon" }, description, expect, sql, params);
+}
+
 const { rows: profiles } = await client.query("select id from public.profiles limit 1");
 if (profiles.length === 0) {
   console.error("No profile rows — sign in once so there is a seller to impersonate.");
@@ -116,6 +134,29 @@ await asSeller(seller, "seller can still edit their display name", "permitted",
   "update public.profiles set display_name = display_name where id = $1 returning 1", [seller]);
 await asSeller(seller, "seller can still read their own plan", "permitted",
   "select plan from public.profiles where id = $1", [seller]);
+await asAnon("anon cannot read profiles", "denied",
+  "select id from public.profiles limit 1");
+
+// 0042: onboarding columns on profiles are seller-editable while billing
+// columns (`plan`, `beta`, `stripe_customer_id`) stay strictly denied.
+const { rows: onboardingCols } = await client.query(`
+  select count(*)::int as n
+  from information_schema.columns
+  where table_schema = 'public'
+    and table_name = 'profiles'
+    and column_name in ('preferred_channels', 'onboarded_at')
+`);
+if (onboardingCols[0].n < 2) {
+  notes.push("profiles onboarding columns not migrated yet — 0042 checks skipped");
+  console.log("  --   profiles onboarding columns not migrated yet; skipped");
+} else {
+  await asSeller(seller, "seller can update preferred_channels", "permitted",
+    "update public.profiles set preferred_channels = preferred_channels where id = $1 returning 1", [seller]);
+  await asSeller(seller, "seller can update onboarded_at", "permitted",
+    "update public.profiles set onboarded_at = coalesce(onboarded_at, now()) where id = $1 returning 1", [seller]);
+  await asSeller(seller, "onboarding update still denies billing plan", "denied",
+    "update public.profiles set preferred_channels = preferred_channels, plan = 'mutton' where id = $1 returning 1", [seller]);
+}
 
 console.log("\nCredentials are not readable from a session");
 await asSeller(seller, "marketplace refresh_token unreadable", "denied",
@@ -130,19 +171,64 @@ await asSeller(seller, "paired device metadata readable", "permitted",
   "select id, label from public.extension_tokens limit 1");
 
 const { rows: vaultTable } = await client.query(
-  "select to_regclass('public.vault_credentials') as vault"
+  "select to_regclass('public.vault_credentials') is not null as vault"
 );
-if (vaultTable[0].vault) {
+if (!vaultTable[0].vault) {
+  notes.push("vault_credentials not migrated yet — 0041/0044 checks skipped");
+  console.log("  --   vault_credentials not migrated yet; skipped");
+} else {
   await asSeller(seller, "vault password_enc unreadable", "denied",
     "select password_enc from public.vault_credentials limit 1");
   await asSeller(seller, "vault totp_secret_enc unreadable", "denied",
     "select totp_secret_enc from public.vault_credentials limit 1");
   await asSeller(seller, "vault direct insert denied", "denied",
     "insert into public.vault_credentials (user_id, channel, login_identifier, password_enc) values ($1, 'depop', 'x', 'y')", [seller]);
+  await asSeller(seller, "vault direct update denied", "denied",
+    "update public.vault_credentials set session_status = 'connected' where user_id = $1 returning 1", [seller]);
+  await asAnon("vault credentials unreadable by anon", "denied",
+    "select id from public.vault_credentials limit 1");
   await asSeller(seller, "vault metadata readable", "permitted",
     "select id, channel, login_identifier, session_status from public.vault_credentials where user_id = $1 limit 1", [seller]);
-  await asSeller(seller, "seller can save preferred marketplaces", "permitted",
-    "update public.profiles set preferred_channels = preferred_channels where id = $1 returning 1", [seller]);
+
+  // 0044: browser SSO auth_method is readable on own row while secrets and writes stay denied.
+  const { rows: vaultAuthMethod } = await client.query(`
+    select 1
+    from information_schema.columns
+    where table_schema = 'public'
+      and table_name = 'vault_credentials'
+      and column_name = 'auth_method'
+  `);
+  if (vaultAuthMethod.length === 0) {
+    notes.push("vault_credentials.auth_method not migrated yet — 0044 checks skipped");
+    console.log("  --   vault_credentials.auth_method not migrated yet; skipped");
+  } else {
+    await asSeller(seller, "vault auth_method readable by owner", "permitted",
+      "select id, auth_method from public.vault_credentials where user_id = $1 limit 1", [seller]);
+    await asSeller(seller, "vault auth_method update denied", "denied",
+      "update public.vault_credentials set auth_method = 'browser_session' where user_id = $1 returning 1", [seller]);
+  }
+}
+
+console.log("\nPhone auth codes are strictly server-only");
+// 0043: one-time 6-digit SMS/iMessage login code hashes must never be
+// readable or writable by either authenticated sessions or anon.
+const { rows: phoneAuthTable } = await client.query(
+  "select to_regclass('public.phone_auth_codes') is not null as phone_auth_codes"
+);
+if (!phoneAuthTable[0].phone_auth_codes) {
+  notes.push("phone_auth_codes not migrated yet — 0043 checks skipped");
+  console.log("  --   phone_auth_codes not migrated yet; skipped");
+} else {
+  await asSeller(seller, "phone_auth_codes unreadable by seller", "denied",
+    "select id, code_hash from public.phone_auth_codes limit 1");
+  await asSeller(seller, "phone_auth_codes insert denied to seller", "denied",
+    "insert into public.phone_auth_codes (phone, user_id, code_hash, expires_at) values ('+15550000000', $1, 'x', now() + interval '5 minutes')", [seller]);
+  await asSeller(seller, "phone_auth_codes delete denied to seller", "denied",
+    "delete from public.phone_auth_codes where user_id = $1 returning 1", [seller]);
+  await asAnon("phone_auth_codes unreadable by anon", "denied",
+    "select id from public.phone_auth_codes limit 1");
+  await asAnon("phone_auth_codes insert denied to anon", "denied",
+    "insert into public.phone_auth_codes (phone, user_id, code_hash, expires_at) values ('+15550000000', $1, 'x', now() + interval '5 minutes')", [seller]);
 }
 
 console.log("\nBrowser nodes: the session sees, asks, and nothing more");
@@ -193,6 +279,93 @@ if (!smsTables[0].contacts || !smsTables[0].tasks) {
     "select id from public.node_tasks where user_id = $1 limit 1", [seller]);
   await asSeller(seller, "seller reads their own sms contacts", "permitted",
     "select id from public.sms_contacts where user_id = $1 limit 1", [seller]);
+}
+
+console.log("\nSeller identities and managed alias inbox");
+// 0045: seller_identities and marketplace_aliases are owner-scoped with zero
+// anon access; alias_inbox_messages is written exclusively by service_role so
+// sessions cannot forge verification codes or sale alerts, and can only mark
+// read_at or delete their own messages.
+const { rows: identityTables } = await client.query(`
+  select to_regclass('public.seller_identities') is not null as identities,
+         to_regclass('public.marketplace_aliases') is not null as aliases,
+         to_regclass('public.alias_inbox_messages') is not null as inbox
+`);
+if (!identityTables[0].identities) {
+  notes.push("seller_identities not migrated yet — 0045 identity checks skipped");
+  console.log("  --   seller_identities not migrated yet; skipped");
+} else {
+  await asSeller(seller, "seller reads own seller_identities", "permitted",
+    "select user_id, handle from public.seller_identities where user_id = $1 limit 1", [seller]);
+  await asAnon("seller_identities unreadable by anon", "denied",
+    "select user_id from public.seller_identities limit 1");
+}
+
+if (!identityTables[0].aliases) {
+  notes.push("marketplace_aliases not migrated yet — 0045 alias checks skipped");
+  console.log("  --   marketplace_aliases not migrated yet; skipped");
+} else {
+  await asSeller(seller, "seller reads own marketplace_aliases", "permitted",
+    "select id, channel, alias_email from public.marketplace_aliases where user_id = $1 limit 1", [seller]);
+  await asAnon("marketplace_aliases unreadable by anon", "denied",
+    "select id from public.marketplace_aliases limit 1");
+}
+
+if (!identityTables[0].inbox) {
+  notes.push("alias_inbox_messages not migrated yet — 0045 inbox checks skipped");
+  console.log("  --   alias_inbox_messages not migrated yet; skipped");
+} else {
+  await asSeller(seller, "seller reads own alias_inbox_messages", "permitted",
+    "select id, subject, read_at from public.alias_inbox_messages where user_id = $1 limit 1", [seller]);
+  await asSeller(seller, "seller can update own alias inbox read_at", "permitted",
+    "update public.alias_inbox_messages set read_at = now() where user_id = $1 returning 1", [seller]);
+  await asSeller(seller, "seller can delete own alias inbox messages", "permitted",
+    "delete from public.alias_inbox_messages where user_id = $1 returning 1", [seller]);
+  await asSeller(seller, "seller cannot insert alias inbox messages", "denied",
+    "insert into public.alias_inbox_messages (user_id, channel, alias_email, from_address, subject) values ($1, 'depop', 'audit@mail.sellonflock.com', 'noreply@example.com', 'Code 123456') returning 1", [seller]);
+  await asSeller(seller, "seller cannot edit alias inbox subject", "denied",
+    "update public.alias_inbox_messages set subject = 'forged' where user_id = $1 returning 1", [seller]);
+  await asSeller(seller, "seller cannot edit alias extracted_code", "denied",
+    "update public.alias_inbox_messages set extracted_code = '999999' where user_id = $1 returning 1", [seller]);
+  await asAnon("alias_inbox_messages unreadable by anon", "denied",
+    "select id from public.alias_inbox_messages limit 1");
+  await asAnon("alias_inbox_messages insert denied to anon", "denied",
+    "insert into public.alias_inbox_messages (user_id, channel, alias_email, from_address, subject) values ($1, 'depop', 'audit@mail.sellonflock.com', 'noreply@example.com', 'forged')", [seller]);
+}
+
+console.log("\nListing automation rules and audit log");
+// 0046: sellers own and edit their own automation_rules, while
+// automation_runs is an append-only server-written audit feed.
+const { rows: automationTables } = await client.query(`
+  select to_regclass('public.automation_rules') is not null as rules,
+         to_regclass('public.automation_runs') is not null as runs
+`);
+if (!automationTables[0].rules) {
+  notes.push("automation_rules not migrated yet — 0046 rules checks skipped");
+  console.log("  --   automation_rules not migrated yet; skipped");
+} else {
+  await asSeller(seller, "seller reads own automation_rules", "permitted",
+    "select user_id, auto_delist_on_sale from public.automation_rules where user_id = $1 limit 1", [seller]);
+  await asSeller(seller, "seller updates own automation_rules", "permitted",
+    "update public.automation_rules set auto_refresh_enabled = auto_refresh_enabled where user_id = $1 returning 1", [seller]);
+  await asAnon("automation_rules unreadable by anon", "denied",
+    "select user_id from public.automation_rules limit 1");
+}
+
+if (!automationTables[0].runs) {
+  notes.push("automation_runs not migrated yet — 0046 runs checks skipped");
+  console.log("  --   automation_runs not migrated yet; skipped");
+} else {
+  await asSeller(seller, "seller reads own automation_runs", "permitted",
+    "select id, kind, status from public.automation_runs where user_id = $1 limit 1", [seller]);
+  await asSeller(seller, "seller cannot insert automation_runs", "denied",
+    "insert into public.automation_runs (user_id, kind, summary) values ($1, 'auto_delist', 'audit probe') returning 1", [seller]);
+  await asSeller(seller, "seller cannot update automation_runs", "denied",
+    "update public.automation_runs set status = 'done' where user_id = $1 returning 1", [seller]);
+  await asSeller(seller, "seller cannot delete automation_runs", "denied",
+    "delete from public.automation_runs where user_id = $1 returning 1", [seller]);
+  await asAnon("automation_runs unreadable by anon", "denied",
+    "select id from public.automation_runs limit 1");
 }
 
 console.log("\nOrdinary inventory still works");
@@ -262,6 +435,48 @@ if (others.length === 0) {
     const ok = crossJob !== "permitted";
     console.log(`  ${ok ? "ok  " : "FAIL"} ${"cannot queue a fill on another seller's listing".padEnd(46)} ${crossJob}`);
     if (!ok) violations.push("cannot queue a fill on another seller's listing: expected denied or filtered, got permitted");
+  }
+  if (vaultTable[0].vault) {
+    await asSeller(seller, "cannot read another seller's vault rows", "filtered",
+      "select id from public.vault_credentials where user_id = $1 limit 1", [other]);
+    await asSeller(seller, "cannot delete another seller's vault rows", "filtered",
+      "delete from public.vault_credentials where user_id = $1 returning 1", [other]);
+  }
+  if (smsTables[0].contacts) {
+    await asSeller(seller, "cannot read another seller's sms contacts", "filtered",
+      "select id from public.sms_contacts where user_id = $1 limit 1", [other]);
+    await asSeller(seller, "cannot update another seller's sms contacts", "filtered",
+      "update public.sms_contacts set display_name = display_name where user_id = $1 returning 1", [other]);
+  }
+  if (identityTables[0].identities) {
+    await asSeller(seller, "cannot read another seller's identity", "filtered",
+      "select user_id from public.seller_identities where user_id = $1 limit 1", [other]);
+    await asSeller(seller, "cannot update another seller's identity", "filtered",
+      "update public.seller_identities set display_name = display_name where user_id = $1 returning 1", [other]);
+  }
+  if (identityTables[0].aliases) {
+    await asSeller(seller, "cannot read another seller's aliases", "filtered",
+      "select id from public.marketplace_aliases where user_id = $1 limit 1", [other]);
+    await asSeller(seller, "cannot update another seller's aliases", "filtered",
+      "update public.marketplace_aliases set forward_enabled = forward_enabled where user_id = $1 returning 1", [other]);
+  }
+  if (identityTables[0].inbox) {
+    await asSeller(seller, "cannot read another seller's alias inbox", "filtered",
+      "select id from public.alias_inbox_messages where user_id = $1 limit 1", [other]);
+    await asSeller(seller, "cannot update another seller's alias inbox", "filtered",
+      "update public.alias_inbox_messages set read_at = now() where user_id = $1 returning 1", [other]);
+    await asSeller(seller, "cannot delete another seller's alias inbox", "filtered",
+      "delete from public.alias_inbox_messages where user_id = $1 returning 1", [other]);
+  }
+  if (automationTables[0].rules) {
+    await asSeller(seller, "cannot read another seller's automation rules", "filtered",
+      "select user_id from public.automation_rules where user_id = $1 limit 1", [other]);
+    await asSeller(seller, "cannot update another seller's automation rules", "filtered",
+      "update public.automation_rules set auto_refresh_enabled = auto_refresh_enabled where user_id = $1 returning 1", [other]);
+  }
+  if (automationTables[0].runs) {
+    await asSeller(seller, "cannot read another seller's automation runs", "filtered",
+      "select id from public.automation_runs where user_id = $1 limit 1", [other]);
   }
 }
 
@@ -340,15 +555,16 @@ const { rows: tables } = await client.query(`
   where n.nspname = 'public' and c.relkind = 'r'
   order by c.relname`);
 
+// No policy with RLS on means deny-all, which is safe but usually a mistake.
+// schema_migrations and phone_auth_codes are deliberate server-only cases.
+const DENY_ALL_TABLES = new Set(["schema_migrations", "phone_auth_codes"]);
 for (const table of tables) {
   if (!table.relrowsecurity) {
     console.log(`  FAIL ${table.relname} — RLS is OFF`);
     violations.push(`${table.relname}: row-level security is not enabled`);
     continue;
   }
-  // No policy with RLS on means deny-all, which is safe but usually a mistake.
-  // schema_migrations is the deliberate case: only migrations touch it.
-  if (Number(table.policies) === 0 && table.relname !== "schema_migrations") {
+  if (Number(table.policies) === 0 && !DENY_ALL_TABLES.has(table.relname)) {
     console.log(`  ??   ${table.relname} — RLS on, no policy (deny-all)`);
     notes.push(`${table.relname} has RLS on and no policy; nothing can read it through PostgREST`);
   }

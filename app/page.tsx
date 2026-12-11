@@ -26,6 +26,7 @@ import DelistQueue from "@/components/DelistQueue";
 import PriceDrift from "@/components/PriceDrift";
 import SaleQuestions from "@/components/SaleQuestions";
 import SyncHealth from "@/components/SyncHealth";
+import { assessVaultSessions, filterReauthAlerts } from "@/lib/session-health";
 import { getSaleCandidates } from "@/app/actions";
 import { getNode, openFillJobs } from "@/app/node-actions";
 import { getOnboardingPreferences, getVaultCredentials } from "@/app/vault-actions";
@@ -86,6 +87,19 @@ export default async function Inventory({
   const hasReadyNode = Boolean(node && node.status === "ready" && !node.tokenRevoked);
   const connectedVault = vaultCreds.filter((c) => c.sessionStatus === "connected").length;
   const needs2faVault = vaultCreds.filter((c) => c.sessionStatus === "needs_2fa").length;
+  // Derived strictly from non-secret vault_credentials metadata (never secret columns).
+  const sessionAlerts = filterReauthAlerts(
+    assessVaultSessions(
+      vaultCreds.map((c) => ({
+        channel: c.channel,
+        session_status: c.sessionStatus,
+        last_login_at: c.lastLoginAt,
+        last_error: c.lastError,
+        updated_at: c.updatedAt,
+      })),
+      new Date()
+    )
+  );
 
   if (all.length === 0) {
     return (
@@ -216,7 +230,11 @@ export default async function Inventory({
 
       {/* Above the queues: a queue you can't see because nothing is syncing is
           worse than an empty one. */}
-      <SyncHealth health={health} />
+      <SyncHealth
+        health={health}
+        sessionAlerts={sessionAlerts}
+        hasReadyNode={hasReadyNode}
+      />
       {/* What the node filled, what it left for a person, and what failed. */}
       <PendingFills jobs={fillJobs} node={node} />
       <SaleQuestions candidates={saleQuestions} />

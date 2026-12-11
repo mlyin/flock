@@ -18,7 +18,8 @@ import {
   projectedNet,
   type Channel,
 } from "./fees";
-import { compQuery, priceFromComps, trustworthy, type CompStats } from "./comps";
+import { priceFromComps, trustworthy, type CompStats } from "./comps";
+import { queueAutoCompsForItems } from "./auto-comps-server";
 import { judgeOffer, type Verdict } from "./negotiate";
 import { draftReply } from "./negotiate-reply";
 import { scoreOffer, type MessageRow } from "./offers";
@@ -114,6 +115,7 @@ type ItemRow = {
   floor_price: number | string | null;
   cost_basis: number | string | null;
   comps: CompStats | null;
+  comps_at?: string | null;
   sms_seller_phone: string | null;
   status: string;
 };
@@ -331,40 +333,13 @@ async function getItemById(userId: string, itemId: string): Promise<ItemRow | nu
   const { data } = await supabaseAdmin()
     .from("items")
     .select(
-      "id, user_id, sku, title, brand, category, size, sizes, style_code, fit, color, material, department, condition, flaws, measurements, notes, list_price, floor_price, cost_basis, comps, sms_seller_phone, status"
+      "id, user_id, sku, title, brand, category, size, sizes, style_code, fit, color, material, department, condition, flaws, measurements, notes, list_price, floor_price, cost_basis, comps, comps_at, sms_seller_phone, status"
     )
     .eq("id", itemId)
     .eq("user_id", userId)
     .maybeSingle();
 
   return (data as unknown as ItemRow | null) ?? null;
-}
-
-/** Queue a background eBay sold-comp lookup on the user's browser node. */
-async function queueCompsTask(userId: string, item: Pick<ItemRow, "id" | "brand" | "title" | "category" | "department" | "size" | "style_code">): Promise<boolean> {
-  const q = compQuery(item, { narrow: false });
-  if (!q) return false;
-
-  const admin = supabaseAdmin();
-  const { data: node } = await admin
-    .from("nodes")
-    .select("id")
-    .eq("user_id", userId)
-    .eq("status", "ready")
-    .maybeSingle();
-
-  if (!node) return false;
-
-  const { error } = await admin.from("node_tasks").insert({
-    user_id: userId,
-    node_id: node.id,
-    kind: "comps",
-    channel: "ebay",
-    item_id: item.id,
-    payload: { url: q.url, query: q.query },
-    status: "queued",
-  });
-  return !error;
 }
 
 /**
@@ -1359,16 +1334,25 @@ async function processMediaIntake(
       .single();
 
     // Queue an eBay sold-comp lookup on the browser node immediately so real
-    // sold prices arrive while the seller is reviewing the text.
-    const checkingComps = await queueCompsTask(contact.user_id, {
-      id: item.id as string,
-      brand: x.brand || null,
-      title: x.title || "Untitled item",
-      category: x.category || "Other",
-      department: x.department || null,
-      size: x.size || null,
-      style_code: x.style_code || null,
-    });
+    // sold prices arrive while the seller is reviewing the text. Unified through
+    // queueAutoCompsForItems for ready-node gating, dedupe, and query hygiene.
+    const compsResult = await queueAutoCompsForItems(
+      contact.user_id,
+      [
+        {
+          id: item.id as string,
+          brand: x.brand || null,
+          title: x.title || "Untitled item",
+          category: x.category || "Other",
+          department: x.department || null,
+          size: x.size || null,
+          style_code: x.style_code || null,
+          comps_at: null,
+        },
+      ],
+      { source: "sms_intake" }
+    );
+    const checkingComps = compsResult.queued > 0;
 
     // Non-nagging first-time setup nudge: only on the seller's first photo when
     // no marketplace logins have been saved in Vault yet.
@@ -1478,7 +1462,10 @@ async function processSellerDetails(
   // If brand just got clarified and we don't have comps yet, trigger comps now.
   let checkingComps = false;
   if (patch.brand && !refreshed.comps) {
-    checkingComps = await queueCompsTask(contact.user_id, refreshed);
+    const compsResult = await queueAutoCompsForItems(contact.user_id, [refreshed], {
+      source: "sms_update",
+    });
+    checkingComps = compsResult.queued > 0;
   }
 
   const reply = formatIntakeReply({
@@ -2789,8 +2776,10 @@ async function runAgentTurn(
           .eq("id", activeSession.id);
 
         const refreshed = (await getItemById(contact.user_id, item.id)) ?? item;
-        if (patch.brand && !refreshed.comps) {
-          await queueCompsTask(contact.user_id, refreshed);
+        if ((patch.brand || patch.title) && !refreshed.comps) {
+          await queueAutoCompsForItems(contact.user_id, [refreshed], {
+            source: "sms_update",
+          });
         }
 
         const net = summarizeNetForChannels(nextAsk, nextChannels);

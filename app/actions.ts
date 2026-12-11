@@ -16,23 +16,48 @@ import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
 import { canList, transition, type Custody } from "@/lib/custody";
 import { applyDefaults, parseDefaults } from "@/lib/defaults";
 import { priceFromComps, summarise, trustworthy, type CompStats } from "@/lib/comps";
+import { queueAutoCompsForItemIds } from "@/lib/auto-comps-server";
 
-export async function analyzePhotos(photoIds: string[]): Promise<IdentifyOutcome> {
+export type AnalyzePhotosOutcome =
+  | { ok: true; itemId: string; sku: string; questions: string[]; compsQueued?: number }
+  | { ok: false; error: string };
+
+export async function analyzePhotos(photoIds: string[]): Promise<AnalyzePhotosOutcome> {
   if (photoIds.length === 0) return { ok: false, error: "Select at least one photo." };
 
   const outcome = await identifyAndDraft(photoIds);
-  if (outcome.ok) {
-    // Draft every channel immediately. Waiting for a button meant a freshly
-    // identified garment landed on a page reading "no draft yet" eight times
-    // over, with nothing to press but one more button — when the answer was
-    // already sitting in the record we just wrote. This is the templated
-    // version, which is free and instant; Rewrite with AI is still there for
-    // copy worth paying for.
-    await createBasicListings(outcome.itemId);
-    revalidatePath("/add");
-    revalidatePath("/");
+  if (!outcome.ok) return outcome;
+
+  // Draft every channel immediately. Waiting for a button meant a freshly
+  // identified garment landed on a page reading "no draft yet" eight times
+  // over, with nothing to press but one more button — when the answer was
+  // already sitting in the record we just wrote. This is the templated
+  // version, which is free and instant; Rewrite with AI is still there for
+  // copy worth paying for.
+  await createBasicListings(outcome.itemId);
+
+  // Best-effort: kick off live eBay sold comps on the seller's ready cloud
+  // browser node right at intake so completed sales are waiting when they
+  // review pricing. Never fails intake if no node is ready or queuing errors.
+  let compsQueued = 0;
+  try {
+    const supabase = await supabaseServer();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (user) {
+      const comps = await queueAutoCompsForItemIds(user.id, [outcome.itemId], {
+        source: "web_add",
+      });
+      compsQueued = comps.queued;
+    }
+  } catch {
+    // Best-effort only.
   }
-  return outcome;
+
+  revalidatePath("/add");
+  revalidatePath("/");
+  return { ...outcome, compsQueued };
 }
 
 /** Records a photo the browser has already uploaded to storage. */
@@ -2034,6 +2059,7 @@ export type MergeAndListOutcome =
       queued: number;
       skipped: number;
       queueError?: string;
+      compsQueued?: number;
     }
   | { ok: false; error: string };
 
@@ -2198,6 +2224,10 @@ export async function mergeAndListItems(
     if (!q.ok && q.error) queueError = q.error;
   }
 
+  const comps = await queueAutoCompsForItemIds(user.id, [primary.id as string], {
+    source: "web_merge",
+  });
+
   revalidatePath("/");
   revalidatePath(`/items/${primary.id}`);
 
@@ -2212,6 +2242,7 @@ export async function mergeAndListItems(
     queued,
     skipped,
     queueError,
+    compsQueued: comps.queued,
   };
 }
 
@@ -2223,6 +2254,7 @@ export type CategorizeAndListOutcome =
       queued: number;
       skipped: number;
       queueError?: string;
+      compsQueued?: number;
     }
   | { ok: false; error: string };
 
@@ -2265,6 +2297,9 @@ export async function categorizeAndListItems(
   }
 
   const q = await queueFillsForItems(readyIds);
+  const comps = await queueAutoCompsForItemIds(user.id, readyIds, {
+    source: "web_categorize",
+  });
   revalidatePath("/");
 
   return {
@@ -2274,6 +2309,7 @@ export async function categorizeAndListItems(
     queued: q.queued,
     skipped: q.skipped,
     queueError: !q.ok ? q.error : undefined,
+    compsQueued: comps.queued,
   };
 }
 

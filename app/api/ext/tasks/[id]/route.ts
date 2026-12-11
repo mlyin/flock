@@ -1,7 +1,9 @@
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { CORS, json, unauthorized, verifyTokenDetailed } from "@/lib/exttoken";
 import { summarise } from "@/lib/comps";
-import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
+import { CHANNEL_LABEL, CHANNELS, type Channel } from "@/lib/fees";
+import { normalizeImportedListings, normalizeSyncedMessages } from "@/lib/closet-import";
+import { matchListingToItem } from "@/lib/reconcile";
 import { notifySmsCompsReady } from "@/lib/sms-server";
 import { sendSms } from "@/lib/twilio";
 
@@ -13,7 +15,8 @@ export function OPTIONS() {
 
 /**
  * Node reports completion of one non-fill task (`comps`, `reply`, `delist`,
- * `sync_inbox`). Scoped by hand to who.userId like every /api/ext route.
+ * `sync_inbox`, `import_closet`, `sign_in`, `create_account`, autopilot).
+ * Scoped by hand to who.userId like every /api/ext route.
  */
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   const who = await verifyTokenDetailed(request.headers.get("authorization"));
@@ -388,6 +391,211 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           .eq("id", runRow.id)
           .eq("user_id", who.userId);
       }
+    }
+
+    if (
+      task.kind === "import_closet" &&
+      nextStatus === "done" &&
+      task.channel &&
+      CHANNELS.includes(task.channel as Channel)
+    ) {
+      const ch = task.channel as Channel;
+      const normalized = normalizeImportedListings(body.result?.listings, ch);
+      const rows = normalized.map((l) => ({
+        user_id: who.userId,
+        channel: ch,
+        external_id: l.external_id,
+        url: l.url,
+        title: l.title,
+        price: l.price,
+        photo_url: l.photo_url,
+        status: l.status,
+        raw: l.raw,
+        last_seen_at: now,
+      }));
+
+      if (rows.length > 0) {
+        const { error: upsertErr } = await admin
+          .from("external_listings")
+          .upsert(rows, { onConflict: "user_id,channel,external_id" });
+
+        if (upsertErr) {
+          await admin.from("channel_syncs").upsert({
+            user_id: who.userId,
+            channel: ch,
+            last_sync_at: now,
+            found: 0,
+            error: upsertErr.message,
+          });
+          throw upsertErr;
+        }
+      }
+
+      // Conservative reconciliation against existing items/listings:
+      // only unambiguous matches, never resurrect sold listings, never write sales.
+      let matched = 0;
+      if (rows.length > 0) {
+        const { data: items } = await admin
+          .from("items")
+          .select("id, title, brand")
+          .eq("user_id", who.userId);
+
+        const matchable = (items ?? []) as Array<{
+          id: string;
+          title: string;
+          brand: string | null;
+        }>;
+
+        if (matchable.length > 0) {
+          for (const row of rows) {
+            let match = matchListingToItem(row.external_id, matchable);
+            if (!match.itemId && !/items match/.test(match.reason) && row.title) {
+              match = matchListingToItem(row.title, matchable);
+            }
+            if (!match.itemId) continue;
+
+            await admin
+              .from("external_listings")
+              .update({ item_id: match.itemId, matched_at: now })
+              .eq("user_id", who.userId)
+              .eq("channel", ch)
+              .eq("external_id", row.external_id);
+
+            matched += 1;
+
+            const { data: listing } = await admin
+              .from("listings")
+              .select("id, url, status")
+              .eq("user_id", who.userId)
+              .eq("item_id", match.itemId)
+              .eq("channel", ch)
+              .maybeSingle();
+
+            if (!listing) continue;
+
+            const patch: Record<string, unknown> = { last_synced_at: now };
+            if (!listing.url && row.url) patch.url = row.url;
+            if (row.price !== null && row.price > 0) {
+              patch.market_price = row.price;
+              patch.market_price_at = now;
+            }
+            if (row.status === "active" && listing.status === "draft") patch.status = "live";
+            if (row.status === "ended" && listing.status === "live") patch.status = "ended";
+
+            await admin
+              .from("listings")
+              .update(patch)
+              .eq("id", listing.id)
+              .eq("user_id", who.userId);
+
+            if (patch.status === "live") {
+              await admin
+                .from("items")
+                .update({ status: "listed" })
+                .eq("id", match.itemId)
+                .eq("user_id", who.userId)
+                .neq("status", "sold");
+            }
+          }
+        }
+      }
+
+      await admin
+        .from("node_tasks")
+        .update({
+          result: {
+            ...(body.result ?? {}),
+            imported: rows.length,
+            matched,
+          },
+        })
+        .eq("id", id)
+        .eq("user_id", who.userId);
+
+      await admin.from("channel_syncs").upsert({
+        user_id: who.userId,
+        channel: ch,
+        last_sync_at: now,
+        found: rows.length,
+        error: null,
+      });
+    }
+
+    if (
+      task.kind === "sync_inbox" &&
+      nextStatus === "done" &&
+      task.channel &&
+      CHANNELS.includes(task.channel as Channel)
+    ) {
+      const ch = task.channel as Channel;
+      const normalized = normalizeSyncedMessages(body.result?.messages, ch, now);
+
+      if (normalized.length > 0) {
+        const urls = [
+          ...new Set(normalized.map((m) => m.product_url).filter(Boolean) as string[]),
+        ];
+        const byUrl = new Map<string, { id: string; item_id: string }>();
+
+        if (urls.length > 0) {
+          const { data: matchedListings } = await admin
+            .from("listings")
+            .select("id, item_id, url")
+            .eq("user_id", who.userId)
+            .in("url", urls);
+
+          for (const row of matchedListings ?? []) {
+            if (row.url) {
+              byUrl.set(row.url as string, {
+                id: row.id as string,
+                item_id: row.item_id as string,
+              });
+            }
+          }
+        }
+
+        const msgRows = normalized.map((m) => {
+          const match = m.product_url ? byUrl.get(m.product_url) : undefined;
+          return {
+            user_id: who.userId,
+            channel: ch,
+            external_id: m.external_id,
+            thread_id: m.thread_id,
+            sender: m.sender ?? m.buyer_handle,
+            body: m.body,
+            kind: m.kind,
+            offer_amount: m.offer_amount,
+            received_at: m.received_at,
+            item_id: match?.item_id ?? null,
+            listing_id: match?.id ?? null,
+            product_url: m.product_url,
+            buyer_handle: m.buyer_handle ?? m.sender,
+            raw: m.raw,
+          };
+        });
+
+        const { error: msgErr } = await admin
+          .from("messages")
+          .upsert(msgRows, { onConflict: "user_id,channel,external_id", ignoreDuplicates: false });
+
+        if (msgErr) {
+          await admin.from("channel_syncs").upsert({
+            user_id: who.userId,
+            channel: ch,
+            last_sync_at: now,
+            found: 0,
+            error: msgErr.message,
+          });
+          throw msgErr;
+        }
+      }
+
+      await admin.from("channel_syncs").upsert({
+        user_id: who.userId,
+        channel: ch,
+        last_sync_at: now,
+        found: normalized.length,
+        error: null,
+      });
     }
   } catch (err) {
     console.warn("[flock/tasks] post-update hook failed:", err);

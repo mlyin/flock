@@ -121,6 +121,17 @@ const OFFERS_URL = {
   vestiaire: "https://us.vestiairecollective.com/my-account/my-items/",
 };
 
+const INBOX_URL = {
+  depop: "https://www.depop.com/messages/",
+  facebook: "https://www.facebook.com/messages/t/",
+  ebay: "https://www.ebay.com/mesg/list",
+  poshmark: "https://poshmark.com/news",
+  mercari: "https://www.mercari.com/mypage/messages/",
+  grailed: "https://www.grailed.com/users/messages",
+  vinted: "https://www.vinted.com/inbox",
+  vestiaire: "https://us.vestiairecollective.com/my-account/messages/",
+};
+
 // Domain lock: Vault blind-fill placeholders ONLY resolve when the active page
 // hostname matches the exact marketplace domain (blocks phishing exfiltration).
 const VAULT_ALLOWED_HOSTS = {
@@ -232,9 +243,25 @@ function parseTerminal(text) {
   if (blocked) return { kind: "blocked", reason: blocked[1].trim().slice(0, 300) };
   const review = s.match(/READY_FOR_REVIEW(?::\s*(.+))?/i);
   if (review) return { kind: "ready_for_review", summary: (review[1] || "Filled.").trim() };
-  const done = s.match(/DONE(?::\s*(.+))?/i);
+  const done = s.match(/DONE(?::\s*([\s\S]+))?/i);
   if (done) return { kind: "done", summary: (done[1] || "Completed.").trim() };
   return { kind: "continue" };
+}
+
+function parseJsonPayload(text, fallback) {
+  const raw = String(text || "").trim();
+  if (!raw) return fallback;
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : raw;
+  const start = candidate.indexOf("{");
+  const end = candidate.lastIndexOf("}");
+  if (start === -1 || end <= start) return fallback;
+  try {
+    const parsed = JSON.parse(candidate.slice(start, end + 1));
+    return parsed && typeof parsed === "object" ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 /** Download signed garment photos into a temporary directory for Playwright file-chooser upload. */
@@ -503,6 +530,7 @@ async function runPixelLoop(
         }
         return {
           signal: signal.kind === "continue" ? { kind: "ready_for_review", summary: texts.slice(0, 280) } : signal,
+          rawText: texts,
           trace,
           currentUrl: curUrl,
           photosAttached,
@@ -1269,6 +1297,149 @@ async function handleNodeTask(context, task) {
             ok: false,
             status: "needs_seller",
             error: signal.reason || signal.summary || `Could not send offer on ${task.channel}.`,
+          }),
+        });
+      }
+      return;
+    }
+
+    if (task.kind === "import_closet" && task.channel) {
+      const payloadUrl =
+        typeof task.payload?.url === "string" && /^https?:\/\//i.test(task.payload.url.trim())
+          ? task.payload.url.trim()
+          : "";
+      const startUrl = payloadUrl || CLOSET_URL[task.channel];
+      if (!startUrl) {
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: false,
+            status: "failed",
+            error: `Unknown active listings URL for ${task.channel}`,
+          }),
+        });
+        return;
+      }
+
+      const handle = typeof task.payload?.handle === "string" ? task.payload.handle.trim() : "";
+      const prompt = [
+        `Read the seller's active listings on ${task.channel} from this shop/selling page (${startUrl}).`,
+        handle ? `Seller handle: ${handle}` : null,
+        "STRICT READ-ONLY RULE: NEVER edit, delete, relist, bump, share, mark sold, change prices, or mutate any listing. Only view and scroll.",
+        "If redirected to home or a dashboard instead of active listings, navigate to your Profile / Closet / Active Listings view first.",
+        "Scroll down up to 5 times if needed to collect the seller's active listings (up to 50 listings).",
+        "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then navigate to the active listings page and read them.",
+        "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA, SMS/email 2FA, or missing Vault login blocks you, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
+        'Finish by replying strictly with: DONE: {"listings":[{"external_id":"optional-id","url":"https://...","title":"Exact listing title","price":45,"photo_url":"https://...","status":"active"}]}',
+        'Set any unknown field (such as url, external_id, or photo_url if not visibly displayed) to null — NEVER invent URLs, titles, or prices. If the shop has no active listings, reply strictly with: DONE: {"listings":[]}',
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const { signal, rawText, currentUrl } = await runPixelLoop(page, {
+        startUrl,
+        prompt,
+        channel: task.channel,
+        allowVaultSignIn: true,
+        maxSteps: Math.min(60, Math.max(MAX_STEPS, 40)),
+      });
+
+      if (signal.kind === "done") {
+        const parsed = parseJsonPayload(signal.summary || rawText, { listings: [] });
+        const listings = Array.isArray(parsed.listings) ? parsed.listings : [];
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: true,
+            status: "done",
+            result: { listings, url: currentUrl || startUrl },
+          }),
+        });
+      } else {
+        await page.bringToFront().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: false,
+            status: signal.kind === "blocked" ? "needs_seller" : "failed",
+            error:
+              signal.reason ||
+              signal.summary ||
+              `Could not read ${task.channel} active listings.`,
+          }),
+        });
+      }
+      return;
+    }
+
+    if (task.kind === "sync_inbox" && task.channel) {
+      const payloadUrl =
+        typeof task.payload?.url === "string" && /^https?:\/\//i.test(task.payload.url.trim())
+          ? task.payload.url.trim()
+          : "";
+      const startUrl = payloadUrl || INBOX_URL[task.channel];
+      if (!startUrl) {
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: false,
+            status: "failed",
+            error: `Unknown inbox URL for ${task.channel}`,
+          }),
+        });
+        return;
+      }
+
+      const prompt = [
+        `Read recent unread buyer messages and offers from the seller's inbox on ${task.channel} (${startUrl}).`,
+        "STRICT READ-ONLY RULE: NEVER type or send any reply, NEVER accept, decline, or counter any offer, and NEVER delete or archive any thread. Only view and scroll.",
+        "Open unread buyer threads or offers briefly only if needed to read the latest message text, buyer handle, item title, and offer amount.",
+        "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then read the inbox.",
+        "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA, SMS/email 2FA, or missing Vault login blocks you, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
+        'Finish by replying strictly with: DONE: {"messages":[{"external_id":"optional-id","thread_id":"optional-thread","buyer_handle":"buyer123","body":"Hi, would you take $40?","kind":"offer","offer_amount":40,"item_title":"Vintage Jacket","received_at":"2026-08-20T12:00:00Z"}]}',
+        'Use kind="offer" with numeric offer_amount for buyer price offers, or kind="message" with offer_amount=null for regular messages. Never invent messages; if there are no unread messages or offers, reply strictly with: DONE: {"messages":[]}',
+      ].join("\n");
+
+      const { signal, rawText, currentUrl } = await runPixelLoop(page, {
+        startUrl,
+        prompt,
+        channel: task.channel,
+        allowVaultSignIn: true,
+        maxSteps: Math.min(45, MAX_STEPS),
+      });
+
+      if (signal.kind === "done") {
+        const parsed = parseJsonPayload(signal.summary || rawText, { messages: [] });
+        const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: true,
+            status: "done",
+            result: { messages, url: currentUrl || startUrl },
+          }),
+        });
+      } else {
+        await page.bringToFront().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: false,
+            status: signal.kind === "blocked" ? "needs_seller" : "failed",
+            error:
+              signal.reason ||
+              signal.summary ||
+              `Could not read ${task.channel} inbox.`,
           }),
         });
       }
