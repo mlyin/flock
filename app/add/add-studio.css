@@ -1097,6 +1097,124 @@
   color: var(--st-ink);
 }
 
+/* ---------- Garment-Aware Marketplace Recommendations ---------- */
+
+.studio-rec-box {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--st-line);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.studio-rec-head strong {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--st-ink);
+  margin-bottom: 2px;
+}
+
+.studio-rec-head p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.studio-rec-chips {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.studio-rec-chip {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  text-align: left;
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--st-line);
+  background: var(--st-card);
+  color: var(--st-ink);
+  font-family: var(--sans);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.studio-rec-chip:hover {
+  border-color: var(--st-line-strong);
+  background: var(--st-subtle);
+}
+
+.studio-rec-chip-on {
+  border-color: var(--st-ink);
+  background: var(--st-subtle);
+}
+
+.studio-rec-chip-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.studio-rec-chip-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--st-ink);
+  line-height: 1.25;
+}
+
+.studio-rec-chip-reason {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--st-muted);
+}
+
+.studio-rec-badge {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  line-height: 1.4;
+}
+
+.studio-rec-badge-ok {
+  background: var(--st-sage-soft);
+  color: var(--st-sage);
+}
+
+.studio-rec-badge-new {
+  background: var(--st-hover);
+  color: var(--st-ink-2);
+}
+
+.studio-rec-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.studio-rec-msg {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.studio-rec-msg-ok {
+  color: var(--st-sage);
+}
+
+.studio-rec-msg-bad {
+  color: var(--st-brick);
+}
+
 /* ---------- Mobile Responsive ---------- */
 
 @media (max-width: 640px) {

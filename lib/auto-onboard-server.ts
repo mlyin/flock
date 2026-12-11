@@ -110,14 +110,15 @@ async function ensureSellerIdentityAdmin(
       handle: string;
       displayName: string | null;
       aliasDomain: string;
+      phone: string | null;
       shipFromZip: string | null;
       autoForwardMail: boolean;
     }
   | { ok: false; error: string }
 > {
-  const { data: existing } = await admin
+    const { data: existing } = await admin
     .from("seller_identities")
-    .select("handle, display_name, alias_domain, ship_from_zip, auto_forward_mail")
+    .select("handle, display_name, alias_domain, phone, ship_from_zip, auto_forward_mail")
     .eq("user_id", input.userId)
     .maybeSingle();
 
@@ -127,6 +128,7 @@ async function ensureSellerIdentityAdmin(
       handle: existing.handle as string,
       displayName: (existing.display_name as string | null) ?? null,
       aliasDomain: (existing.alias_domain as string | null) || defaultAliasDomain(),
+      phone: (existing.phone as string | null) ?? null,
       shipFromZip: (existing.ship_from_zip as string | null) ?? null,
       autoForwardMail: Boolean(existing.auto_forward_mail),
     };
@@ -172,6 +174,7 @@ async function ensureSellerIdentityAdmin(
     handle: created.handle as string,
     displayName: (created.display_name as string | null) ?? null,
     aliasDomain: (created.alias_domain as string | null) || aliasDomain,
+    phone: null,
     shipFromZip: (created.ship_from_zip as string | null) ?? null,
     autoForwardMail: Boolean(created.auto_forward_mail),
   };
@@ -400,6 +403,7 @@ export async function autoCreateMarketplaceAccountsForUser(
         displayName: identity.displayName || identity.handle,
         handle: identity.handle,
         aliasEmail,
+        phone: identity.phone,
         shipFromZip: identity.shipFromZip,
         source: input.source ?? "auto_onboard",
       },

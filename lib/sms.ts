@@ -251,6 +251,7 @@ export function suggestSmsPricing(input: {
   comps?: CompStats | null;
   draftSuggested?: number | null;
   channels?: Channel[];
+  defaultFloorPct?: number | null;
 }): SmsPricing {
   const channels = (input.channels?.length ? input.channels : DEFAULT_SMS_CHANNELS).filter(
     (c) => !isConsignment(c)
@@ -264,12 +265,18 @@ export function suggestSmsPricing(input: {
       : compBand?.suggested ?? (input.draftSuggested && input.draftSuggested > 0 ? input.draftSuggested : 40);
 
   const ask = roundDollar(baseAsk);
+  const floorRatio =
+    typeof input.defaultFloorPct === "number" &&
+    input.defaultFloorPct >= 40 &&
+    input.defaultFloorPct <= 99
+      ? input.defaultFloorPct / 100
+      : 0.8;
   const rawFloor =
     input.existingFloor && input.existingFloor > 0
       ? input.existingFloor
       : compBand
-        ? Math.min(ask, Math.max(compBand.low, ask * 0.78))
-        : ask * 0.8;
+        ? Math.min(ask, Math.max(compBand.low, ask * Math.min(floorRatio, 0.78)))
+        : ask * floorRatio;
   const floor = Math.min(ask, roundDollar(rawFloor));
 
   let bestChannel: Channel = channels[0] ?? "depop";
@@ -442,7 +449,7 @@ export function formatOfferSms(input: {
 }
 
 export function formatOnboardingPrompt(): string {
-  return "Hey! Where do you want to sell clothes? Reply with the ones you use — Depop, Poshmark, eBay, Mercari, Vinted, Grailed, Facebook, Vestiaire, StockX, or The RealReal.";
+  return "Hey! Welcome to Flock — are you starting from scratch with no resale accounts yet, or do you already sell on a few apps? Text a photo of anything you want to sell and I'll recommend the best marketplaces for it and get you set up.";
 }
 
 export function formatHelpSms(opts: { vaultUrl?: string | null; connectedCount?: number } = {}): string {

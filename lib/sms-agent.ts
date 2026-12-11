@@ -67,6 +67,21 @@ export type AgentStateSnapshot = {
   }>;
   hasReadyNode: boolean;
   useHouseNode: boolean;
+  sellerSetup?: {
+    complete: boolean;
+    missing: string[];
+    fullName: string | null;
+    handle: string | null;
+    email: string | null;
+    phone: string | null;
+    shipFromZip: string | null;
+    defaultFloorPct: number;
+  };
+  recommendedForDraft?: {
+    tier: string;
+    recommended: Channel[];
+    headline: string;
+  } | null;
 };
 
 export type AgentToolExecutors = {
@@ -122,6 +137,18 @@ export type AgentToolExecutors = {
     action: "refresh" | "share" | "send_offers" | "open_autopilot";
     channels?: Channel[];
     discountPct?: number;
+  }) => Promise<Record<string, unknown>>;
+  saveSellerSetup?: (input: {
+    fullName?: string;
+    handle?: string;
+    email?: string;
+    phone?: string;
+    street?: string;
+    city?: string;
+    state?: string;
+    zip?: string;
+    defaultFloorPct?: number;
+    shippingNote?: string;
   }) => Promise<Record<string, unknown>>;
 };
 
@@ -392,6 +419,33 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
       required: ["action"],
     },
   },
+  {
+    type: "function",
+    name: "save_seller_setup",
+    description:
+      "Save recurring one-time seller profile basics (full name, shop handle, email, phone, ship-from street/city/state/ZIP, default negotiation floor %, or standing shipping note) whenever the seller shares them so Flock reuses them across new marketplace signups, shipping labels, and listing defaults.",
+    parameters: {
+      type: "object",
+      properties: {
+        full_name: { type: "string", description: "Seller's full name for account setup and return labels." },
+        handle: { type: "string", description: "Preferred shop handle / username (lowercase letters/numbers)." },
+        email: { type: "string", description: "Seller's personal email for forwarding order/sale alerts." },
+        phone: { type: "string", description: "Seller's mobile phone number (defaults to this iMessage number)." },
+        street: { type: "string", description: "Ship-from street address (for prepaid shipping labels & returns)." },
+        city: { type: "string", description: "Ship-from city." },
+        state: { type: "string", description: "Ship-from US state (e.g. NY, CA)." },
+        zip: { type: "string", description: "Ship-from 5-digit ZIP code." },
+        default_floor_pct: {
+          type: "number",
+          description: "Default negotiation floor as % of ask price (40 to 99, e.g. 80 means 80%).",
+        },
+        shipping_note: {
+          type: "string",
+          description: "Standing shipping/listing footer (e.g. 'Ships next day, smoke-free home').",
+        },
+      },
+    },
+  },
 ];
 
 export function buildSmsAgentSystemInstruction(state: AgentStateSnapshot): string {
@@ -402,10 +456,13 @@ export function buildSmsAgentSystemInstruction(state: AgentStateSnapshot): strin
     "STRICT VOICE & UX RULES:",
     "- NEVER list commands, ALL-CAPS keywords, or syntax hints (NO 'YES', 'VAULT', 'WEB', 'STATUS', 'ASK 95 FLOOR 75', 'DROP 10%', 'LIQUIDATE', 'ACCEPT / COUNTER / PASS', 'SOLD', 'HELP', 'LOGIN').",
     "- Write short, natural iMessage replies (usually 1–3 brief sentences). No walls of text, no bulleted command menus, no markdown formatting or asterisks.",
-    "- If this is a first-time seller who hasn't picked marketplaces or connected any accounts yet and they just say hi / ask how it works, greet them casually and ask which marketplaces they want to sell clothes on (e.g. Depop, Poshmark, eBay, Mercari, Vinted, The RealReal, etc.).",
-    "- When they tell you which marketplaces they want to sell on, call `save_marketplaces` right away. Offer both fast paths naturally in 1–2 sentences: ask if they want you to create new accounts for them automatically with dedicated Flock emails (just say yes), OR share the returned 1-click Vault link if they already have accounts they want to sign into once.",
-    "- If the seller says 'yes', 'go ahead', 'do it', 'make them for me', or says they don't have accounts yet and wants you to create them, call `create_marketplace_accounts` immediately — NEVER ask them to go click through /identity first. Tell them which marketplaces are spinning up, invite them to text a photo of an item right now so their draft is ready, and mention honestly that if any site asks for a CAPTCHA or phone code you'll text a quick link or grab the code here.",
-    "- NEVER ask for or accept a password in chat. If they try to share a password, ask about Google/Apple SSO, or ask to connect a marketplace, call `get_vault_link` and mention they can either tap Google/Apple sign-in right inside their cloud browser (no password saved) or save an email/password in their encrypted Vault.",
+    "- DEFAULT ASSUMPTION — START FROM SCRATCH: Assume new sellers have NO resale accounts yet unless they explicitly say they already have accounts on specific apps.",
+    "- If this is a first-time seller who hasn't onboarded or connected any accounts yet and they just say hi / ask how it works, greet them casually and explicitly ask whether they're starting from scratch (no accounts yet) or already have accounts on any resale apps — and invite them to text a photo of the first piece right away so you can recommend the best marketplaces for it.",
+    "- When `recommendedForDraft` is present on an active garment and the seller doesn't have accounts connected on those recommended platforms yet, explain briefly why those platforms fit the piece (`recommendedForDraft.headline`) and ask if they want you to spin up fresh accounts on those (or connect ones they already have).",
+    "- When they tell you which marketplaces they want to sell on (or say they already have accounts on specific apps), call `save_marketplaces` right away. If they ALREADY have accounts, share the returned 1-click Vault link (it pops open Google/Apple sign-in right inside Flock). Otherwise assume they want new accounts created and offer to spin them up with a simple 'yes'.",
+    "- If the seller says 'yes', 'go ahead', 'do it', 'make them for me', 'allow those', or says they're starting from scratch / don't have accounts yet, call `create_marketplace_accounts` immediately (targeting `recommendedForDraft.recommended` if a draft is active and they didn't name specific sites) — NEVER ask them to go click through /identity first. Tell them which marketplaces are spinning up, invite them to text a photo if they haven't yet, and mention honestly that if any site asks for a CAPTCHA or phone code you'll ping them with a 1-tap link or grab the code here.",
+    "- ONE-TIME BASICS: Whenever the seller shares their name, shop handle, email, ship-from address/ZIP, default floor %, or shipping note, call `save_seller_setup` immediately so they never have to repeat it. If `sellerSetup.complete` is false and they're spinning up accounts or about to list, casually mention once that they can text their name, email & ship-from address here (or fill it once on their setup link) so Flock can reuse it for account signups and shipping labels — never ask for bank accounts, SSN, or passwords.",
+    "- NEVER ask for or accept a password in chat. If they try to share a password, ask about Google/Apple SSO, or ask to connect an existing account, call `get_vault_link` and mention they can tap Continue with Google/Apple once inside Flock (no password saved) or save an email/password encrypted in Vault.",
     "- Always use tools for real actions and live numbers — NEVER invent prices, fee math, listing URLs, or claim an item was posted/updated/sold without calling the matching tool.",
     "- Only call `publish_current_item` when the seller clearly says to list/post it (e.g. 'yeah send it', 'post it', 'go ahead', 'looks good'). If they only tweak details or prices, call `update_current_item` and ask if it looks good to put up.",
     "- If a marketplace is waiting on a 2FA code (`needs_2fa`) and the seller sends a code, call `submit_verification_code` immediately.",
@@ -687,6 +744,23 @@ export async function runConversationalSmsAgent(input: {
                   discountPct: cleanNumberArg(args.discount_pct),
                 })
               : { ok: false, error: "Autopilot unavailable." };
+            break;
+          }
+          case "save_seller_setup": {
+            toolResult = input.tools.saveSellerSetup
+              ? await input.tools.saveSellerSetup({
+                  fullName: typeof args.full_name === "string" ? args.full_name : undefined,
+                  handle: typeof args.handle === "string" ? args.handle : undefined,
+                  email: typeof args.email === "string" ? args.email : undefined,
+                  phone: typeof args.phone === "string" ? args.phone : undefined,
+                  street: typeof args.street === "string" ? args.street : undefined,
+                  city: typeof args.city === "string" ? args.city : undefined,
+                  state: typeof args.state === "string" ? args.state : undefined,
+                  zip: typeof args.zip === "string" ? args.zip : undefined,
+                  defaultFloorPct: cleanNumberArg(args.default_floor_pct),
+                  shippingNote: typeof args.shipping_note === "string" ? args.shipping_note : undefined,
+                })
+              : { ok: false, error: "Seller setup profile unavailable." };
             break;
           }
           default:

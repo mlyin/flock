@@ -10,8 +10,13 @@ import {
   deleteInboxPhoto,
   registerPhoto,
 } from "@/app/actions";
+import { startBulkAssistedAccountCreation } from "@/app/identity-actions";
+import { verifyBrowserSessionSignIn } from "@/app/vault-actions";
+import ChannelIcon from "@/components/ChannelIcon";
+import CloudBrowserModal from "@/components/CloudBrowserModal";
 import InboxClient, { type InboxPhoto } from "@/components/InboxClient";
-import type { Channel } from "@/lib/fees";
+import type { GarmentChannelRecommendation } from "@/lib/channel-recommend";
+import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
 import { supabaseBrowser } from "@/lib/supabase/client";
 
 const MAX_SINGLE_PHOTOS = 8;
@@ -62,11 +67,14 @@ type StudioCard = {
 type StudioOutcome = {
   itemId: string;
   sku: string;
+  title?: string;
+  askPrice?: number | null;
   queued: number;
   skipped: number;
   photoCount: number;
   compsQueued?: number;
   queueError?: string;
+  recommendation?: GarmentChannelRecommendation;
 };
 
 export type UploaderProps = {
@@ -104,6 +112,10 @@ export default function Uploader({
   >("idle");
   const [actionError, setActionError] = useState<string | null>(null);
   const [studioSuccess, setStudioSuccess] = useState<StudioOutcome | null>(null);
+  const [allowedRecChannels, setAllowedRecChannels] = useState<Channel[]>([]);
+  const [recNotice, setRecNotice] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
+  const [recModalChannels, setRecModalChannels] = useState<Channel[]>([]);
+  const [creatingAccounts, startCreateAccounts] = useTransition();
   const [acting, startAction] = useTransition();
 
   const router = useRouter();
@@ -370,29 +382,74 @@ export default function Uploader({
       router.refresh();
 
       const analyzedComps = analyzed.compsQueued ?? 0;
+      const fallbackRec = analyzed.recommendation;
 
       if (!listed.ok) {
+        setAllowedRecChannels(fallbackRec?.listableRecommended ?? []);
+        setRecNotice(null);
         setStudioSuccess({
           itemId: analyzed.itemId,
           sku: analyzed.sku,
+          title: analyzed.title,
           queued: 0,
           skipped: 0,
           photoCount: ids.length,
           compsQueued: analyzedComps,
           queueError: listed.error,
+          recommendation: fallbackRec,
         });
         return;
       }
 
+      const finalRec = listed.recommendation ?? fallbackRec;
+      setAllowedRecChannels(finalRec?.listableRecommended ?? []);
+      setRecNotice(null);
       setStudioSuccess({
         itemId: analyzed.itemId,
         sku: analyzed.sku,
+        title: listed.title ?? analyzed.title,
+        askPrice: listed.askPrice,
         queued: listed.queued,
         skipped: listed.skipped,
         photoCount: ids.length,
         compsQueued: analyzedComps + (listed.compsQueued ?? 0),
         queueError: listed.queueError,
+        recommendation: finalRec,
       });
+    });
+  }
+
+  function toggleRecChannel(ch: Channel) {
+    setAllowedRecChannels((prev) =>
+      prev.includes(ch) ? prev.filter((c) => c !== ch) : [...prev, ch]
+    );
+  }
+
+  function handleCreateRecommendedAccounts() {
+    const connectedSet = new Set(connectedChannels);
+    const toCreate = allowedRecChannels.filter(
+      (ch) => !connectedSet.has(ch) && ch !== "therealreal"
+    );
+    if (toCreate.length === 0) return;
+
+    startCreateAccounts(async () => {
+      setRecNotice(null);
+      const res = await startBulkAssistedAccountCreation(toCreate);
+      if (!res.ok) {
+        setRecNotice({ tone: "bad", text: res.error });
+        return;
+      }
+      const queuedNames = res.queued.map((q) => CHANNEL_LABEL[q.channel]).join(", ");
+      setRecNotice({
+        tone: "ok",
+        text: queuedNames
+          ? `Spinning up ${queuedNames} under @${res.handle} with dedicated Flock emails.`
+          : "Your selected marketplaces are already connected.",
+      });
+      if (res.hasReadyNode && res.queued.length > 0) {
+        setRecModalChannels(res.queued.map((q) => q.channel));
+      }
+      router.refresh();
     });
   }
 
@@ -658,6 +715,87 @@ export default function Uploader({
                   )}
                 </div>
               </div>
+
+              {studioSuccess.recommendation && (
+                <div className="studio-rec-box">
+                  <div className="studio-rec-head">
+                    <strong>Recommended marketplaces for this piece</strong>
+                    <p className="studio-muted">{studioSuccess.recommendation.headline}</p>
+                  </div>
+
+                  <div className="studio-rec-chips" role="group" aria-label="Recommended marketplaces">
+                    {studioSuccess.recommendation.listableRecommended.map((ch) => {
+                      const isConnected = connectedChannels.includes(ch);
+                      const isAllowed = allowedRecChannels.includes(ch);
+                      const reason = studioSuccess.recommendation?.reasons[ch];
+                      return (
+                        <button
+                          key={ch}
+                          type="button"
+                          className={`studio-rec-chip ${isAllowed ? "studio-rec-chip-on" : ""}`}
+                          aria-pressed={isAllowed}
+                          onClick={() => toggleRecChannel(ch)}
+                          title={reason}
+                        >
+                          <ChannelIcon channel={ch} size={16} />
+                          <span className="studio-rec-chip-text">
+                            <span className="studio-rec-chip-name">{CHANNEL_LABEL[ch]}</span>
+                            {reason && <span className="studio-rec-chip-reason">{reason}</span>}
+                          </span>
+                          <span
+                            className={`studio-rec-badge ${
+                              isConnected ? "studio-rec-badge-ok" : "studio-rec-badge-new"
+                            }`}
+                          >
+                            {isConnected ? "Connected" : isAllowed ? "Allow" : "Off"}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {recNotice && (
+                    <p
+                      className={
+                        recNotice.tone === "bad" ? "studio-rec-msg studio-rec-msg-bad" : "studio-rec-msg studio-rec-msg-ok"
+                      }
+                      role="status"
+                      aria-live="polite"
+                    >
+                      {recNotice.tone === "bad" ? "✕ " : "✓ "}
+                      {recNotice.text}
+                    </p>
+                  )}
+
+                  {(() => {
+                    const missingSelected = allowedRecChannels.filter(
+                      (ch) => !connectedChannels.includes(ch) && ch !== "therealreal"
+                    );
+                    if (missingSelected.length === 0) return null;
+                    return (
+                      <div className="studio-rec-actions">
+                        <button
+                          type="button"
+                          className="studio-btn studio-btn-primary"
+                          disabled={creatingAccounts}
+                          onClick={handleCreateRecommendedAccounts}
+                        >
+                          {creatingAccounts
+                            ? "Setting up accounts…"
+                            : `Create ${missingSelected.length} new account${missingSelected.length === 1 ? "" : "s"} for me →`}
+                        </button>
+                        <Link
+                          href={`/vault?connect=${missingSelected.join(",")}&wizard=1`}
+                          className="studio-btn studio-btn-secondary"
+                        >
+                          Already have accounts? Connect with Google →
+                        </Link>
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
+
               <div className="studio-result-actions">
                 <Link
                   href={`/items/${studioSuccess.itemId}`}
@@ -830,6 +968,20 @@ export default function Uploader({
           <InboxClient photos={visibleServerPhotos} hasReadyNode={hasReadyNode} />
         </div>
       )}
+
+      <CloudBrowserModal
+        open={recModalChannels.length > 0}
+        channels={recModalChannels}
+        mode="create_account"
+        onClose={() => {
+          setRecModalChannels([]);
+          router.refresh();
+        }}
+        onVerifyChannel={async (ch) => {
+          await verifyBrowserSessionSignIn(ch);
+          router.refresh();
+        }}
+      />
     </section>
   );
 }

@@ -17,9 +17,21 @@ import { canList, transition, type Custody } from "@/lib/custody";
 import { applyDefaults, parseDefaults } from "@/lib/defaults";
 import { priceFromComps, summarise, trustworthy, type CompStats } from "@/lib/comps";
 import { queueAutoCompsForItemIds } from "@/lib/auto-comps-server";
+import {
+  recommendChannelsForGarment,
+  type GarmentChannelRecommendation,
+} from "@/lib/channel-recommend";
 
 export type AnalyzePhotosOutcome =
-  | { ok: true; itemId: string; sku: string; questions: string[]; compsQueued?: number }
+  | {
+      ok: true;
+      itemId: string;
+      sku: string;
+      questions: string[];
+      compsQueued?: number;
+      title?: string;
+      recommendation?: GarmentChannelRecommendation;
+    }
   | { ok: false; error: string };
 
 export async function analyzePhotos(photoIds: string[]): Promise<AnalyzePhotosOutcome> {
@@ -37,19 +49,40 @@ export async function analyzePhotos(photoIds: string[]): Promise<AnalyzePhotosOu
   await createBasicListings(outcome.itemId);
 
   // Best-effort: kick off live eBay sold comps on the seller's ready cloud
-  // browser node right at intake so completed sales are waiting when they
-  // review pricing. Never fails intake if no node is ready or queuing errors.
+  // browser node right at intake & compute garment-aware marketplace recs.
   let compsQueued = 0;
+  let title: string | undefined;
+  let recommendation: GarmentChannelRecommendation | undefined;
   try {
     const supabase = await supabaseServer();
     const {
       data: { user },
     } = await supabase.auth.getUser();
     if (user) {
-      const comps = await queueAutoCompsForItemIds(user.id, [outcome.itemId], {
-        source: "web_add",
-      });
+      const [comps, itemRes] = await Promise.all([
+        queueAutoCompsForItemIds(user.id, [outcome.itemId], {
+          source: "web_add",
+        }),
+        supabase
+          .from("items")
+          .select("title, brand, category, condition, department, material, list_price, style_code")
+          .eq("id", outcome.itemId)
+          .maybeSingle(),
+      ]);
       compsQueued = comps.queued;
+      if (itemRes.data) {
+        title = (itemRes.data.title as string | null) ?? undefined;
+        recommendation = recommendChannelsForGarment({
+          title: itemRes.data.title as string | null,
+          brand: itemRes.data.brand as string | null,
+          category: itemRes.data.category as string | null,
+          condition: itemRes.data.condition as string | null,
+          department: itemRes.data.department as string | null,
+          material: itemRes.data.material as string | null,
+          estimatedPrice: itemRes.data.list_price ? Number(itemRes.data.list_price) : null,
+          styleCode: itemRes.data.style_code as string | null,
+        });
+      }
     }
   } catch {
     // Best-effort only.
@@ -57,7 +90,7 @@ export async function analyzePhotos(photoIds: string[]): Promise<AnalyzePhotosOu
 
   revalidatePath("/add");
   revalidatePath("/");
-  return { ...outcome, compsQueued };
+  return { ...outcome, compsQueued, title, recommendation };
 }
 
 /** Records a photo the browser has already uploaded to storage. */
@@ -1768,6 +1801,7 @@ type CategorizeResult =
       category: string;
       askPrice: number | null;
       floorPrice: number | null;
+      recommendation: GarmentChannelRecommendation;
     }
   | { ok: false; error: string };
 
@@ -1782,17 +1816,31 @@ async function categorizeAndDraftOneItem(
   itemId: string,
   opts: { forceReidentify?: boolean } = {}
 ): Promise<CategorizeResult> {
-  const { data: item, error: readErr } = await supabase
-    .from("items")
-    .select(
-      "id, title, brand, category, size, color, material, condition, flaws, notes, list_price, floor_price, review_state"
-    )
-    .eq("id", itemId)
-    .single();
+  const [{ data: item, error: readErr }, { data: identitySetup }] = await Promise.all([
+    supabase
+      .from("items")
+      .select(
+        "id, title, brand, category, size, color, material, department, style_code, condition, flaws, notes, list_price, floor_price, review_state"
+      )
+      .eq("id", itemId)
+      .single(),
+    supabase
+      .from("seller_identities")
+      .select("default_floor_pct")
+      .eq("user_id", userId)
+      .maybeSingle(),
+  ]);
 
   if (readErr || !item) {
     return { ok: false, error: readErr?.message ?? "Garment not found." };
   }
+
+  const defaultFloorRatio =
+    typeof identitySetup?.default_floor_pct === "number" &&
+    identitySetup.default_floor_pct >= 40 &&
+    identitySetup.default_floor_pct <= 99
+      ? identitySetup.default_floor_pct / 100
+      : 0.8;
 
   let title = (item.title as string | null) ?? "Untitled";
   let brand = (item.brand as string | null) ?? null;
@@ -1800,6 +1848,8 @@ async function categorizeAndDraftOneItem(
   let size = (item.size as string | null) ?? null;
   let color = (item.color as string | null) ?? null;
   let material = (item.material as string | null) ?? null;
+  let department = (item.department as string | null) ?? null;
+  let styleCode = (item.style_code as string | null) ?? null;
   let condition = (item.condition as string | null) ?? "good";
   let flaws = (Array.isArray(item.flaws) ? (item.flaws as string[]) : []).filter(
     (f) => f && !/^(none|n\/?a|no flaws?|none noted)\.?$/i.test(f.trim())
@@ -1844,6 +1894,8 @@ async function categorizeAndDraftOneItem(
       size = x.size || size;
       color = x.color || color;
       material = x.material || material;
+      department = x.department || department;
+      styleCode = x.style_code || styleCode;
       condition = x.condition || condition || "good";
 
       const freshFlaws = (x.flaws ?? []).filter(
@@ -1911,7 +1963,7 @@ async function categorizeAndDraftOneItem(
       if ((!askPrice || askPrice <= 0) && Number.isFinite(suggested) && suggested > 0) {
         askPrice = Math.max(10, Math.round(suggested));
         if (!floorPrice || floorPrice <= 0) {
-          floorPrice = Math.max(5, Math.round(askPrice * 0.8));
+          floorPrice = Math.max(5, Math.round(askPrice * defaultFloorRatio));
         }
         await supabase
           .from("items")
@@ -2044,7 +2096,18 @@ async function categorizeAndDraftOneItem(
     await writeDrafts(supabase, itemId, aiRows);
   }
 
-  return { ok: true, itemId, title, category, askPrice, floorPrice };
+  const recommendation = recommendChannelsForGarment({
+    title,
+    brand,
+    category,
+    condition,
+    department,
+    material,
+    estimatedPrice: askPrice,
+    styleCode,
+  });
+
+  return { ok: true, itemId, title, category, askPrice, floorPrice, recommendation };
 }
 
 export type MergeAndListOutcome =
@@ -2255,15 +2318,19 @@ export type CategorizeAndListOutcome =
       skipped: number;
       queueError?: string;
       compsQueued?: number;
+      title?: string;
+      askPrice?: number | null;
+      recommendation?: GarmentChannelRecommendation;
     }
   | { ok: false; error: string };
 
 /**
- * 1-click categorize, price, draft copy, and queue across all platforms for
- * 1 or more selected garments.
+ * 1-click categorize, price, draft copy, and queue across all platforms (or a
+ * chosen subset of channels) for 1 or more selected garments.
  */
 export async function categorizeAndListItems(
-  itemIds: string[]
+  itemIds: string[],
+  opts?: { channels?: Channel[] }
 ): Promise<CategorizeAndListOutcome> {
   const uniqueIds = Array.from(new Set(itemIds.filter(Boolean)));
   if (uniqueIds.length === 0) return { ok: false, error: "Nothing selected." };
@@ -2281,12 +2348,20 @@ export async function categorizeAndListItems(
   let categorized = 0;
   let failed = 0;
   const readyIds: string[] = [];
+  let firstTitle: string | undefined;
+  let firstAsk: number | null | undefined;
+  let firstRec: GarmentChannelRecommendation | undefined;
 
   for (const id of allowed) {
     const res = await categorizeAndDraftOneItem(supabase, user.id, id, { forceReidentify: false });
     if (res.ok) {
       categorized++;
       readyIds.push(id);
+      if (!firstRec) {
+        firstTitle = res.title;
+        firstAsk = res.askPrice;
+        firstRec = res.recommendation;
+      }
     } else {
       failed++;
     }
@@ -2296,7 +2371,7 @@ export async function categorizeAndListItems(
     return { ok: false, error: "Couldn't categorize the selected garments." };
   }
 
-  const q = await queueFillsForItems(readyIds);
+  const q = await queueFillsForItems(readyIds, opts?.channels);
   const comps = await queueAutoCompsForItemIds(user.id, readyIds, {
     source: "web_categorize",
   });
@@ -2310,6 +2385,9 @@ export async function categorizeAndListItems(
     skipped: q.skipped,
     queueError: !q.ok ? q.error : undefined,
     compsQueued: comps.queued,
+    title: firstTitle,
+    askPrice: firstAsk,
+    recommendation: firstRec,
   };
 }
 

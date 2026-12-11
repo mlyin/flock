@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -44,11 +44,13 @@ export default function VaultPanel({
   hasReadyNode,
   compact = false,
   initialConnectChannels = [],
+  autoOpenWizard = false,
 }: {
   credentials: VaultCredentialView[];
   hasReadyNode: boolean;
   compact?: boolean;
   initialConnectChannels?: Channel[];
+  autoOpenWizard?: boolean;
 }) {
   const router = useRouter();
   const [pending, start] = useTransition();
@@ -56,7 +58,9 @@ export default function VaultPanel({
     (ch, idx, arr) => arr.indexOf(ch) === idx
   );
   const [connectQueue, setConnectQueue] = useState<Channel[]>(initialQueue);
-  const [editing, setEditing] = useState<Channel | null>(initialQueue[0] ?? null);
+  const [editing, setEditing] = useState<Channel | null>(
+    autoOpenWizard ? null : (initialQueue[0] ?? null)
+  );
   const [confirmRemove, setConfirmRemove] = useState<Channel | null>(null);
   const [identifier, setIdentifier] = useState(() => {
     const first = initialQueue[0];
@@ -72,6 +76,7 @@ export default function VaultPanel({
   const [codeInputs, setCodeInputs] = useState<Record<string, string>>({});
   const [banner, setBanner] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
   const [modalChannels, setModalChannels] = useState<Channel[]>([]);
+  const wizardAutoOpenedRef = useRef(false);
 
   const byChannel = new Map(credentials.map((c) => [c.channel, c]));
   const baseChannels = compact ? PRIMARY_CHANNELS : VAULT_CHANNELS;
@@ -82,6 +87,31 @@ export default function VaultPanel({
   const connectedCount = credentials.filter((c) => c.sessionStatus === "connected").length;
   const signingInCount = credentials.filter((c) => c.sessionStatus === "signing_in").length;
   const savedCount = credentials.length;
+
+  // Auto-open the inline Google/Apple connect modal when deep-linked from iMessage (?wizard=1).
+  useEffect(() => {
+    if (!autoOpenWizard || !hasReadyNode || wizardAutoOpenedRef.current) return;
+    wizardAutoOpenedRef.current = true;
+    const targetQueue =
+      initialQueue.length > 0
+        ? initialQueue
+        : PRIMARY_CHANNELS.filter((ch) => byChannel.get(ch)?.sessionStatus !== "connected");
+    if (targetQueue.length === 0) return;
+    setEditing(null);
+    setModalChannels(targetQueue);
+    const first = targetQueue[0];
+    start(async () => {
+      setBanner(null);
+      const res = await startBrowserSessionSignIn(first);
+      if (!res.ok) {
+        setModalChannels([]);
+        setBanner({ tone: "bad", text: res.error });
+        return;
+      }
+      router.refresh();
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoOpenWizard, hasReadyNode]);
 
   // Gently poll for updated sign-in / 2FA status while any channel is signing in.
   useEffect(() => {

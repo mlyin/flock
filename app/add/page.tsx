@@ -71,26 +71,27 @@ export default async function AddStudioPage() {
         )}
       </header>
 
-      {/* Calm connection nudge when 0 marketplaces are connected */}
+      {/* Calm scratch-first banner when 0 marketplaces are connected */}
       {connectedChannels.length === 0 && (
-        <section className="studio-nudge" aria-label="Connect marketplaces">
+        <section className="studio-nudge" aria-label="Start from scratch or connect accounts">
           <div className="studio-nudge-copy">
             <strong>
               {credentials.length === 0
-                ? "Connect marketplaces to publish in one click"
-                : "Finish connecting your marketplace accounts"}
+                ? "Starting from scratch? Drop a photo first — we’ll recommend where to sell it"
+                : "Finish connecting your recommended marketplace accounts"}
             </strong>
             <p>
-              You can photograph, identify, and draft garments right now. Connect accounts you
-              already sell on, or let Flock spin up dedicated accounts with managed emails.
+              No resale accounts yet? Upload a garment below and Flock will pick the highest-converting
+              platforms for that piece and spin up accounts with one click. Already sell on a few apps?
+              Connect them once with Google.
             </p>
           </div>
           <div className="studio-nudge-actions">
-            <Link href="/vault" className="studio-btn studio-btn-secondary">
-              Connect existing accounts →
-            </Link>
             <Link href="/identity" className="studio-btn studio-btn-primary">
               Create accounts for me →
+            </Link>
+            <Link href="/vault?wizard=1" className="studio-btn studio-btn-secondary">
+              I already have accounts →
             </Link>
           </div>
         </section>

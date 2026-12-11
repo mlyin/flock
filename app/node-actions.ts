@@ -521,17 +521,26 @@ export async function queueFills(listingIds: string[]): Promise<QueueOutcome> {
   return { ok: true, queued, skipped };
 }
 
-/** Every drafted, fillable listing of these garments. */
-export async function queueFillsForItems(itemIds: string[]): Promise<QueueOutcome> {
+/** Every drafted, fillable listing of these garments (optionally filtered to specific channels). */
+export async function queueFillsForItems(
+  itemIds: string[],
+  channels?: Channel[]
+): Promise<QueueOutcome> {
   if (itemIds.length === 0) return { ok: false, queued: 0, skipped: 0, error: "Nothing selected." };
   const { supabase, user } = await me();
   if (!user) return { ok: false, queued: 0, skipped: 0, error: "You're signed out." };
 
-  const { data } = await supabase
+  let query = supabase
     .from("listings")
     .select("id")
     .in("item_id", itemIds)
     .eq("status", "draft");
+
+  if (channels && channels.length > 0) {
+    query = query.in("channel", channels);
+  }
+
+  const { data } = await query;
   const ids = (data ?? []).map((l) => l.id as string);
   if (ids.length === 0) {
     return { ok: false, queued: 0, skipped: 0, error: "No drafted listings on those garments. Draft listing copy first." };

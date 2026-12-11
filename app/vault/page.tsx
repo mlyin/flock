@@ -1,7 +1,9 @@
 import Link from "next/link";
+import { getOneTimeSellerSetup } from "@/app/identity-actions";
 import { getNode } from "@/app/node-actions";
 import { getOnboardingPreferences, getVaultCredentials } from "@/app/vault-actions";
 import OnboardingPicker from "@/components/OnboardingPicker";
+import SellerSetupCard from "@/components/SellerSetupCard";
 import VaultPanel from "@/components/VaultPanel";
 import type { Channel } from "@/lib/fees";
 import { VAULT_CHANNELS } from "@/lib/vault";
@@ -13,10 +15,11 @@ export default async function VaultPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
-  const [credentials, node, onboarding, sp] = await Promise.all([
+  const [credentials, node, onboarding, sellerSetup, sp] = await Promise.all([
     getVaultCredentials(),
     getNode(),
     getOnboardingPreferences(),
+    getOneTimeSellerSetup(),
     searchParams,
   ]);
   const hasReadyNode = Boolean(node && node.status === "ready" && !node.tokenRevoked);
@@ -26,6 +29,7 @@ export default async function VaultPage({
     .split(",")
     .map((s) => s.trim().toLowerCase())
     .filter((c): c is Channel => VAULT_CHANNELS.includes(c as Channel));
+  const autoOpenWizard = sp.wizard === "1" || sp.wizard === "true";
 
   return (
     <>
@@ -37,6 +41,8 @@ export default async function VaultPage({
         </p>
       </div>
 
+      <SellerSetupCard initial={sellerSetup} />
+
       {initialConnectChannels.length === 0 && credentials.length === 0 && !onboarding.onboarded && (
         <OnboardingPicker initialChannels={onboarding.preferredChannels} />
       )}
@@ -45,6 +51,7 @@ export default async function VaultPage({
         credentials={credentials}
         hasReadyNode={hasReadyNode}
         initialConnectChannels={initialConnectChannels}
+        autoOpenWizard={autoOpenWizard}
       />
 
       <div className="syncbar" style={{ marginTop: 24 }}>

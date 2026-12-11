@@ -1,12 +1,16 @@
 import Link from "next/link";
 import "@/app/identity.css";
-import { getSellerIdentityWorkspace } from "@/app/identity-actions";
+import { getOneTimeSellerSetup, getSellerIdentityWorkspace } from "@/app/identity-actions";
 import IdentityManager from "@/components/IdentityManager";
+import SellerSetupCard from "@/components/SellerSetupCard";
 
 export const dynamic = "force-dynamic";
 
 export default async function IdentityPage() {
-  const workspace = await getSellerIdentityWorkspace();
+  const [workspace, sellerSetup] = await Promise.all([
+    getSellerIdentityWorkspace(),
+    getOneTimeSellerSetup(),
+  ]);
 
   return (
     <>
@@ -17,6 +21,8 @@ export default async function IdentityPage() {
           and 1-click assisted account setup — all backed by your encrypted Vault.
         </p>
       </div>
+
+      <SellerSetupCard initial={sellerSetup} />
 
       <IdentityManager initial={workspace} />
 

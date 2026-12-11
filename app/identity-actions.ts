@@ -931,3 +931,263 @@ export async function markAllAliasMessagesRead(
   revalidatePath("/identity");
   return { ok: true };
 }
+
+export type OneTimeSellerSetupView = {
+  complete: boolean;
+  missing: string[];
+  fullName: string;
+  handle: string;
+  email: string;
+  phone: string;
+  street: string;
+  city: string;
+  state: string;
+  zip: string;
+  defaultFloorPct: number;
+  shippingNote: string;
+};
+
+/**
+ * Load the seller's recurring one-time onboarding profile across
+ * `seller_identities`, default `addresses`, `sms_contacts`, and `listing_defaults`.
+ */
+export async function getOneTimeSellerSetup(): Promise<OneTimeSellerSetupView> {
+  const { supabase, user } = await currentAuthedUser();
+  if (!user) {
+    return {
+      complete: false,
+      missing: ["name", "phone", "address"],
+      fullName: "",
+      handle: "",
+      email: "",
+      phone: "",
+      street: "",
+      city: "",
+      state: "",
+      zip: "",
+      defaultFloorPct: 80,
+      shippingNote: "",
+    };
+  }
+
+  const admin = supabaseAdmin();
+  const [identityRes, addrRes, contactRes, defaultsRes, profileRes] = await Promise.all([
+    supabase
+      .from("seller_identities")
+      .select("handle, display_name, forward_email, phone, ship_from_zip, default_floor_pct, shipping_note")
+      .eq("user_id", user.id)
+      .maybeSingle(),
+    supabase
+      .from("addresses")
+      .select("id, name, line1, city, state, postcode, phone")
+      .eq("user_id", user.id)
+      .order("is_default", { ascending: false })
+      .order("created_at", { ascending: true })
+      .limit(1)
+      .maybeSingle(),
+    admin
+      .from("sms_contacts")
+      .select("phone, display_name")
+      .eq("user_id", user.id)
+      .order("last_inbound_at", { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+    supabase
+      .from("listing_defaults")
+      .select("footer")
+      .eq("user_id", user.id)
+      .maybeSingle(),
+    supabase
+      .from("profiles")
+      .select("display_name")
+      .eq("id", user.id)
+      .maybeSingle(),
+  ]);
+
+  const idRow = identityRes.data as {
+    handle?: string | null;
+    display_name?: string | null;
+    forward_email?: string | null;
+    phone?: string | null;
+    ship_from_zip?: string | null;
+    default_floor_pct?: number | null;
+    shipping_note?: string | null;
+  } | null;
+  const addr = addrRes.data as {
+    name?: string | null;
+    line1?: string | null;
+    city?: string | null;
+    state?: string | null;
+    postcode?: string | null;
+    phone?: string | null;
+  } | null;
+  const sms = contactRes.data as { phone?: string | null; display_name?: string | null } | null;
+
+  const email = (idRow?.forward_email ?? user.email ?? "").trim();
+  const fullName = (
+    idRow?.display_name ??
+    addr?.name ??
+    (profileRes.data as { display_name?: string | null } | null)?.display_name ??
+    sms?.display_name ??
+    ""
+  ).trim();
+  const handle = (idRow?.handle ?? sanitizeHandle(email || fullName || "seller")).trim();
+  const phone = (idRow?.phone ?? sms?.phone ?? addr?.phone ?? "").trim();
+  const street = (addr?.line1 ?? "").trim();
+  const city = (addr?.city ?? "").trim();
+  const state = (addr?.state ?? "").trim();
+  const zip = (addr?.postcode ?? idRow?.ship_from_zip ?? "").trim();
+  const defaultFloorPct =
+    typeof idRow?.default_floor_pct === "number" &&
+    idRow.default_floor_pct >= 40 &&
+    idRow.default_floor_pct <= 99
+      ? idRow.default_floor_pct
+      : 80;
+  const shippingNote = (
+    idRow?.shipping_note ??
+    (defaultsRes.data as { footer?: string | null } | null)?.footer ??
+    ""
+  ).trim();
+
+  const missing: string[] = [];
+  if (!fullName) missing.push("full name");
+  if (!phone) missing.push("phone");
+  if (!zip && !street) missing.push("ship-from address");
+
+  return {
+    complete: missing.length === 0,
+    missing,
+    fullName,
+    handle,
+    email,
+    phone,
+    street,
+    city,
+    state,
+    zip,
+    defaultFloorPct,
+    shippingNote,
+  };
+}
+
+/**
+ * Save recurring one-time seller details once (full name, shop handle, email,
+ * phone, ship-from address, default negotiation floor %, and standing shipping
+ * note) so Flock reuses them across marketplace signups, shipping labels, and
+ * listing defaults.
+ */
+export async function saveOneTimeSellerSetup(input: {
+  fullName?: string;
+  handle?: string;
+  email?: string;
+  phone?: string;
+  street?: string;
+  city?: string;
+  state?: string;
+  zip?: string;
+  defaultFloorPct?: number;
+  shippingNote?: string;
+}): Promise<{ ok: true; setup: OneTimeSellerSetupView } | ActionErr> {
+  const { supabase, user } = await currentAuthedUser();
+  if (!user) return fail("You're signed out. Sign in and try again.");
+
+  const admin = supabaseAdmin();
+  const now = new Date().toISOString();
+
+  const fullName = (input.fullName ?? "").trim().slice(0, 120) || null;
+  const email = (input.email ?? user.email ?? "").trim().toLowerCase().slice(0, 254) || null;
+  const phone = (input.phone ?? "").trim().slice(0, 32) || null;
+  const street = (input.street ?? "").trim().slice(0, 160);
+  const city = (input.city ?? "").trim().slice(0, 80) || null;
+  const state = (input.state ?? "").trim().slice(0, 40) || null;
+  const zip = (input.zip ?? "").trim().slice(0, 20) || null;
+  const floorPct = Math.min(99, Math.max(40, Math.round(Number(input.defaultFloorPct ?? 80) || 80)));
+  const shippingNote = (input.shippingNote ?? "").trim().slice(0, 300) || null;
+
+  // Ensure seller_identities exists with a clean handle.
+  const baseRes = await saveSellerIdentity({
+    handle: input.handle?.trim() || undefined,
+    displayName: fullName ?? undefined,
+    forwardEmail: email ?? undefined,
+    shipFromZip: zip ?? undefined,
+  });
+  if (!baseRes.ok) return baseRes;
+
+  await admin
+    .from("seller_identities")
+    .update({
+      phone,
+      default_floor_pct: floorPct,
+      shipping_note: shippingNote,
+      ship_from_zip: zip,
+      updated_at: now,
+    })
+    .eq("user_id", user.id);
+
+  if (fullName) {
+    await supabase.from("profiles").update({ display_name: fullName }).eq("id", user.id);
+  }
+
+  // Upsert default ship-from address when street or ZIP is provided.
+  if (street || zip) {
+    const { data: existingAddr } = await supabase
+      .from("addresses")
+      .select("id")
+      .eq("user_id", user.id)
+      .order("is_default", { ascending: false })
+      .order("created_at", { ascending: true })
+      .limit(1)
+      .maybeSingle();
+
+    const line1 = street || [city, state, zip].filter(Boolean).join(", ");
+    if (existingAddr?.id) {
+      await supabase
+        .from("addresses")
+        .update({
+          name: fullName,
+          line1,
+          city,
+          state,
+          postcode: zip,
+          country: "US",
+          phone,
+          is_default: true,
+        })
+        .eq("id", existingAddr.id)
+        .eq("user_id", user.id);
+    } else {
+      await supabase.from("addresses").insert({
+        user_id: user.id,
+        label: "Home",
+        name: fullName,
+        line1,
+        city,
+        state,
+        postcode: zip,
+        country: "US",
+        phone,
+        is_default: true,
+      });
+    }
+  }
+
+  // Sync standing shipping note into listing_defaults.footer.
+  if (shippingNote !== null) {
+    await supabase
+      .from("listing_defaults")
+      .upsert(
+        {
+          user_id: user.id,
+          footer: shippingNote,
+          updated_at: now,
+        },
+        { onConflict: "user_id" }
+      );
+  }
+
+  revalidatePath("/vault");
+  revalidatePath("/identity");
+  revalidatePath("/settings");
+  revalidatePath("/add");
+  return { ok: true, setup: await getOneTimeSellerSetup() };
+}

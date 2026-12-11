@@ -50,6 +50,7 @@ describe("sms-agent conversation builder & tools", () => {
       expect.arrayContaining([
         "save_marketplaces",
         "create_marketplace_accounts",
+        "save_seller_setup",
         "get_vault_link",
         "get_web_closet_link",
         "submit_verification_code",

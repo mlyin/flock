@@ -25,6 +25,8 @@ import {
 } from "./auto-onboard";
 import { autoCreateMarketplaceAccountsForUser } from "./auto-onboard-server";
 import { queueAutoCompsForItems } from "./auto-comps-server";
+import { recommendChannelsForGarment } from "./channel-recommend";
+import { defaultAliasDomain, sanitizeHandle } from "./identity";
 import { judgeOffer, type Verdict } from "./negotiate";
 import { draftReply } from "./negotiate-reply";
 import { scoreOffer, type MessageRow } from "./offers";
@@ -1367,12 +1369,53 @@ async function processMediaIntake(
       draftSuggested = null;
     }
 
-    const channels = contact.default_channels?.length ? contact.default_channels : DEFAULT_SMS_CHANNELS;
+    const [{ data: vaultRows }, { data: identityRow }] = await Promise.all([
+      admin
+        .from("vault_credentials")
+        .select("channel, session_status")
+        .eq("user_id", contact.user_id),
+      admin
+        .from("seller_identities")
+        .select("default_floor_pct")
+        .eq("user_id", contact.user_id)
+        .maybeSingle(),
+    ]);
+
+    const connectedSet = new Set(
+      ((vaultRows ?? []) as Array<{ channel: Channel; session_status: string }>)
+        .filter((v) => v.session_status === "connected")
+        .map((v) => v.channel)
+    );
+
+    const rec = recommendChannelsForGarment({
+      title: x.title || "Untitled item",
+      brand: x.brand || null,
+      category: x.category || "Other",
+      condition: x.condition || "good",
+      department: x.department || null,
+      material: x.material || null,
+      estimatedPrice: draftSuggested,
+      styleCode: x.style_code || null,
+    });
+
+    const channels =
+      connectedSet.size === 0
+        ? rec.listableRecommended
+        : contact.default_channels?.length
+          ? contact.default_channels
+          : rec.listableRecommended.length > 0
+            ? rec.listableRecommended
+            : DEFAULT_SMS_CHANNELS;
+
+    const defaultFloorPct =
+      typeof identityRow?.default_floor_pct === "number" ? identityRow.default_floor_pct : 80;
+
     const pricing = suggestSmsPricing({
       existingAsk: captionPrices.ask,
       existingFloor: captionPrices.floor,
       draftSuggested,
       channels,
+      defaultFloorPct,
     });
 
     await admin
@@ -1419,26 +1462,16 @@ async function processMediaIntake(
     );
     const checkingComps = compsResult.queued > 0;
 
-    // Non-nagging first-time setup nudge: only on the seller's first photo when
-    // no marketplace logins have been saved in Vault yet.
+    // Garment-driven marketplace recommendation: assume starting from scratch
+    // when no Vault accounts are connected yet, or suggest missing best-fit apps.
     let vaultPrompt: string | null = null;
-    try {
-      const [{ count: vaultCount }, { count: sessionCount }] = await Promise.all([
-        admin
-          .from("vault_credentials")
-          .select("id", { count: "exact", head: true })
-          .eq("user_id", contact.user_id),
-        admin
-          .from("sms_sessions")
-          .select("id", { count: "exact", head: true })
-          .eq("phone", contact.phone),
-      ]);
-      if ((vaultCount ?? 0) === 0 && (sessionCount ?? 0) <= 1) {
-        vaultPrompt =
-          "Whenever you want to link your accounts, just tell me which marketplaces you sell on and I'll send you a 1-click encrypted link.";
+    if (connectedSet.size === 0) {
+      vaultPrompt = `${rec.headline}\nAssuming you're starting from scratch — say yes and I'll set up accounts on ${formatMarketplaceNames(rec.listableRecommended)} for you, or tell me which ones you already have and I'll send a 1-tap Google connect link.`;
+    } else {
+      const missingRec = rec.listableRecommended.filter((c) => !connectedSet.has(c));
+      if (missingRec.length > 0) {
+        vaultPrompt = `${rec.headline} Want me to add ${formatMarketplaceNames(missingRec)} for this piece too?`;
       }
-    } catch {
-      vaultPrompt = null;
     }
 
     const reply = formatIntakeReply({
@@ -1639,7 +1672,7 @@ async function completeOnboardingSelection(contact: ContactRow, picked: Channel[
 
   const names = formatMarketplaceNames(picked);
   const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://www.sellonflock.com").replace(/\/$/, "");
-  const connectPath = `/vault?connect=${picked.join(",")}`;
+  const connectPath = `/vault?connect=${picked.join(",")}&wizard=1`;
   const magicUrl = await mintFirstPartyLink(contact, connectPath);
 
   if (magicUrl) {
@@ -2140,7 +2173,7 @@ export async function notifySmsJobOutcome(input: {
 
     const buildVaultPrompt = async (): Promise<string> => {
       const vaultLink = contact
-        ? await mintFirstPartyLink(contact, `/vault?connect=${input.channel}`)
+        ? await mintFirstPartyLink(contact, `/vault?connect=${input.channel}&wizard=1`)
         : null;
       if (vaultLink) {
         return `${CHANNEL_LABEL[input.channel]} needs a one-time login to post ${item.title}. Tap once to save it in your encrypted Vault — your agent will sign in, cache the session, and finish listing automatically:\n${vaultLink}`;
@@ -2548,7 +2581,7 @@ async function runAgentTurn(
 
   try {
     // 1. Load live seller context & recent conversation history in parallel.
-    const [historyRes, vaultRes, profileRes, nodeRes, itemsRes] = await Promise.all([
+    const [historyRes, vaultRes, profileRes, nodeRes, itemsRes, identityRes, addrRes] = await Promise.all([
       admin
         .from("sms_messages")
         .select("id, direction, body, media_urls")
@@ -2562,7 +2595,7 @@ async function runAgentTurn(
         .eq("user_id", contact.user_id),
       admin
         .from("profiles")
-        .select("preferred_channels, onboarded_at")
+        .select("display_name, email, preferred_channels, onboarded_at")
         .eq("id", contact.user_id)
         .maybeSingle(),
       admin
@@ -2577,6 +2610,19 @@ async function runAgentTurn(
         .eq("user_id", contact.user_id)
         .order("created_at", { ascending: false })
         .limit(10),
+      admin
+        .from("seller_identities")
+        .select("handle, display_name, forward_email, phone, ship_from_zip, default_floor_pct, shipping_note")
+        .eq("user_id", contact.user_id)
+        .maybeSingle(),
+      admin
+        .from("addresses")
+        .select("id, name, line1, city, state, postcode, phone")
+        .eq("user_id", contact.user_id)
+        .order("is_default", { ascending: false })
+        .order("created_at", { ascending: true })
+        .limit(1)
+        .maybeSingle(),
     ]);
 
     const historyRows = ((historyRes.data ?? []) as Array<{
@@ -2614,6 +2660,7 @@ async function runAgentTurn(
       vaultAccounts.length > 0;
 
     let activeDraft: AgentStateSnapshot["activeDraft"] = null;
+    let recommendedForDraft: AgentStateSnapshot["recommendedForDraft"] = null;
     if (activeSession?.item_id) {
       const draftItem = await getItemById(contact.user_id, activeSession.item_id);
       if (draftItem) {
@@ -2623,6 +2670,21 @@ async function runAgentTurn(
         const ask = num(activeSession.suggested_price) ?? num(draftItem.list_price);
         const floor = num(activeSession.floor_price) ?? num(draftItem.floor_price);
         const netInfo = ask ? summarizeNetForChannels(ask, chs) : null;
+        const rec = recommendChannelsForGarment({
+          title: draftItem.title,
+          brand: draftItem.brand,
+          category: draftItem.category,
+          condition: draftItem.condition,
+          department: draftItem.department,
+          material: draftItem.material,
+          estimatedPrice: ask,
+          styleCode: draftItem.style_code,
+        });
+        recommendedForDraft = {
+          tier: rec.tier,
+          recommended: rec.recommended,
+          headline: rec.headline,
+        };
         activeDraft = {
           itemId: draftItem.id,
           title: draftItem.title,
@@ -2697,6 +2759,51 @@ async function runAgentTurn(
       };
     });
 
+    const idRow = (identityRes.data ?? null) as {
+      handle?: string | null;
+      display_name?: string | null;
+      forward_email?: string | null;
+      phone?: string | null;
+      ship_from_zip?: string | null;
+      default_floor_pct?: number | null;
+      shipping_note?: string | null;
+    } | null;
+    const addrRow = (addrRes.data ?? null) as {
+      id?: string;
+      name?: string | null;
+      line1?: string | null;
+      city?: string | null;
+      state?: string | null;
+      postcode?: string | null;
+      phone?: string | null;
+    } | null;
+
+    const setupFullName =
+      (
+        idRow?.display_name ??
+        addrRow?.name ??
+        (profileRes.data as { display_name?: string | null } | null)?.display_name ??
+        contact.display_name ??
+        ""
+      ).trim() || null;
+    const setupEmail =
+      (
+        idRow?.forward_email ??
+        (profileRes.data as { email?: string | null } | null)?.email ??
+        ""
+      ).trim() || null;
+    const setupPhone = (idRow?.phone ?? contact.phone ?? addrRow?.phone ?? "").trim() || null;
+    const setupZip = (addrRow?.postcode ?? idRow?.ship_from_zip ?? "").trim() || null;
+    const setupFloorPct =
+      typeof idRow?.default_floor_pct === "number" &&
+      idRow.default_floor_pct >= 40 &&
+      idRow.default_floor_pct <= 99
+        ? idRow.default_floor_pct
+        : 80;
+    const setupMissing: string[] = [];
+    if (!setupFullName) setupMissing.push("full name");
+    if (!setupZip && !addrRow?.line1) setupMissing.push("ship-from address");
+
     const state: AgentStateSnapshot = {
       onboardingDone,
       preferredChannels,
@@ -2706,6 +2813,17 @@ async function runAgentTurn(
       recentItems,
       hasReadyNode: Boolean(nodeRes.data && nodeRes.data.status === "ready"),
       useHouseNode: contact.use_house_node,
+      sellerSetup: {
+        complete: setupMissing.length === 0,
+        missing: setupMissing,
+        fullName: setupFullName,
+        handle: idRow?.handle ?? null,
+        email: setupEmail,
+        phone: setupPhone,
+        shipFromZip: setupZip,
+        defaultFloorPct: setupFloorPct,
+      },
+      recommendedForDraft,
     };
 
     // Helper: match an item by natural query ("jacket", "jeans") or fall back to active draft.
@@ -2754,7 +2872,7 @@ async function runAgentTurn(
         );
         const unconnected = channels.filter((c) => !connectedSet.has(c));
         const connectPath =
-          unconnected.length > 0 ? `/vault?connect=${unconnected.join(",")}` : "/vault";
+          unconnected.length > 0 ? `/vault?connect=${unconnected.join(",")}&wizard=1` : "/vault?wizard=1";
         const link = await mintFirstPartyLink(contact, connectPath);
 
         return {
@@ -2767,13 +2885,15 @@ async function runAgentTurn(
 
       getVaultLink: async (channels) => {
         const path =
-          channels && channels.length > 0 ? `/vault?connect=${channels.join(",")}` : "/vault";
+          channels && channels.length > 0
+            ? `/vault?connect=${channels.join(",")}&wizard=1`
+            : "/vault?wizard=1";
         const link = await mintFirstPartyLink(contact, path);
         return {
           ok: true,
           vaultUrl: link ?? `${siteUrl}${path}`,
           note: link
-            ? "1-click sign-in link straight to encrypted Marketplace Vault."
+            ? "1-click sign-in link straight to encrypted Marketplace Vault with the inline Google/Apple connect modal."
             : "Guest on shared house account — can sign in with email or ask for their own private browser.",
         };
       },
@@ -3162,12 +3282,17 @@ async function runAgentTurn(
       },
 
       createMarketplaceAccounts: async (opts) => {
+        const draftRecChannels = recommendedForDraft
+          ? recommendedForDraft.recommended.filter((c) => !isConsignment(c))
+          : [];
         const targetChannels =
           opts.channels && opts.channels.length > 0
             ? opts.channels
-            : preferredChannels.length > 0
-              ? preferredChannels
-              : DEFAULT_AUTO_ONBOARD_CHANNELS;
+            : draftRecChannels.length > 0 && vaultAccounts.length === 0
+              ? draftRecChannels
+              : preferredChannels.length > 0
+                ? preferredChannels
+                : DEFAULT_AUTO_ONBOARD_CHANNELS;
 
         const outcome = await autoCreateMarketplaceAccountsForUser({
           userId: contact.user_id,
@@ -3341,6 +3466,118 @@ async function runAgentTurn(
           skippedFloor,
           discountPct,
           autopilotUrl: link ?? `${siteUrl}/autopilot`,
+        };
+      },
+
+      saveSellerSetup: async (input) => {
+        const now = new Date().toISOString();
+        const fullName = (input.fullName ?? "").trim().slice(0, 120) || setupFullName;
+        const email = (input.email ?? "").trim().toLowerCase().slice(0, 254) || setupEmail;
+        const phone = (input.phone ?? "").trim().slice(0, 32) || setupPhone || contact.phone;
+        const street = (input.street ?? "").trim().slice(0, 160);
+        const city = (input.city ?? "").trim().slice(0, 80) || addrRow?.city || null;
+        const stateCode = (input.state ?? "").trim().slice(0, 40) || addrRow?.state || null;
+        const zip = (input.zip ?? "").trim().slice(0, 20) || setupZip;
+        const floorPct =
+          typeof input.defaultFloorPct === "number"
+            ? Math.min(99, Math.max(40, Math.round(input.defaultFloorPct)))
+            : setupFloorPct;
+        const shippingNote =
+          input.shippingNote !== undefined
+            ? input.shippingNote.trim().slice(0, 300) || null
+            : idRow?.shipping_note ?? null;
+
+        const handle =
+          (input.handle ? sanitizeHandle(input.handle) : idRow?.handle) ||
+          sanitizeHandle(email || fullName || contact.phone || "seller");
+
+        await admin
+          .from("seller_identities")
+          .upsert(
+            {
+              user_id: contact.user_id,
+              handle,
+              display_name: fullName,
+              forward_email: email,
+              alias_domain: defaultAliasDomain(),
+              phone,
+              ship_from_zip: zip,
+              default_floor_pct: floorPct,
+              shipping_note: shippingNote,
+              auto_forward_mail: Boolean(email),
+              updated_at: now,
+            },
+            { onConflict: "user_id" }
+          );
+
+        if (fullName) {
+          await admin.from("profiles").update({ display_name: fullName }).eq("id", contact.user_id);
+          await admin.from("sms_contacts").update({ display_name: fullName }).eq("id", contact.id);
+        }
+
+        if (street || zip) {
+          const line1 = street || addrRow?.line1 || [city, stateCode, zip].filter(Boolean).join(", ");
+          if (addrRow?.id) {
+            await admin
+              .from("addresses")
+              .update({
+                name: fullName,
+                line1,
+                city,
+                state: stateCode,
+                postcode: zip,
+                country: "US",
+                phone,
+                is_default: true,
+              })
+              .eq("id", addrRow.id)
+              .eq("user_id", contact.user_id);
+          } else {
+            await admin.from("addresses").insert({
+              user_id: contact.user_id,
+              label: "Home",
+              name: fullName,
+              line1,
+              city,
+              state: stateCode,
+              postcode: zip,
+              country: "US",
+              phone,
+              is_default: true,
+            });
+          }
+        }
+
+        if (shippingNote !== null) {
+          await admin
+            .from("listing_defaults")
+            .upsert(
+              {
+                user_id: contact.user_id,
+                footer: shippingNote,
+                updated_at: now,
+              },
+              { onConflict: "user_id" }
+            );
+        }
+
+        const remainingMissing: string[] = [];
+        if (!fullName) remainingMissing.push("full name");
+        if (!zip && !street && !addrRow?.line1) remainingMissing.push("ship-from address");
+
+        return {
+          ok: true,
+          complete: remainingMissing.length === 0,
+          missing: remainingMissing,
+          saved: {
+            fullName,
+            handle,
+            email,
+            phone,
+            shipFromZip: zip,
+            defaultFloorPct: floorPct,
+            shippingNote,
+          },
         };
       },
     };

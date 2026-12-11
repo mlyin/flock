@@ -60,7 +60,7 @@ export default function OnboardingPicker({
         setError(res.error);
         return;
       }
-      router.push(`/vault?connect=${encodeURIComponent(picked.join(","))}`);
+      router.push(`/vault?connect=${encodeURIComponent(picked.join(","))}&wizard=1`);
     });
   }
 
@@ -170,10 +170,11 @@ export default function OnboardingPicker({
   return (
     <section className="onboard-card" aria-label="Choose selling marketplaces">
       <div className="onboard-head">
-        <h2>Where do you want to sell clothes?</h2>
+        <h2>Starting from scratch, or already have accounts?</h2>
         <p>
-          Pick your marketplaces — let Flock create new accounts for you automatically with
-          dedicated emails, or sign in once to accounts you already have.
+          We assume you&apos;re starting fresh unless you already sell on a few apps. Pick platforms
+          below — or upload a photo first so Flock can recommend the highest-converting marketplaces
+          for your piece.
         </p>
       </div>
 
@@ -223,6 +224,9 @@ export default function OnboardingPicker({
               ? `Sign in to existing (${picked.length})`
               : "Sign in to existing"}
         </button>
+        <Link href="/add" className="button button-sm button-quiet">
+          Upload a photo first →
+        </Link>
         <button
           type="button"
           className="button button-sm button-quiet"
