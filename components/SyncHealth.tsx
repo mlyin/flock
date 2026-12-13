@@ -1,20 +1,27 @@
+"use client";
+
+import { useState, useTransition } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
+import {
+  startBrowserSessionSignIn,
+  verifyBrowserSessionSignIn,
+} from "@/app/vault-actions";
+import type { Channel } from "@/lib/fees";
 import type { ChannelHealth } from "@/lib/heartbeat";
 import type { SessionAlert } from "@/lib/session-health";
 import ChannelIcon from "./ChannelIcon";
+import CloudBrowserModal from "./CloudBrowserModal";
 
 /**
  * Says when the always-on node stopped reporting or a Vault marketplace
  * session needs human re-authentication.
  *
- * The only thing on the dashboard whose job is to be noticed by its absence
- * elsewhere. Every failure of an unattended browser — an expired marketplace
- * session, a screen saver occluding Chrome, a macOS update that rebooted the
- * box, a revoked pairing token — presents as silence, and silence looks
- * exactly like a quiet week.
+ * Clicking "Re-sign in" immediately queues `open_login` so the cloud browser
+ * pre-loads that exact marketplace's login screen inside `CloudBrowserModal`,
+ * detects sign-in automatically, and lets the seller keep connecting the rest.
  *
- * Renders nothing while everything is fine. A panel that is always on screen
- * saying "all good" is one nobody reads on the day it says otherwise.
+ * Renders nothing while everything is fine.
  */
 export default function SyncHealth({
   health,
@@ -25,9 +32,30 @@ export default function SyncHealth({
   sessionAlerts?: SessionAlert[];
   hasReadyNode?: boolean;
 }) {
+  const router = useRouter();
+  const [pending, start] = useTransition();
+  const [modalOpen, setModalOpen] = useState(false);
+  const [activeChannel, setActiveChannel] = useState<Channel | undefined>(undefined);
+  const [error, setError] = useState<string | null>(null);
+
   const wrong = health.filter((h) => h.state === "silent" || h.state === "erroring");
   const needsReauth = sessionAlerts.filter((a) => a.state === "needs_reauth");
   if (wrong.length === 0 && needsReauth.length === 0) return null;
+
+  const reauthChannels = needsReauth.map((a) => a.channel);
+
+  function openReauthModal(channel: Channel) {
+    setError(null);
+    setActiveChannel(channel);
+    start(async () => {
+      const res = await startBrowserSessionSignIn(channel);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setModalOpen(true);
+    });
+  }
 
   return (
     <>
@@ -47,7 +75,27 @@ export default function SyncHealth({
               Offers, messages, and sale detection pause while a marketplace session is expired or
               waiting for 2FA. Sign in once and your cloud browser keeps it alive.
             </p>
+            {hasReadyNode && needsReauth.length > 1 && (
+              <div style={{ marginTop: 10 }}>
+                <button
+                  type="button"
+                  className="button button-sm"
+                  disabled={pending}
+                  onClick={() => openReauthModal(needsReauth[0].channel)}
+                >
+                  {pending
+                    ? "Loading login page…"
+                    : `Sign in to all ${needsReauth.length} one by one →`}
+                </button>
+              </div>
+            )}
           </div>
+
+          {error && (
+            <p className="muted" style={{ margin: "6px 0 0" }}>
+              {error}
+            </p>
+          )}
 
           <ul className="delist-list">
             {needsReauth.map((alert) => (
@@ -60,14 +108,14 @@ export default function SyncHealth({
                 <div className="delist-actions">
                   {hasReadyNode ? (
                     <>
-                      <a
-                        href={alert.launchUrl}
-                        target="_blank"
-                        rel="noreferrer"
+                      <button
+                        type="button"
                         className="button button-sm"
+                        disabled={pending}
+                        onClick={() => openReauthModal(alert.channel)}
                       >
-                        Re-sign in ↗
-                      </a>
+                        {pending && activeChannel === alert.channel ? "Opening…" : "Re-sign in"}
+                      </button>
                       <Link href={alert.vaultUrl} className="pill">
                         Vault
                       </Link>
@@ -116,6 +164,24 @@ export default function SyncHealth({
           </ul>
         </section>
       )}
+
+      <CloudBrowserModal
+        open={modalOpen}
+        channels={reauthChannels}
+        initialChannel={activeChannel}
+        mode="sso"
+        onClose={() => {
+          setModalOpen(false);
+          router.refresh();
+        }}
+        onActivateChannel={async (ch) => {
+          await startBrowserSessionSignIn(ch);
+        }}
+        onVerifyChannel={async (ch) => {
+          await verifyBrowserSessionSignIn(ch);
+          router.refresh();
+        }}
+      />
     </>
   );
 }

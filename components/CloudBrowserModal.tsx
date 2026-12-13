@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import ChannelIcon from "@/components/ChannelIcon";
+import { getVaultCredentials } from "@/app/vault-actions";
 import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
 import { VAULT_CHANNEL_SHORT } from "@/lib/vault";
 import "./cloud-browser-modal.css";
@@ -11,6 +13,8 @@ export type CloudBrowserModalMode = "sso" | "create_account" | "watch";
 export type CloudBrowserModalProps = {
   open: boolean;
   channels: Channel[];
+  /** Optional channel to start on when opening a multi-channel list. */
+  initialChannel?: Channel;
   mode: CloudBrowserModalMode;
   onClose: () => void;
   /** Opens the given marketplace login/signup page inside the live cloud browser. */
@@ -31,13 +35,16 @@ export type CloudBrowserModalProps = {
 export default function CloudBrowserModal({
   open,
   channels,
+  initialChannel,
   mode,
   onClose,
   onActivateChannel,
   onVerifyChannel,
 }: CloudBrowserModalProps) {
+  const router = useRouter();
   const [stepIdx, setStepIdx] = useState(0);
   const [completed, setCompleted] = useState<Channel[]>([]);
+  const [connectedSet, setConnectedSet] = useState<Set<Channel>>(new Set());
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -45,11 +52,52 @@ export default function CloudBrowserModal({
 
   useEffect(() => {
     if (!open) return;
-    setStepIdx(0);
+    const startIdx = initialChannel ? Math.max(0, channels.indexOf(initialChannel)) : 0;
+    setStepIdx(startIdx);
     setCompleted([]);
+    setConnectedSet(new Set());
     setLoaded(false);
     setBusy(false);
-  }, [open, channelKey, mode]);
+  }, [open, channelKey, initialChannel, mode]);
+
+  // Poll vault_credentials every 2.5s while the modal is open so the instant
+  // worker.mjs auto-detects a completed sign-in, the modal flips to green and
+  // invites the seller to keep connecting the next marketplace.
+  useEffect(() => {
+    if (!open || channels.length === 0) return;
+    let alive = true;
+
+    const poll = async () => {
+      try {
+        const creds = await getVaultCredentials();
+        if (!alive) return;
+        const nextConnected = new Set<Channel>(
+          creds
+            .filter((c) => c.sessionStatus === "connected")
+            .map((c) => c.channel)
+        );
+        setConnectedSet(nextConnected);
+        setCompleted((prev) => {
+          const merged = new Set(prev);
+          for (const ch of channels) {
+            if (nextConnected.has(ch)) merged.add(ch);
+          }
+          return merged.size === prev.length ? prev : [...merged];
+        });
+      } catch {
+        // Ignore transient network hiccups while polling.
+      }
+    };
+
+    void poll();
+    const timer = setInterval(() => {
+      void poll();
+    }, 2_500);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [open, channelKey]);
 
   useEffect(() => {
     if (!open) return;
@@ -68,8 +116,16 @@ export default function CloudBrowserModal({
   if (!open) return null;
 
   const current: Channel | null = channels[stepIdx] ?? channels[0] ?? null;
-  const nextChannel: Channel | null = channels[stepIdx + 1] ?? null;
+  const currentConnected = Boolean(current && connectedSet.has(current));
+  const nextUnconnectedIdx = channels.findIndex(
+    (ch, idx) => idx !== stepIdx && !connectedSet.has(ch) && !completed.includes(ch)
+  );
+  const nextChannel: Channel | null =
+    nextUnconnectedIdx >= 0
+      ? channels[nextUnconnectedIdx]
+      : channels[stepIdx + 1] ?? null;
   const multi = channels.length > 1;
+  const allDone = channels.length > 0 && channels.every((ch) => connectedSet.has(ch));
 
   const title = !current
     ? "Cloud browser"
@@ -81,12 +137,12 @@ export default function CloudBrowserModal({
 
   const subtitle =
     mode === "create_account"
-      ? "Complete any CAPTCHA or SMS check below — your dedicated email and encrypted Vault password are already pre-filled."
+      ? "Complete any CAPTCHA or SMS check below — Flock detects completion automatically so you can keep connecting."
       : stepIdx === 0
         ? multi
-          ? "Sign in with Google or Apple once below — your Google session stays signed in so the remaining marketplaces take one tap each."
-          : "Sign in with Google or Apple once below — Flock keeps the browser session alive with zero passwords saved."
-        : "Your Google session is already active in this browser — tap Continue with Google below, then move on.";
+          ? "Sign in below — Flock detects login automatically and lets you step through the remaining marketplaces one by one."
+          : "Sign in below — Flock detects login automatically and keeps your session alive with zero passwords saved."
+        : "Your Google session stays active in this browser — sign in below and Flock will detect it automatically.";
 
   async function handleJumpTo(idx: number) {
     const target = channels[idx];
@@ -102,20 +158,44 @@ export default function CloudBrowserModal({
     }
   }
 
+  async function handleAdvanceNext() {
+    if (busy) return;
+    if (nextUnconnectedIdx >= 0) {
+      await handleJumpTo(nextUnconnectedIdx);
+      return;
+    }
+    if (stepIdx + 1 < channels.length) {
+      await handleJumpTo(stepIdx + 1);
+      return;
+    }
+    router.refresh();
+    onClose();
+  }
+
   async function handleConfirmStep() {
     if (!current || busy) return;
+    if (currentConnected) {
+      await handleAdvanceNext();
+      return;
+    }
     setBusy(true);
     try {
       if (onVerifyChannel) {
         await onVerifyChannel(current);
       }
       setCompleted((prev) => (prev.includes(current) ? prev : [...prev, current]));
-      if (nextChannel) {
+      if (nextUnconnectedIdx >= 0) {
+        setStepIdx(nextUnconnectedIdx);
+        if (onActivateChannel) {
+          await onActivateChannel(channels[nextUnconnectedIdx]);
+        }
+      } else if (nextChannel) {
         setStepIdx((i) => i + 1);
         if (onActivateChannel) {
           await onActivateChannel(nextChannel);
         }
       } else {
+        router.refresh();
         onClose();
       }
     } finally {
@@ -151,7 +231,7 @@ export default function CloudBrowserModal({
           </div>
 
           <div className="cbm-head-actions">
-            {current && onVerifyChannel && (
+            {current && (onVerifyChannel || currentConnected) && (
               <button
                 type="button"
                 className="button button-sm"
@@ -159,10 +239,14 @@ export default function CloudBrowserModal({
                 onClick={handleConfirmStep}
               >
                 {busy
-                  ? "Verifying…"
-                  : nextChannel
-                    ? `I'm signed in · Next: ${VAULT_CHANNEL_SHORT[nextChannel]} →`
-                    : "I'm signed in — verify ✓"}
+                  ? "Loading…"
+                  : currentConnected
+                    ? nextUnconnectedIdx >= 0
+                      ? `Keep connecting · ${VAULT_CHANNEL_SHORT[channels[nextUnconnectedIdx]]} →`
+                      : "All set — Done ✓"
+                    : nextChannel
+                      ? `I'm signed in · Next: ${VAULT_CHANNEL_SHORT[nextChannel]} →`
+                      : "I'm signed in — verify ✓"}
               </button>
             )}
             <a
@@ -214,6 +298,55 @@ export default function CloudBrowserModal({
               );
             })}
           </nav>
+        )}
+
+        {current && (
+          <div
+            className={currentConnected ? "cbm-live-bar cbm-live-bar-ok" : "cbm-live-bar"}
+            role="status"
+            aria-live="polite"
+          >
+            {currentConnected ? (
+              <>
+                <span>
+                  <strong>✓ {CHANNEL_LABEL[current]} is connected!</strong>{" "}
+                  {allDone
+                    ? "Every selected marketplace is ready."
+                    : nextUnconnectedIdx >= 0
+                      ? `Want to keep connecting ${VAULT_CHANNEL_SHORT[channels[nextUnconnectedIdx]]} next?`
+                      : "You're ready to upload and list."}
+                </span>
+                <div className="cbm-live-actions">
+                  {nextUnconnectedIdx >= 0 ? (
+                    <button
+                      type="button"
+                      className="button button-sm"
+                      disabled={busy}
+                      onClick={handleAdvanceNext}
+                    >
+                      Keep connecting · {VAULT_CHANNEL_SHORT[channels[nextUnconnectedIdx]]} →
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="button button-sm button-quiet"
+                    onClick={() => {
+                      router.refresh();
+                      onClose();
+                    }}
+                  >
+                    {allDone ? "Done ✓" : "Finish for now"}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <span>
+                <span className="cbm-dot" aria-hidden="true" />
+                Waiting for you to sign in to <strong>{CHANNEL_LABEL[current]}</strong> — Flock
+                detects login automatically once you land inside your account.
+              </span>
+            )}
+          </div>
         )}
 
         <div className="cbm-frame-wrap">

@@ -159,6 +159,51 @@
   font-weight: 700;
 }
 
+.cbm-live-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 18px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--ink-2);
+  background: var(--surface);
+  border-bottom: 1px solid var(--rule);
+}
+
+.cbm-live-bar strong {
+  color: var(--ink);
+}
+
+.cbm-live-bar-ok {
+  background: var(--sage-soft);
+  color: var(--sage);
+  border-bottom-color: var(--sage);
+}
+
+.cbm-live-bar-ok strong {
+  color: var(--sage);
+}
+
+.cbm-live-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cbm-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: 999px;
+  background: var(--ochre);
+  vertical-align: middle;
+}
+
 .cbm-frame-wrap {
   position: relative;
   flex: 1;
