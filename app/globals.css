@@ -4269,26 +4269,26 @@ th input[data-bulk-all] { cursor: pointer; accent-color: var(--sage); }
   gap: 10px;
   padding: 12px 14px;
   border-radius: 10px;
-  background: var(--bg-soft, #FAFAF8);
-  border: 1px solid var(--line, #E6E6E0);
+  background: var(--surface);
+  border: 1px solid var(--rule);
 }
 
 .vault-sso-note {
   margin: 0;
   font-size: 13px;
   line-height: 1.48;
-  color: var(--muted, #5C5C57);
+  color: var(--ink-2);
 }
 
 .vault-sso-note strong {
-  color: var(--ink, #111111);
+  color: var(--ink);
 }
 
 .vault-sso-divider {
   display: flex;
   align-items: center;
   gap: 10px;
-  color: var(--muted, #878780);
+  color: var(--ink-3);
   font-size: 12px;
 }
 
@@ -4297,7 +4297,7 @@ th input[data-bulk-all] { cursor: pointer; accent-color: var(--sage); }
   content: "";
   flex: 1;
   height: 1px;
-  background: var(--line, #E6E6E0);
+  background: var(--rule);
 }
 
 .vault-field {

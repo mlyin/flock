@@ -147,6 +147,25 @@ const VAULT_ALLOWED_HOSTS = {
   therealreal: ["therealreal.com"],
 };
 
+function isAuthLikeUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const p = `${u.pathname}${u.search}`.toLowerCase();
+    return /\/(login|log-in|signin|sign-in|sign_in|signup|sign-up|sign_up|register|reg|verify|verification|check[-_]?email|check[-_]?inbox|magic|oauth|challenge|captcha|consent)/.test(
+      p
+    );
+  } catch {
+    return true;
+  }
+}
+
+function findMatchingChannelTabs(context, excludePage, channel) {
+  return context
+    .pages()
+    .filter((p) => p !== excludePage && isAllowedVaultOrigin(p.url(), channel))
+    .reverse(); // newest first
+}
+
 function isAllowedVaultOrigin(currentUrl, channel) {
   const allowed = VAULT_ALLOWED_HOSTS[channel];
   if (!allowed) return false;
@@ -866,13 +885,17 @@ async function handleNodeTask(context, task) {
       // inside the seller's persistent cloud Chrome and leave it untouched in front
       // so the seller can click Continue with Google/Apple with zero cursor interference.
       if (mode === "open_login") {
-        const existingTab = context
-          .pages()
-          .find((p) => p !== page && isAllowedVaultOrigin(p.url(), task.channel));
+        const matchingTabs = findMatchingChannelTabs(context, page, task.channel);
+        const signedInTab = matchingTabs.find((p) => !isAuthLikeUrl(p.url()));
+        const existingTab = signedInTab || matchingTabs[0];
         let targetPage = page;
         if (existingTab) {
           await page.close().catch(() => {});
           targetPage = existingTab;
+          // If the only open tab is a stale/stuck verification screen, reset it to loginUrl.
+          if (!signedInTab && /verify|check|inbox|magic/i.test(targetPage.url())) {
+            await targetPage.goto(loginUrl, { waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => {});
+          }
         } else {
           await targetPage.goto(loginUrl, { waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => {});
         }
@@ -890,28 +913,36 @@ async function handleNodeTask(context, task) {
       }
 
       // Mode 2: Verify an interactive Google / Apple browser session without entering
-      // any credentials. Reuses the seller's open marketplace tab if present.
+      // any credentials. Prefers the newest non-login tab for this channel (never a
+      // stale leftover "Check your inbox" / signup tab), or falls back to the
+      // channel's authenticated closet/home URL using shared browser cookies.
       if (mode === "verify_session") {
-        const existingTab = context
-          .pages()
-          .find((p) => p !== page && isAllowedVaultOrigin(p.url(), task.channel));
+        const matchingTabs = findMatchingChannelTabs(context, page, task.channel);
+        const nonAuthTab = matchingTabs.find((p) => !isAuthLikeUrl(p.url()));
         let targetPage = page;
         let skipNavigate = false;
-        if (existingTab) {
+        let verifyStartUrl = CLOSET_URL[task.channel] || loginUrl;
+
+        if (nonAuthTab) {
           await page.close().catch(() => {});
-          targetPage = existingTab;
+          targetPage = nonAuthTab;
           skipNavigate = true;
+          await targetPage.bringToFront().catch(() => {});
+        } else {
+          // No non-auth tab open — navigate fresh tab to the authenticated closet/home URL
+          // so persistent session cookies show the signed-in UI instead of a stale login screen.
+          verifyStartUrl = CLOSET_URL[task.channel] || loginUrl;
         }
 
         const verifyPrompt = [
           `Check whether this browser is currently signed in to ${task.channel}.`,
           "Do NOT type any email or password, and do NOT click login/OAuth buttons.",
-          "If the page shows a signed-in state (account avatar, profile menu, selling dashboard, home feed, inbox, or list-an-item UI — and NOT a sign-in / create-account screen), reply immediately: DONE: signed in.",
-          "If the page is still on a login screen, Google/Apple sign-in prompt, or CAPTCHA, reply immediately: BLOCKED: still on sign-in screen.",
+          "If the page shows a signed-in state (account avatar, profile menu, 'Sell now' / 'Log out' menu, greeting with user name, selling dashboard, home feed, inbox, or list-an-item UI — and NOT a sign-in / create-account screen), reply immediately: DONE: signed in.",
+          "If the page is still on a login screen, email verification screen, Google/Apple sign-in prompt, or CAPTCHA, reply immediately: BLOCKED: still on sign-in screen.",
         ].join("\n");
 
         const { signal } = await runPixelLoop(targetPage, {
-          startUrl: loginUrl,
+          startUrl: verifyStartUrl,
           prompt: verifyPrompt,
           channel: task.channel,
           allowVaultSignIn: false,
@@ -920,16 +951,25 @@ async function handleNodeTask(context, task) {
         });
 
         if (signal.kind === "done") {
+          // Clean up stale auth/signup/check-inbox tabs for this channel so they don't pile up.
+          for (const stale of matchingTabs) {
+            if (stale !== targetPage && isAuthLikeUrl(stale.url())) {
+              await stale.close().catch(() => {});
+            }
+          }
           await api(`/api/ext/tasks/${task.id}`, {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({
               ok: true,
               status: "done",
-              result: { signedIn: true, authMethod: "browser_session" },
+              result: { signedIn: true, authMethod: "browser_session", url: targetPage.url() },
             }),
           });
         } else {
+          if (targetPage === page) {
+            await page.close().catch(() => {});
+          }
           await api(`/api/ext/tasks/${task.id}`, {
             method: "POST",
             headers: { "content-type": "application/json" },
