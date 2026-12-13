@@ -138,7 +138,7 @@ async function provisionHouse() {
   const cipher = createCipheriv("aes-256-gcm", key, iv);
   const ct = Buffer.concat([cipher.update(prov.password, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
-  const passwordEnc = `v1:${iv.toString("base64")}:${tag.toString("base64")}:${ct.toString("base64")}`;
+  const passwordEnc = `v1.${iv.toString("base64")}.${tag.toString("base64")}.${ct.toString("base64")}`;
 
   const { error: nodeErr } = await admin.from("nodes").upsert(
     {
