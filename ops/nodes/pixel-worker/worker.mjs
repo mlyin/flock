@@ -1061,11 +1061,12 @@ async function handleNodeTask(context, task) {
             await extra.close().catch(() => {});
           }
         }
-        // Always navigate straight to loginUrl so clicking "Re-sign in" on eBay,
-        // Mercari, Grailed, Vinted, etc. immediately pre-loads that site's login
-        // screen (if already signed in, the site redirects to the signed-in view
-        // and the watcher auto-detects it within ~3 seconds).
-        await targetPage.goto(loginUrl, { waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => {});
+        // Bring the tab to front IMMEDIATELY so the user sees the switch in ~1-3s
+        // instead of staring at the previous marketplace while the new page loads.
+        await targetPage.bringToFront().catch(() => {});
+        // Navigate straight to loginUrl using `commit` so slow sites never stall
+        // task completion or login watching while images/scripts finish loading.
+        await targetPage.goto(loginUrl, { waitUntil: "commit", timeout: 15_000 }).catch(() => {});
         await targetPage.bringToFront().catch(() => {});
         startLoginWatcher(task.channel);
         await api(`/api/ext/tasks/${task.id}`, {

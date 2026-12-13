@@ -35,18 +35,22 @@ export default function SyncHealth({
   const router = useRouter();
   const [pending, start] = useTransition();
   const [modalOpen, setModalOpen] = useState(false);
+  const [modalChannels, setModalChannels] = useState<Channel[]>([]);
   const [activeChannel, setActiveChannel] = useState<Channel | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
 
   const wrong = health.filter((h) => h.state === "silent" || h.state === "erroring");
   const needsReauth = sessionAlerts.filter((a) => a.state === "needs_reauth");
-  if (wrong.length === 0 && needsReauth.length === 0) return null;
+  if (!modalOpen && wrong.length === 0 && needsReauth.length === 0) return null;
 
   const reauthChannels = needsReauth.map((a) => a.channel);
 
   function openReauthModal(channel: Channel) {
     setError(null);
     setActiveChannel(channel);
+    setModalChannels(
+      reauthChannels.includes(channel) ? reauthChannels : [channel, ...reauthChannels]
+    );
     start(async () => {
       const res = await startBrowserSessionSignIn(channel);
       if (!res.ok) {
@@ -167,7 +171,7 @@ export default function SyncHealth({
 
       <CloudBrowserModal
         open={modalOpen}
-        channels={reauthChannels}
+        channels={modalChannels.length > 0 ? modalChannels : reauthChannels}
         initialChannel={activeChannel}
         mode="sso"
         onClose={() => {

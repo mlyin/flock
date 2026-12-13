@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import ChannelIcon from "@/components/ChannelIcon";
 import { getVaultCredentials } from "@/app/vault-actions";
@@ -49,16 +49,21 @@ export default function CloudBrowserModal({
   const [busy, setBusy] = useState(false);
 
   const channelKey = channels.join(",");
+  const wasOpenRef = useRef(false);
 
+  // Only initialize step state when opening the modal (false -> true), so
+  // background revalidatePath() refreshes never reset the user's active tab.
   useEffect(() => {
-    if (!open) return;
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!justOpened) return;
     const startIdx = initialChannel ? Math.max(0, channels.indexOf(initialChannel)) : 0;
     setStepIdx(startIdx);
     setCompleted([]);
     setConnectedSet(new Set());
     setLoaded(false);
     setBusy(false);
-  }, [open, channelKey, initialChannel, mode]);
+  }, [open, channelKey, initialChannel, mode, channels]);
 
   // Poll vault_credentials every 2.5s while the modal is open so the instant
   // worker.mjs auto-detects a completed sign-in, the modal flips to green and
