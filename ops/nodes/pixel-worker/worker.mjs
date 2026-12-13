@@ -641,6 +641,29 @@ function extractInteractionText(interaction) {
  * screenshot -> `ai.interactions.create` (`computer_use` browser tool) ->
  * Playwright mouse/keyboard -> `function_result` + `previous_interaction_id`.
  */
+/**
+ * Whether a Gemini `require_confirmation` safety decision may be auto-acknowledged
+ * without a live human prompt. Intentionally narrow:
+ *   - only when the seller opted into auto-publish (`allowAutoPublish`, i.e. the
+ *     fill job's server-decided `autoSubmit`), and
+ *   - only for the "submit / publish user content" category (Gemini's Data-1).
+ * CAPTCHA / robot checks, legal terms, consent, financial, identity and account
+ * actions are never auto-acknowledged here — they stay human-gated and keep
+ * surfacing as `needs_seller`.
+ */
+function isAutoPublishConfirmation(safety, allowAutoPublish) {
+  if (!allowAutoPublish || !safety || safety.decision !== "require_confirmation") return false;
+  const reason = String(safety.explanation ?? "").toLowerCase();
+  if (
+    /captcha|robot|human.?verification|anti.?bot|turnstile|legal|terms|consent|agreement|cookie|financial|payment|purchase|card|ssn|tax|identity|id check|bank|2fa|otp|verification code|sign.?in|log ?in|account/i.test(
+      reason
+    )
+  ) {
+    return false;
+  }
+  return /publish|submit|post|content|list/i.test(reason);
+}
+
 async function runPixelLoop(
   page,
   {
@@ -649,6 +672,7 @@ async function runPixelLoop(
     stagedFiles = [],
     channel = null,
     allowVaultSignIn = false,
+    allowAutoPublish = false,
     skipNavigate = false,
     detectPublishedUrl = false,
     maxSteps = MAX_STEPS,
@@ -714,7 +738,8 @@ async function runPixelLoop(
       for (const call of calls) {
         const args = call.arguments || {};
         const safety = args.safety_decision;
-        if (safety?.decision === "require_confirmation") {
+        const autoConfirm = isAutoPublishConfirmation(safety, allowAutoPublish);
+        if (safety?.decision === "require_confirmation" && !autoConfirm) {
           const reason = safety.explanation || `Safety confirmation required for ${call.name}`;
           trace.push(`safety_pause:${reason.slice(0, 80)}`);
           return {
@@ -726,8 +751,9 @@ async function runPixelLoop(
         }
 
         const intent = args.intent ? ` (${String(args.intent).slice(0, 50)})` : "";
-        trace.push(`${call.name}${intent}`);
+        trace.push(`${call.name}${intent}${autoConfirm ? " [auto-acknowledged publish]" : ""}`);
         const actionResult = {};
+        if (autoConfirm) actionResult.safety_acknowledgement = true;
         try {
           await executePixelCall(page, call.name, args, vaultCtx);
         } catch (err) {
@@ -835,6 +861,10 @@ async function handleFillJob(context, job) {
       stagedFiles: staged.files,
       channel: payload.channel,
       allowVaultSignIn: true,
+      // The seller's standing consent to auto-publish (`autoSubmit`, decided by
+      // the server and never true for Facebook/Mercari) is the human
+      // confirmation that acknowledges Gemini's publish safety gate.
+      allowAutoPublish: job.autoSubmit,
       detectPublishedUrl: true,
     });
 
