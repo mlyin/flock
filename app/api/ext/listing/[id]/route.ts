@@ -1,5 +1,6 @@
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { CORS, json, unauthorized, verifyToken } from "@/lib/exttoken";
+import { callerScopeUserIds } from "@/lib/house";
 import { brandCandidates } from "@/lib/matching";
 
 export const dynamic = "force-dynamic";
@@ -16,11 +17,15 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   const { id } = await params;
   const admin = supabaseAdmin();
 
+  // The house node may read house-opted-in sellers' listings; everyone else
+  // is scoped to themselves. Degrades to [userId] before 0049 runs.
+  const scope = await callerScopeUserIds(userId);
+
   const { data: listing, error } = await admin
     .from("listings")
     .select("id, channel, status, title, description, price, shipping_price, draft, item_id")
     .eq("id", id)
-    .eq("user_id", userId) // bearer callers have no session; scope explicitly
+    .in("user_id", scope) // bearer callers have no session; scope explicitly
     .maybeSingle();
 
   if (error) return json({ error: error.message }, 500);

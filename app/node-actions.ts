@@ -21,6 +21,7 @@ import {
   retireNodeContainer,
   revokeTokenById,
 } from "@/lib/nodes-server";
+import { houseSellingForUser } from "@/lib/house";
 import { standing } from "@/lib/plan";
 import { decryptToken, encryptToken, tokenEncryptionReady } from "@/lib/secrets";
 import { supabaseAdmin, supabaseServer } from "@/lib/supabase/server";
@@ -452,7 +453,16 @@ export async function queueFills(listingIds: string[]): Promise<QueueOutcome> {
   if (!user) return { ok: false, queued: 0, skipped: 0, error: "You're signed out." };
 
   const node = await getNode();
-  if (!node || !usable(node.status) || node.tokenRevoked) {
+  const ownNodeReady = Boolean(node && usable(node.status) && !node.tokenRevoked);
+
+  // Managed House Selling: a seller opted into house selling has no browser of
+  // their own — the shared house node takes their fills instead. Their own
+  // node, if they later create one, always wins.
+  let houseNodeReady = false;
+  if (!ownNodeReady) {
+    houseNodeReady = (await houseSellingForUser(user.id)).hasReadyHouseNode;
+  }
+  if (!ownNodeReady && !houseNodeReady) {
     return { ok: false, queued: 0, skipped: 0, error: "Create your browser in Settings first." };
   }
 

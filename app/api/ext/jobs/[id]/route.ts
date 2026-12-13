@@ -1,5 +1,6 @@
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { CORS, json, unauthorized, verifyTokenDetailed } from "@/lib/exttoken";
+import { callerScopeUserIds } from "@/lib/house";
 import { classifyOutcome, type FillResult } from "@/lib/nodes";
 import { notifySmsJobOutcome } from "@/lib/sms-server";
 import type { Channel } from "@/lib/fees";
@@ -43,14 +44,23 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
   const admin = supabaseAdmin();
 
+  // The house node may report outcomes for house-opted-in sellers' jobs;
+  // everyone else is scoped to themselves. Degrades to [who.userId] before 0049.
+  const scope = await callerScopeUserIds(who.userId);
+
   // Scope by hand. A bearer token names a user, not a row.
   const { data: job } = await admin
     .from("fill_jobs")
-    .select("id, status, listing_id, channel, auto_submit, node_id")
+    .select("id, status, listing_id, channel, auto_submit, node_id, user_id")
     .eq("id", id)
-    .eq("user_id", who.userId)
+    .in("user_id", scope)
     .maybeSingle();
   if (!job) return json({ error: "Not found." }, 404);
+
+  // The job's real owner. For a personal node this equals the caller; for the
+  // house node it's the house-opted-in seller, so attribution and status writes
+  // apply to the seller, not the house account.
+  const ownerId = job.user_id as string;
 
   if (job.status === "published") return json({ ok: true, status: "published" });
   if (job.status !== "running" && job.status !== "filled") {
@@ -66,7 +76,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       .from("listings")
       .select("status, url")
       .eq("id", job.listing_id)
-      .eq("user_id", who.userId)
+      .eq("user_id", ownerId)
       .maybeSingle();
     if (listing?.status === "live" && listing.url) publishedUrl = listing.url;
   }
@@ -104,7 +114,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       .from("fill_reports")
       .select("id")
       .eq("id", body.reportId)
-      .eq("user_id", who.userId)
+      .eq("user_id", ownerId)
       .eq("listing_id", job.listing_id)
       .maybeSingle();
     reportId = report?.id ?? null;
@@ -132,11 +142,11 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       finished_at: new Date().toISOString(),
     })
     .eq("id", id)
-    .eq("user_id", who.userId);
+    .eq("user_id", ownerId);
   if (error) return json({ error: error.message }, 500);
 
   await notifySmsJobOutcome({
-    userId: who.userId,
+    userId: ownerId,
     listingId: job.listing_id as string,
     channel: job.channel as Channel,
     status,

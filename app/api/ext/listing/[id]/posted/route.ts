@@ -1,5 +1,6 @@
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { CORS, json, unauthorized, verifyToken } from "@/lib/exttoken";
+import { callerScopeUserIds } from "@/lib/house";
 import { closeOpenJobsForListing } from "@/lib/nodes-server";
 import { notifySmsListingPublished } from "@/lib/sms-server";
 
@@ -19,7 +20,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
   const { id } = await params;
   const body = (await request.json().catch(() => ({}))) as { url?: string; external_id?: string };
-
   // Only accept a marketplace URL, so a compromised extension can't turn this
   // into a way to write arbitrary links into someone's inventory.
   let url: string | null = null;
@@ -57,20 +57,31 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   // scoped by hand, the same way every other bearer route has to.
   const admin = supabaseAdmin();
 
+  // The house node may record publishes for house-opted-in sellers' listings;
+  // everyone else is scoped to themselves. Degrades to [userId] before 0049.
+  const scope = await callerScopeUserIds(userId);
+
   const { data: already } = await admin
     .from("listings")
-    .select("status, item_id")
+    .select("status, item_id, user_id")
     .eq("id", id)
-    .eq("user_id", userId)
+    .in("user_id", scope)
     .maybeSingle();
+
+  if (!already) return json({ error: "Not found." }, 404);
+
+  // The listing's real owner. For a personal node this equals the caller; for
+  // the house node it's the house-opted-in seller the listing belongs to, so
+  // the plan cap, item status and SMS attribution all apply to the seller.
+  const ownerId = already.user_id as string;
 
   // A listing that's already live holds its slot; re-recording a URL for it
   // must not be refused as though the seller were spending a new one.
-  if (already && already.status !== "live") {
+  if (already.status !== "live") {
     const { data: profile } = await admin
       .from("profiles")
       .select("plan, beta")
-      .eq("id", userId)
+      .eq("id", ownerId)
       .maybeSingle();
 
     const { data: plan } = await admin
@@ -93,7 +104,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       const { data: live } = await admin
         .from("listings")
         .select("item_id")
-        .eq("user_id", userId)
+        .eq("user_id", ownerId)
         .eq("status", "live");
 
       const garments = new Set((live ?? []).map((l) => l.item_id));
@@ -124,7 +135,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       posted_via: "extension",
     })
     .eq("id", id)
-    .eq("user_id", userId);
+    .eq("user_id", ownerId);
 
   if (error) return json({ error: error.message }, 500);
 
@@ -134,7 +145,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   // markListed does the same, with a URL they pasted). Best-effort — a job
   // that fails to close is a stale row on the dashboard, not a wrong listing
   // state.
-  await closeOpenJobsForListing(userId, id, "published");
+  await closeOpenJobsForListing(ownerId, id, "published");
 
   // Anything with a live listing is no longer a draft garment.
   //
@@ -150,7 +161,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     .from("listings")
     .select("item_id")
     .eq("id", id)
-    .eq("user_id", userId)
+    .eq("user_id", ownerId)
     .maybeSingle();
 
   if (listing) {
@@ -158,10 +169,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       .from("items")
       .update({ status: "listed" })
       .eq("id", listing.item_id)
-      .eq("user_id", userId);
+      .eq("user_id", ownerId);
   }
 
-  await notifySmsListingPublished(userId, id, url);
+  await notifySmsListingPublished(ownerId, id, url);
 
   return json({ ok: true });
 }

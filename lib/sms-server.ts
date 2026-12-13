@@ -48,6 +48,7 @@ import {
   suggestSmsPricing,
 } from "./sms";
 import { extractOnboardingChannels, formatMarketplaceNames } from "./vault";
+import { resolveHouseUserId } from "./house";
 import { nodeTicketSigningSecret, signWebLoginTicket } from "./vault-server";
 import {
   runConversationalSmsAgent,
@@ -141,34 +142,6 @@ function generatePairingToken(): string {
     .slice(0, 24)
     .match(/.{1,6}/g)!
     .join("-");
-}
-
-/** Find the Flock user_id owning the house account / house browser node. */
-export async function resolveHouseUserId(): Promise<string | null> {
-  const envId = (process.env.FLOCK_HOUSE_USER_ID ?? "").trim();
-  if (envId) return envId;
-
-  const admin = supabaseAdmin();
-  const { data: houseNode } = await admin
-    .from("nodes")
-    .select("user_id")
-    .eq("is_house", true)
-    .in("status", ["ready", "paused", "provisioning"])
-    .limit(1)
-    .maybeSingle();
-
-  if (houseNode?.user_id) return houseNode.user_id as string;
-
-  // Fallback for single-owner dogfooding before is_house is flipped: if there is
-  // exactly one ready node in the deployment, use its owner.
-  const { data: single } = await admin
-    .from("nodes")
-    .select("user_id")
-    .eq("status", "ready")
-    .limit(2);
-  if (single && single.length === 1) return single[0].user_id as string;
-
-  return null;
 }
 
 /** Look up or auto-register a phone contact under the house Flock account. */

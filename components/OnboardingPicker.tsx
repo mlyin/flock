@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import ChannelIcon from "@/components/ChannelIcon";
 import CloudBrowserModal from "@/components/CloudBrowserModal";
-import { startBulkAssistedAccountCreation } from "@/app/identity-actions";
+import { optIntoHouseSelling, startBulkAssistedAccountCreation } from "@/app/identity-actions";
 import type { AutoOnboardQueuedAccount } from "@/lib/auto-onboard";
 import type { Channel } from "@/lib/fees";
 import { VAULT_CHANNELS, VAULT_CHANNEL_SHORT, formatMarketplaceNames } from "@/lib/vault";
@@ -37,6 +37,9 @@ export default function OnboardingPicker({
     alreadyConnected: Channel[];
     hasReadyNode: boolean;
     launchUrl: string;
+  } | null>(null);
+  const [houseResult, setHouseResult] = useState<{
+    hasReadyHouseNode: boolean;
   } | null>(null);
 
   function toggle(ch: Channel) {
@@ -105,6 +108,60 @@ export default function OnboardingPicker({
     });
   }
 
+  function handleHouseSelling() {
+    if (picked.length === 0) {
+      setError("Pick at least one marketplace to list on.");
+      return;
+    }
+    setError(null);
+    setCreating(true);
+    start(async () => {
+      try {
+        const saved = await savePreferredChannels(picked);
+        if (!saved.ok) {
+          setError(saved.error);
+          return;
+        }
+        const res = await optIntoHouseSelling();
+        if (!res.ok) {
+          setError(res.error);
+          return;
+        }
+        setHouseResult({ hasReadyHouseNode: res.hasReadyHouseNode });
+        router.refresh();
+      } finally {
+        setCreating(false);
+      }
+    });
+  }
+
+  if (houseResult) {
+    const names = formatMarketplaceNames(picked);
+    return (
+      <section className="onboard-card" aria-label="Managed house selling enabled">
+        <div className="onboard-head">
+          <h2>You&apos;re all set — list from a photo</h2>
+          <p>
+            Your {names} listings will go out through Flock&apos;s shared house accounts, so you skip
+            signup and account setup entirely.{" "}
+            {houseResult.hasReadyHouseNode
+              ? "Upload your first photo now and Flock will draft, price and list it for you."
+              : "Your listings will queue and go out as soon as the shared browser is back online."}{" "}
+            If a site ever asks for a human check or a code, Flock pings you here.
+          </p>
+        </div>
+        <div className="onboard-actions">
+          <Link href="/add" className="button button-sm">
+            Upload your first photo →
+          </Link>
+          <Link href="/identity" className="button button-sm button-quiet">
+            Manage your setup
+          </Link>
+        </div>
+      </section>
+    );
+  }
+
   if (createdResult) {
     const queuedNames = formatMarketplaceNames(createdResult.queued.map((q) => q.channel));
     return (
@@ -170,11 +227,12 @@ export default function OnboardingPicker({
   return (
     <section className="onboard-card" aria-label="Choose selling marketplaces">
       <div className="onboard-head">
-        <h2>Starting from scratch, or already have accounts?</h2>
+        <h2>Ready to list — no signup needed</h2>
         <p>
-          We assume you&apos;re starting fresh unless you already sell on a few apps. Pick platforms
-          below — or upload a photo first so Flock can recommend the highest-converting marketplaces
-          for your piece.
+          Flock can list on your behalf with shared house accounts, so you skip creating accounts,
+          CAPTCHAs and verification codes. Or use your own accounts if you already have them. Pick
+          platforms below — or upload a photo first so Flock can recommend the highest-converting
+          marketplaces for your piece.
         </p>
       </div>
 
@@ -204,13 +262,23 @@ export default function OnboardingPicker({
           type="button"
           className="button button-sm"
           disabled={pending}
+          onClick={handleHouseSelling}
+        >
+          {pending && creating
+            ? "Setting up…"
+            : `Use Flock's house accounts — no signup ✨`}
+        </button>
+        <button
+          type="button"
+          className="button button-sm button-quiet"
+          disabled={pending}
           onClick={handleAutoCreate}
         >
           {pending && creating
             ? "Creating accounts…"
             : picked.length > 0
-              ? `Create accounts for me (${picked.length}) →`
-              : "Create accounts for me →"}
+              ? `Create my own accounts (${picked.length}) →`
+              : "Create my own accounts →"}
         </button>
         <button
           type="button"
