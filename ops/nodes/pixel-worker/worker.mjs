@@ -32,8 +32,10 @@ const GEMINI_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || 
 const MODEL = process.env.GEMINI_COMPUTER_USE_MODEL || "gemini-4-neon";
 const THINKING_LEVEL = process.env.GEMINI_COMPUTER_USE_THINKING || "low";
 const CDP_URL = process.env.CDP_URL || "http://127.0.0.1:9222";
-const POLL_MS = Math.max(5000, Number(process.env.POLL_MS || 15000));
+const POLL_MS = Math.max(2500, Number(process.env.POLL_MS || 4000));
 const MAX_STEPS = Math.max(5, Math.min(60, Number(process.env.MAX_PIXEL_STEPS || 35)));
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const VIEWPORT = { width: 1440, height: 900 };
 
@@ -150,8 +152,10 @@ const VAULT_ALLOWED_HOSTS = {
 function isAuthLikeUrl(rawUrl) {
   try {
     const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    if (/^(signin|signup|login|auth|accounts|sso|id)\./.test(host)) return true;
     const p = `${u.pathname}${u.search}`.toLowerCase();
-    return /\/(login|log-in|signin|sign-in|sign_in|signup|sign-up|sign_up|register|reg|verify|verification|check[-_]?email|check[-_]?inbox|magic|oauth|challenge|captcha|consent)/.test(
+    return /(?:^|[/?&=])(login|log-in|signin|sign-in|sign_in|signup|sign-up|sign_up|register|reg|verify|verification|check[-_]?email|check[-_]?inbox|magic|oauth|challenge|captcha|consent|splashui)(?:$|[/?&=._-])/.test(
       p
     );
   } catch {
@@ -162,13 +166,39 @@ function isAuthLikeUrl(rawUrl) {
 function findMatchingChannelTabs(context, excludePage, channel) {
   return context
     .pages()
-    .filter((p) => p !== excludePage && isAllowedVaultOrigin(p.url(), channel))
+    .filter((p) => p !== excludePage && !p.isClosed() && isAllowedVaultOrigin(p.url(), channel))
     .reverse(); // newest first
 }
 
+/**
+ * Pure read-only vision check for whether a marketplace tab is currently signed in.
+ * Never resizes the viewport and passes zero tools so the model cannot click/type.
+ */
+async function checkSignedInVisual(page, channel) {
+  const url = page.url();
+  const shot = (await page.screenshot({ type: "jpeg", quality: 75 })).toString("base64");
+  const prompt = [
+    `You are looking at a browser tab on ${channel} (URL: ${url}).`,
+    `Determine whether the user is CURRENTLY SIGNED IN to their ${channel} account.`,
+    "Signs of SIGNED_IN: account avatar or user initials (e.g. 'MY'), greeting with the user's name (e.g. 'Morning Matthew!'), 'Log out' / 'Sign out' / 'Your selling hub' / 'My Closet' / 'My eBay' / 'Selling' menu, inbox/messages/notifications icons paired with a profile avatar, or a seller dashboard / create-listing screen.",
+    "Signs of NOT_SIGNED_IN: login or sign-up form, 'Sign in' / 'Log in' / 'Register' / 'Sign up' buttons in the header without a logged-in user avatar, 'Sign in with Google/Apple' prompt, email/SMS verification code screen, 'Check your inbox', CAPTCHA / human verification, or blank/error/crashed page.",
+    "Reply strictly on the first line with either SIGNED_IN or NOT_SIGNED_IN followed by a brief reason.",
+  ].join("\n");
+
+  const res = await ai.models.generateContent({
+    model: MODEL,
+    contents: [
+      { text: prompt },
+      { inlineData: { mimeType: "image/jpeg", data: shot } },
+    ],
+  });
+  const text = (res.text || "").trim();
+  return { signedIn: /^SIGNED_IN\b/i.test(text), text };
+}
+
 // Non-blocking background watcher for interactive browser sign-in (`open_login`).
-// Only watches one active channel at a time; switching channels cancels the prior
-// watcher immediately so pollOnce() never blocks and jumping tabs is instant.
+// Owns its own independent CDP connection so pollOnce() closing its connection
+// never kills the watcher; switching channels cancels the prior watcher immediately.
 let activeLoginWatch = null;
 
 function cancelLoginWatch() {
@@ -178,104 +208,116 @@ function cancelLoginWatch() {
   }
 }
 
-function startLoginWatcher(context, watchPage, channel) {
+function startLoginWatcher(channel) {
   cancelLoginWatch();
   const state = { cancelled: false, channel };
   activeLoginWatch = state;
 
   (async () => {
+    console.log(`[pixel-worker] login watcher started for ${channel}`);
     const deadline = Date.now() + 5 * 60 * 1000; // watch up to 5 minutes
     let visualChecks = 0;
     let lastCheckedUrl = "";
     let lastVisualCheckAt = 0;
     let settledUrl = "";
     let settledSince = 0;
+    let watcherBrowser = null;
 
-    while (!state.cancelled && Date.now() < deadline && visualChecks < 6) {
-      await sleep(2_000);
-      if (state.cancelled) return;
-
-      // Look for the newest non-auth tab for this channel (either the original
-      // tab after redirect or a new tab opened by Google/Apple OAuth).
-      const tabs = context
-        .pages()
-        .filter((p) => !p.isClosed() && isAllowedVaultOrigin(p.url(), channel))
-        .reverse();
-
-      const candidate =
-        (!watchPage.isClosed() &&
-        isAllowedVaultOrigin(watchPage.url(), channel) &&
-        !isAuthLikeUrl(watchPage.url())
-          ? watchPage
-          : tabs.find((p) => !isAuthLikeUrl(p.url()))) || null;
-
-      if (!candidate) {
-        settledUrl = "";
-        settledSince = 0;
-        continue;
+    const ensureContext = async () => {
+      if (watcherBrowser && watcherBrowser.isConnected()) {
+        const existing = watcherBrowser.contexts()[0];
+        if (existing) return existing;
       }
-
-      const curUrl = candidate.url();
-      if (curUrl !== settledUrl) {
-        settledUrl = curUrl;
-        settledSince = Date.now();
-        continue;
+      if (watcherBrowser) {
+        await watcherBrowser.close().catch(() => {});
+        watcherBrowser = null;
       }
+      watcherBrowser = await chromium.connectOverCDP(CDP_URL, { timeout: 15_000 });
+      return watcherBrowser.contexts()[0] || null;
+    };
 
-      // Wait ~2s on the non-auth page so post-OAuth redirects settle before snapshotting.
-      if (Date.now() - settledSince < 1_800) continue;
-
-      const cooldownMs = curUrl === lastCheckedUrl ? 12_000 : 3_000;
-      if (Date.now() - lastVisualCheckAt < cooldownMs) continue;
-
-      visualChecks += 1;
-      lastCheckedUrl = curUrl;
-      lastVisualCheckAt = Date.now();
-
-      try {
-        const prompt = [
-          `Check whether this browser is currently signed in to ${channel}.`,
-          "Do NOT click, scroll, or type anything — inspect this single screenshot only.",
-          "If the page clearly shows a signed-in account state (user avatar/initials, greeting with name, 'Sell now' + profile menu, 'Log out', selling hub, messages/notifications bell, or account settings — and NOT a sign-in, register, CAPTCHA, or guest 'Log in / Sign up' header), reply immediately: DONE: signed in.",
-          "Otherwise reply immediately: BLOCKED: not signed in yet.",
-        ].join("\n");
-
-        const { signal } = await runPixelLoop(candidate, {
-          startUrl: curUrl,
-          prompt,
-          channel,
-          allowVaultSignIn: false,
-          skipNavigate: true,
-          maxSteps: 1,
-        });
-
+    try {
+      while (!state.cancelled && Date.now() < deadline && visualChecks < 25) {
+        await sleep(2_000);
         if (state.cancelled) return;
 
-        if (signal.kind === "done") {
-          for (const stale of tabs) {
-            if (stale !== candidate && isAuthLikeUrl(stale.url())) {
-              await stale.close().catch(() => {});
-            }
-          }
-          await api("/api/ext/vault/connected", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ channel, url: curUrl }),
-          }).catch((err) => {
-            console.warn(`[pixel-worker] /api/ext/vault/connected failed for ${channel}:`, err.message);
-          });
-          console.log(`[pixel-worker] auto-detected signed-in session for ${channel} (${curUrl})`);
-          state.cancelled = true;
-          if (activeLoginWatch === state) activeLoginWatch = null;
-          return;
+        let context;
+        try {
+          context = await ensureContext();
+        } catch (err) {
+          console.warn(`[pixel-worker] login watcher CDP connect error (${channel}):`, err.message);
+          await sleep(3_000);
+          continue;
         }
-      } catch (err) {
-        console.warn(`[pixel-worker] login watcher check failed (${channel}):`, err.message);
-      }
-    }
+        if (!context || state.cancelled) continue;
 
-    if (activeLoginWatch === state) activeLoginWatch = null;
-  })().catch(() => {});
+        // Look for the newest non-auth tab for this channel (either the original
+        // tab after redirect or a new tab opened by Google/Apple OAuth).
+        const tabs = context
+          .pages()
+          .filter((p) => !p.isClosed() && isAllowedVaultOrigin(p.url(), channel))
+          .reverse();
+
+        const candidate = tabs.find((p) => !isAuthLikeUrl(p.url())) || null;
+
+        if (!candidate) {
+          settledUrl = "";
+          settledSince = 0;
+          continue;
+        }
+
+        const curUrl = candidate.url();
+        if (curUrl !== settledUrl) {
+          settledUrl = curUrl;
+          settledSince = Date.now();
+          continue;
+        }
+
+        // Wait ~1.5s on the non-auth page so post-OAuth redirects settle before snapshotting.
+        if (Date.now() - settledSince < 1_500) continue;
+
+        const cooldownMs = curUrl === lastCheckedUrl ? 8_000 : 2_000;
+        if (Date.now() - lastVisualCheckAt < cooldownMs) continue;
+
+        visualChecks += 1;
+        lastCheckedUrl = curUrl;
+        lastVisualCheckAt = Date.now();
+
+        try {
+          const { signedIn, text } = await checkSignedInVisual(candidate, channel);
+          if (state.cancelled) return;
+          console.log(
+            `[pixel-worker] login watcher (${channel}) check #${visualChecks} on ${curUrl}: ${text.slice(0, 140)}`
+          );
+
+          if (signedIn) {
+            for (const stale of tabs) {
+              if (stale !== candidate && isAuthLikeUrl(stale.url())) {
+                await stale.close().catch(() => {});
+              }
+            }
+            await api("/api/ext/vault/connected", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ channel, url: curUrl }),
+            });
+            console.log(`[pixel-worker] auto-detected signed-in session for ${channel} (${curUrl})`);
+            state.cancelled = true;
+            if (activeLoginWatch === state) activeLoginWatch = null;
+            return;
+          }
+        } catch (err) {
+          console.warn(`[pixel-worker] login watcher check failed (${channel}):`, err.message);
+        }
+      }
+    } finally {
+      if (watcherBrowser) await watcherBrowser.close().catch(() => {});
+      if (activeLoginWatch === state) activeLoginWatch = null;
+      console.log(`[pixel-worker] login watcher ended for ${channel}`);
+    }
+  })().catch((err) => {
+    console.warn(`[pixel-worker] login watcher fatal (${channel}):`, err.message);
+  });
 }
 
 function isAllowedVaultOrigin(currentUrl, channel) {
@@ -1000,26 +1042,32 @@ async function handleNodeTask(context, task) {
       // once the human finishes signing in.
       if (mode === "open_login") {
         cancelLoginWatch();
+        // Tidy up leftover blank tabs and stale Google OAuth popups to keep RAM low.
+        for (const p of context.pages()) {
+          if (p === page || p.isClosed()) continue;
+          const u = p.url();
+          if (u === "about:blank" || u.startsWith("https://accounts.google.com/v3/signin/")) {
+            await p.close().catch(() => {});
+          }
+        }
         const matchingTabs = findMatchingChannelTabs(context, page, task.channel);
         const existingTab = matchingTabs[0] || null;
         let targetPage = page;
         if (existingTab) {
           await page.close().catch(() => {});
           targetPage = existingTab;
-          // Close extra duplicate stale tabs for this channel so Chrome stays tidy.
+          // Close extra duplicate tabs for this channel so Chrome stays lean.
           for (const extra of matchingTabs.slice(1)) {
-            if (isAuthLikeUrl(extra.url())) {
-              await extra.close().catch(() => {});
-            }
+            await extra.close().catch(() => {});
           }
         }
         // Always navigate straight to loginUrl so clicking "Re-sign in" on eBay,
         // Mercari, Grailed, Vinted, etc. immediately pre-loads that site's login
         // screen (if already signed in, the site redirects to the signed-in view
-        // and the watcher auto-detects it within ~2 seconds).
+        // and the watcher auto-detects it within ~3 seconds).
         await targetPage.goto(loginUrl, { waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => {});
         await targetPage.bringToFront().catch(() => {});
-        startLoginWatcher(context, targetPage, task.channel);
+        startLoginWatcher(task.channel);
         await api(`/api/ext/tasks/${task.id}`, {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -1041,37 +1089,23 @@ async function handleNodeTask(context, task) {
         const matchingTabs = findMatchingChannelTabs(context, page, task.channel);
         const nonAuthTab = matchingTabs.find((p) => !isAuthLikeUrl(p.url()));
         let targetPage = page;
-        let skipNavigate = false;
-        let verifyStartUrl = CLOSET_URL[task.channel] || loginUrl;
 
         if (nonAuthTab) {
           await page.close().catch(() => {});
           targetPage = nonAuthTab;
-          skipNavigate = true;
           await targetPage.bringToFront().catch(() => {});
         } else {
           // No non-auth tab open — navigate fresh tab to the authenticated closet/home URL
           // so persistent session cookies show the signed-in UI instead of a stale login screen.
-          verifyStartUrl = CLOSET_URL[task.channel] || loginUrl;
+          const verifyStartUrl = CLOSET_URL[task.channel] || loginUrl;
+          await targetPage.goto(verifyStartUrl, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
+          await sleep(2_000);
+          await targetPage.bringToFront().catch(() => {});
         }
 
-        const verifyPrompt = [
-          `Check whether this browser is currently signed in to ${task.channel}.`,
-          "Do NOT type any email or password, and do NOT click login/OAuth buttons.",
-          "If the page shows a signed-in state (account avatar, profile menu, 'Sell now' / 'Log out' menu, greeting with user name, selling dashboard, home feed, inbox, or list-an-item UI — and NOT a sign-in / create-account screen), reply immediately: DONE: signed in.",
-          "If the page is still on a login screen, email verification screen, Google/Apple sign-in prompt, or CAPTCHA, reply immediately: BLOCKED: still on sign-in screen.",
-        ].join("\n");
+        const { signedIn, text } = await checkSignedInVisual(targetPage, task.channel);
 
-        const { signal } = await runPixelLoop(targetPage, {
-          startUrl: verifyStartUrl,
-          prompt: verifyPrompt,
-          channel: task.channel,
-          allowVaultSignIn: false,
-          skipNavigate,
-          maxSteps: 4,
-        });
-
-        if (signal.kind === "done") {
+        if (signedIn) {
           // Clean up stale auth/signup/check-inbox tabs for this channel so they don't pile up.
           for (const stale of matchingTabs) {
             if (stale !== targetPage && isAuthLikeUrl(stale.url())) {
@@ -1098,7 +1132,7 @@ async function handleNodeTask(context, task) {
               ok: false,
               status: "needs_seller",
               error:
-                signal.reason ||
+                text.replace(/^NOT_SIGNED_IN\s*/i, "").trim().slice(0, 220) ||
                 `Still on ${task.channel} sign-in screen — finish signing in with Google or Apple in your cloud browser, then tap Verify.`,
             }),
           });

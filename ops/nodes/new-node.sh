@@ -109,7 +109,7 @@ chmod 644 "$base/$slug/policies/flock.json"
 # screen. All three verified against docker-baseimage-selkies/README.md
 # on 16 Sep 2026. The container listens on loopback only.
 docker run -d --name "node-$slug" --restart unless-stopped \
-  --shm-size=1g --memory 1500m --cpus 1 \
+  --shm-size=1g --memory 2560m --cpus 1 \
   -e PUID=1000 -e PGID=1000 -e TZ="$tz" \
   -e HARDEN_DESKTOP=true -e HARDEN_OPENBOX=true -e SELKIES_ENABLE_SHARING=false \
   -e SUBFOLDER="/n/$slug/" -e CUSTOM_USER="$slug" -e PASSWORD="$password" \
