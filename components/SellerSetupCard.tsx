@@ -10,7 +10,7 @@ import "./seller-setup-card.css";
 
 /**
  * Compact one-time seller profile card reused across marketplace account
- * creation, shipping labels, default listing footers, and negotiation floors.
+ * creation, shipping labels, and negotiation floors.
  */
 export default function SellerSetupCard({
   initial,
@@ -29,9 +29,6 @@ export default function SellerSetupCard({
   const [state, setState] = useState(initial.state);
   const [zip, setZip] = useState(initial.zip);
   const [defaultFloorPct, setDefaultFloorPct] = useState(String(initial.defaultFloorPct));
-  const [shippingNote, setShippingNote] = useState(
-    initial.shippingNote || "Ships next business day. Smoke-free home."
-  );
   const [status, setStatus] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
 
   function handleSave(e: React.FormEvent) {
@@ -48,7 +45,6 @@ export default function SellerSetupCard({
         state,
         zip,
         defaultFloorPct: Number(defaultFloorPct) || 80,
-        shippingNote,
       });
       if (!res.ok) {
         setStatus({ tone: "bad", text: res.error });
@@ -81,7 +77,7 @@ export default function SellerSetupCard({
           <p className="setup-sub">
             {initial.complete && !open
               ? `${fullName || `@${handle}`} · ${phone || email} · Ships from ${[city, state, zip].filter(Boolean).join(", ") || zip} · Default floor ${defaultFloorPct}%`
-              : "Fill once — reused for new marketplace signups, prepaid shipping labels, listing footers, and negotiation floors. Never asks for bank or SSN info."}
+              : "Fill once — reused for new marketplace signups, prepaid shipping labels, and negotiation floors. Never asks for bank or SSN info."}
           </p>
         </div>
 
@@ -209,16 +205,6 @@ export default function SellerSetupCard({
                 max={99}
                 value={defaultFloorPct}
                 onChange={(e) => setDefaultFloorPct(e.target.value)}
-              />
-            </label>
-
-            <label className="setup-field setup-field-wide">
-              <span>Default shipping / listing note</span>
-              <input
-                type="text"
-                placeholder="Ships next business day. Smoke-free home."
-                value={shippingNote}
-                onChange={(e) => setShippingNote(e.target.value)}
               />
             </label>
           </div>

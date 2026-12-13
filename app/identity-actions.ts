@@ -1102,7 +1102,10 @@ export async function saveOneTimeSellerSetup(input: {
   const state = (input.state ?? "").trim().slice(0, 40) || null;
   const zip = (input.zip ?? "").trim().slice(0, 20) || null;
   const floorPct = Math.min(99, Math.max(40, Math.round(Number(input.defaultFloorPct ?? 80) || 80)));
-  const shippingNote = (input.shippingNote ?? "").trim().slice(0, 300) || null;
+  const hasShippingNote = input.shippingNote !== undefined;
+  const shippingNote = hasShippingNote
+    ? (input.shippingNote ?? "").trim().slice(0, 300) || null
+    : undefined;
 
   // Ensure seller_identities exists with a clean handle.
   const baseRes = await saveSellerIdentity({
@@ -1118,7 +1121,7 @@ export async function saveOneTimeSellerSetup(input: {
     .update({
       phone,
       default_floor_pct: floorPct,
-      shipping_note: shippingNote,
+      ...(hasShippingNote ? { shipping_note: shippingNote } : {}),
       ship_from_zip: zip,
       updated_at: now,
     })
@@ -1171,8 +1174,8 @@ export async function saveOneTimeSellerSetup(input: {
     }
   }
 
-  // Sync standing shipping note into listing_defaults.footer.
-  if (shippingNote !== null) {
+  // Sync standing shipping note into listing_defaults.footer when explicitly provided.
+  if (hasShippingNote && shippingNote !== null) {
     await supabase
       .from("listing_defaults")
       .upsert(
