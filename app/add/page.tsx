@@ -6,6 +6,7 @@ import { getNode } from "@/app/node-actions";
 import { getVaultCredentials } from "@/app/vault-actions";
 import { getUnassignedPhotos, signPhotos } from "@/lib/data";
 import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
+import { houseSellingForUser } from "@/lib/house";
 import { currentUser, supabaseServer } from "@/lib/supabase/server";
 import "./add-studio.css";
 
@@ -16,10 +17,11 @@ export default async function AddStudioPage() {
   if (!user) return null; // middleware redirects; belt and braces
 
   const supabase = await supabaseServer();
-  const [photos, credentials, node, unreviewedRes] = await Promise.all([
+  const [photos, credentials, node, houseState, unreviewedRes] = await Promise.all([
     getUnassignedPhotos(),
     getVaultCredentials(),
     getNode(),
+    houseSellingForUser(user.id),
     supabase
       .from("items")
       .select("id, sku, title, brand, list_price")
@@ -40,10 +42,18 @@ export default async function AddStudioPage() {
     }));
 
   const unreviewed = unreviewedRes.data ?? [];
-  const connectedChannels: Channel[] = credentials
+  const ownConnectedChannels: Channel[] = credentials
     .filter((c) => c.sessionStatus === "connected")
     .map((c) => c.channel);
-  const hasReadyNode = Boolean(node && node.status === "ready" && !node.tokenRevoked);
+  const connectedChannels: Channel[] =
+    ownConnectedChannels.length > 0
+      ? ownConnectedChannels
+      : houseState.enabled
+        ? houseState.connectedHouseChannels
+        : [];
+  const hasReadyNode =
+    Boolean(node && node.status === "ready" && !node.tokenRevoked) ||
+    houseState.hasReadyHouseNode;
 
   return (
     <div className="add-studio">
@@ -56,23 +66,26 @@ export default async function AddStudioPage() {
           </p>
         </div>
 
-        {connectedChannels.length > 0 && (
-          <Link href="/vault" className="studio-connected-pill">
-            <span className="studio-connected-icons" aria-hidden>
-              {connectedChannels.slice(0, 5).map((ch) => (
-                <ChannelIcon key={ch} channel={ch} size={16} />
-              ))}
-            </span>
+        {(connectedChannels.length > 0 || houseState.enabled) && (
+          <Link href={houseState.enabled ? "/" : "/vault"} className="studio-connected-pill">
+            {connectedChannels.length > 0 && (
+              <span className="studio-connected-icons" aria-hidden>
+                {connectedChannels.slice(0, 5).map((ch) => (
+                  <ChannelIcon key={ch} channel={ch} size={16} />
+                ))}
+              </span>
+            )}
             <span className="studio-num">
-              {connectedChannels.length} marketplace{connectedChannels.length === 1 ? "" : "s"}{" "}
-              connected
+              {houseState.enabled && ownConnectedChannels.length === 0
+                ? `Flock House active · ${connectedChannels.length} live`
+                : `${connectedChannels.length} marketplace${connectedChannels.length === 1 ? "" : "s"} connected`}
             </span>
           </Link>
         )}
       </header>
 
-      {/* Calm scratch-first banner when 0 marketplaces are connected */}
-      {connectedChannels.length === 0 && (
+      {/* Calm scratch-first banner when 0 marketplaces are connected and not using House */}
+      {connectedChannels.length === 0 && !houseState.enabled && (
         <section className="studio-nudge" aria-label="Start from scratch or connect accounts">
           <div className="studio-nudge-copy">
             <strong>

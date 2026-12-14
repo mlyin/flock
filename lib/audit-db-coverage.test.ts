@@ -283,6 +283,17 @@ describe("scripts/audit-db.mjs security audit coverage", () => {
       ).toBe(true);
     }
 
+    // 0049: managed house selling columns readable by owner, direct writes denied
+    expect(auditCode).toMatch(
+      /asSeller\([\s\S]{0,160}?"permitted"[\s\S]{0,160}?select\s+house_selling,\s*seller_contact\s+from\s+public\.profiles\b/
+    );
+    expect(auditCode).toMatch(
+      /asSeller\([\s\S]{0,160}?"denied"[\s\S]{0,160}?update\s+public\.profiles\s+set\s+house_selling\b/
+    );
+    expect(auditCode).toMatch(
+      /asSeller\([\s\S]{0,160}?"denied"[\s\S]{0,160}?update\s+public\.profiles\s+set\s+seller_contact\b/
+    );
+
     // Anon denial across 0045 & 0046 tables
     for (const table of [
       "seller_identities",

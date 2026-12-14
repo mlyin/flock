@@ -31,9 +31,11 @@ import { getSaleCandidates } from "@/app/actions";
 import { getNode, openFillJobs } from "@/app/node-actions";
 import { getOnboardingPreferences, getVaultCredentials } from "@/app/vault-actions";
 import BulkController from "@/components/BulkController";
+import HouseOptInCard from "@/components/HouseOptInCard";
 import OnboardingPicker from "@/components/OnboardingPicker";
 import PendingFills from "@/components/PendingFills";
 import VaultPanel from "@/components/VaultPanel";
+import { houseSellingForUser } from "@/lib/house";
 
 export const dynamic = "force-dynamic";
 
@@ -53,7 +55,8 @@ export default async function Inventory({
   // Signed out, this is the landing page. Unconditionally — this used to be
   // skipped when Supabase was unconfigured, which showed the inventory to
   // anyone the moment an env var went missing.
-  if (!(await currentUser())) return <Landing />;
+  const user = await currentUser();
+  if (!user) return <Landing />;
 
   const sp = await searchParams;
   const params = {
@@ -76,14 +79,16 @@ export default async function Inventory({
     [...heroes.values()].filter(Boolean).map((p) => p!.storage_path)
   );
 
-  const [node, vaultCreds, onboarding] = await Promise.all([
+  const [node, vaultCreds, onboarding, houseState] = await Promise.all([
     getNode(),
     getVaultCredentials(),
     getOnboardingPreferences(),
+    houseSellingForUser(user.id),
   ]);
-  const hasNode = Boolean(
+  const ownNodeUsable = Boolean(
     node && (node.status === "ready" || node.status === "paused") && !node.tokenRevoked
   );
+  const hasNode = ownNodeUsable || houseState.hasReadyHouseNode;
   const hasReadyNode = Boolean(node && node.status === "ready" && !node.tokenRevoked);
   const connectedVault = vaultCreds.filter((c) => c.sessionStatus === "connected").length;
   const needs2faVault = vaultCreds.filter((c) => c.sessionStatus === "needs_2fa").length;
@@ -117,10 +122,34 @@ export default async function Inventory({
             <span className="empty-studio-step-num">Step 1</span>
             <h2>Pick where you sell &amp; sign in once</h2>
           </div>
-          {!onboarding.onboarded && vaultCreds.length === 0 ? (
+          {houseState.enabled ? (
+            <section className="onboard-card" aria-label="Flock House selling active">
+              <div className="onboard-head">
+                <h2>✓ Flock House active — no marketplace signups needed</h2>
+                <p>
+                  Your listings go out through Flock&apos;s shared house accounts
+                  {houseState.connectedHouseChannels.length > 0
+                    ? ` (${houseState.connectedHouseChannels.map((c) => CHANNEL_LABEL[c]).join(", ")} connected now)`
+                    : ""}
+                  . Upload a photo below or text <strong>(929) 364-9402</strong> to list right away.
+                </p>
+              </div>
+              <div className="onboard-actions">
+                <Link href="/add" className="button button-sm">
+                  Upload your first photo →
+                </Link>
+                <Link href="/vault" className="button button-sm button-quiet">
+                  Connect own accounts instead
+                </Link>
+              </div>
+            </section>
+          ) : !onboarding.onboarded && vaultCreds.length === 0 ? (
             <OnboardingPicker initialChannels={onboarding.preferredChannels} />
           ) : (
-            <VaultPanel credentials={vaultCreds} hasReadyNode={hasReadyNode} compact />
+            <>
+              {connectedVault === 0 && !hasReadyNode && houseState.canOptIn && <HouseOptInCard />}
+              <VaultPanel credentials={vaultCreds} hasReadyNode={hasReadyNode} compact />
+            </>
           )}
         </div>
 

@@ -16,6 +16,8 @@ import {
   type NodeLiveness,
 } from "@/lib/nodes";
 import {
+  defaultNodeProxy,
+  defaultNodeTz,
   provisionNode,
   provisionerConfigured,
   retireNodeContainer,
@@ -211,9 +213,12 @@ export async function createNode(): Promise<CreateNodeOutcome> {
 
   const { token, id: tokenId } = await issueTokenWithId("Flock browser node");
 
+  const proxy = defaultNodeProxy();
+  const tz = defaultNodeTz();
+
   let provisioned;
   try {
-    provisioned = await provisionNode({ slug, tz: "America/Los_Angeles", proxy: null, token, apiBase });
+    provisioned = await provisionNode({ slug, tz, proxy, token, apiBase });
   } catch (error) {
     await revokeTokenById(user.id, tokenId);
     // The container may or may not exist after a failed call; ask the host to
@@ -228,6 +233,7 @@ export async function createNode(): Promise<CreateNodeOutcome> {
     slug,
     url: provisioned.url,
     port: provisioned.port,
+    proxy,
     password_enc: encryptToken(provisioned.password),
     token_id: tokenId,
     status: "ready",

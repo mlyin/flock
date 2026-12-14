@@ -15,6 +15,7 @@ import {
 } from "@/lib/identity";
 import { autoCreateMarketplaceAccountsForUser } from "@/lib/auto-onboard-server";
 import type { AutoOnboardQueuedAccount } from "@/lib/auto-onboard";
+import { ensureCloudNodeForUser } from "@/lib/nodes-server";
 import { encryptToken, tokenEncryptionReady } from "@/lib/secrets";
 import { resolveHouseUserId } from "@/lib/house";
 import { supabaseAdmin, supabaseServer } from "@/lib/supabase/server";
@@ -722,9 +723,15 @@ export async function startAssistedAccountCreation(
     token_id: string | null;
     extension_tokens: { revoked_at: string | null } | null;
   } | null;
-  const hasReadyNode = Boolean(
+  let hasReadyNode = Boolean(
     node && node.status === "ready" && node.token_id && !node.extension_tokens?.revoked_at
   );
+  let nodeUnavailableReason: string | null = null;
+  if (!hasReadyNode) {
+    const ensuredNode = await ensureCloudNodeForUser(user.id);
+    hasReadyNode = ensuredNode.ready;
+    nodeUnavailableReason = ensuredNode.ready ? null : ensuredNode.reason ?? null;
+  }
 
   // Store the generated strong password strictly encrypted inside vault_credentials.
   const { error: vaultErr } = await admin.from("vault_credentials").upsert(
@@ -736,8 +743,8 @@ export async function startAssistedAccountCreation(
       password_enc: passwordEnc,
       totp_secret_enc: null,
       has_totp: false,
-      session_status: "signing_in",
-      last_error: null,
+      session_status: hasReadyNode ? "signing_in" : "saved",
+      last_error: hasReadyNode ? null : nodeUnavailableReason,
       updated_at: now,
     },
     { onConflict: "user_id,channel" }

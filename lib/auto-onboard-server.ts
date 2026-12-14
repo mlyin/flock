@@ -11,6 +11,7 @@ import {
   type AutoOnboardQueuedAccount,
   type ExistingVaultChannelState,
 } from "./auto-onboard";
+import { ensureCloudNodeForUser } from "./nodes-server";
 import { encryptToken, tokenEncryptionReady } from "./secrets";
 import { supabaseAdmin } from "./supabase/server";
 
@@ -322,9 +323,15 @@ export async function autoCreateMarketplaceAccountsForUser(
     extension_tokens: { revoked_at: string | null } | null;
   } | null;
 
-  const hasReadyNode = Boolean(
+  let hasReadyNode = Boolean(
     node && node.status === "ready" && node.token_id && !node.extension_tokens?.revoked_at
   );
+  let nodeUnavailableReason: string | null = null;
+  if (!hasReadyNode && plan.toCreate.length > 0) {
+    const ensuredNode = await ensureCloudNodeForUser(input.userId);
+    hasReadyNode = ensuredNode.ready;
+    nodeUnavailableReason = ensuredNode.ready ? null : ensuredNode.reason ?? null;
+  }
 
   const identity = await ensureSellerIdentityAdmin(
     admin,
@@ -375,8 +382,8 @@ export async function autoCreateMarketplaceAccountsForUser(
         password_enc: passwordEnc,
         totp_secret_enc: null,
         has_totp: false,
-        session_status: "signing_in",
-        last_error: null,
+        session_status: hasReadyNode ? "signing_in" : "saved",
+        last_error: hasReadyNode ? null : nodeUnavailableReason,
         updated_at: now,
       },
       { onConflict: "user_id,channel" }

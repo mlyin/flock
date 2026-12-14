@@ -1,3 +1,4 @@
+import { CHANNELS, type Channel } from "./fees";
 import { supabaseAdmin } from "./supabase/server";
 
 /**
@@ -91,13 +92,17 @@ export async function callerScopeUserIds(callerUserId: string): Promise<string[]
 export type HouseSellingState = {
   enabled: boolean;
   hasReadyHouseNode: boolean;
+  /** Whether a ready house node exists owned by someone other than this user. */
+  canOptIn: boolean;
+  /** Connected marketplace channels on the shared house account (non-secret metadata). */
+  connectedHouseChannels: Channel[];
 };
 
 /**
  * Whether `userId` is opted into Managed House Selling and the shared house
- * node is currently able to take their fills. Used by `queueFills` to route a
- * house-opted seller's fills through the house node instead of requiring their
- * own browser.
+ * node is currently able to take their fills. Used by `queueFills`, `/`,
+ * `/add`, and `/items/[id]` so house-opted sellers get the full zero-signup
+ * listing experience without needing their own browser container.
  */
 export async function houseSellingForUser(userId: string): Promise<HouseSellingState> {
   const admin = supabaseAdmin();
@@ -113,10 +118,18 @@ export async function houseSellingForUser(userId: string): Promise<HouseSellingS
     // Pre-0049: no house_selling column.
     enabled = false;
   }
-  if (!enabled) return { enabled: false, hasReadyHouseNode: false };
 
   const houseId = await resolveHouseUserId();
-  if (!houseId) return { enabled, hasReadyHouseNode: false };
+  if (!houseId) {
+    return {
+      enabled,
+      hasReadyHouseNode: false,
+      canOptIn: false,
+      connectedHouseChannels: [],
+    };
+  }
+
+  const isHouseOwner = houseId === userId;
 
   const { data: node } = await admin
     .from("nodes")
@@ -140,5 +153,32 @@ export async function houseSellingForUser(userId: string): Promise<HouseSellingS
       !houseNode.extension_tokens?.revoked_at
   );
 
-  return { enabled, hasReadyHouseNode };
+  const canOptIn = !isHouseOwner && !enabled && hasReadyHouseNode;
+
+  if (!enabled) {
+    return {
+      enabled: false,
+      hasReadyHouseNode: false,
+      canOptIn,
+      connectedHouseChannels: [],
+    };
+  }
+
+  // Strictly non-secret channel metadata from the house owner's connected sessions.
+  const { data: houseVault } = await admin
+    .from("vault_credentials")
+    .select("channel")
+    .eq("user_id", houseId)
+    .eq("session_status", "connected");
+
+  const connectedHouseChannels = (houseVault ?? [])
+    .map((r) => r.channel as Channel)
+    .filter((ch): ch is Channel => CHANNELS.includes(ch));
+
+  return {
+    enabled,
+    hasReadyHouseNode,
+    canOptIn: false,
+    connectedHouseChannels,
+  };
 }

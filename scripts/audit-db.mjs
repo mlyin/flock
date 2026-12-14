@@ -158,6 +158,27 @@ if (onboardingCols[0].n < 2) {
     "update public.profiles set preferred_channels = preferred_channels, plan = 'mutton' where id = $1 returning 1", [seller]);
 }
 
+// 0049: managed house selling columns on profiles are readable by the seller
+// but strictly server-write only (service_role via app/identity-actions.ts).
+const { rows: houseCols } = await client.query(`
+  select count(*)::int as n
+  from information_schema.columns
+  where table_schema = 'public'
+    and table_name = 'profiles'
+    and column_name in ('house_selling', 'seller_contact')
+`);
+if (houseCols[0].n < 2) {
+  notes.push("profiles house_selling columns not migrated yet — 0049 checks skipped");
+  console.log("  --   profiles house_selling columns not migrated yet; skipped");
+} else {
+  await asSeller(seller, "seller can read own house_selling metadata", "permitted",
+    "select house_selling, seller_contact from public.profiles where id = $1", [seller]);
+  await asSeller(seller, "seller cannot directly toggle house_selling", "denied",
+    "update public.profiles set house_selling = true where id = $1 returning 1", [seller]);
+  await asSeller(seller, "seller cannot directly overwrite seller_contact", "denied",
+    "update public.profiles set seller_contact = 'spoof@example.com' where id = $1 returning 1", [seller]);
+}
+
 console.log("\nCredentials are not readable from a session");
 await asSeller(seller, "marketplace refresh_token unreadable", "denied",
   "select refresh_token from public.channel_accounts limit 1");

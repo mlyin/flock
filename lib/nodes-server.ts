@@ -1,3 +1,6 @@
+import { randomBytes } from "node:crypto";
+import { issueTokenForUserAdmin } from "./exttoken";
+import { encryptToken, tokenEncryptionReady } from "./secrets";
 import { supabaseAdmin } from "./supabase/server";
 
 /**
@@ -10,6 +13,18 @@ import { supabaseAdmin } from "./supabase/server";
 
 export function provisionerConfigured(): boolean {
   return Boolean(process.env.NODE_PROVISION_URL && process.env.NODE_PROVISION_SECRET);
+}
+
+/** Default residential/ISP proxy endpoint for newly provisioned browser nodes. */
+export function defaultNodeProxy(): string | null {
+  const raw = (process.env.FLOCK_DEFAULT_NODE_PROXY ?? "").trim();
+  return raw || null;
+}
+
+/** Default IANA timezone for newly provisioned browser nodes. */
+export function defaultNodeTz(): string {
+  const raw = (process.env.FLOCK_DEFAULT_NODE_TZ ?? "").trim();
+  return raw || "America/New_York";
 }
 
 function provisioner(path: string, init: RequestInit & { timeoutMs?: number } = {}) {
@@ -77,6 +92,182 @@ export async function revokeTokenById(userId: string, tokenId: string): Promise<
     .update({ revoked_at: new Date().toISOString() })
     .eq("id", tokenId)
     .eq("user_id", userId);
+}
+
+export type EnsureCloudNodeResult = {
+  ready: boolean;
+  nodeId?: string;
+  slug?: string;
+  provisionedNow?: boolean;
+  reason?: string;
+};
+
+/**
+ * Ensure `userId` has a live, ready cloud browser node before queueing
+ * `create_account` or `sign_in` tasks.
+ *
+ * - If the seller already has a ready, non-revoked node, returns immediately.
+ * - If paused or still provisioning, does not mint a duplicate container.
+ * - If missing (or previous node is dead/revoked) and the seller's plan is
+ *   eligible (`beta = true` or paid tier beyond `lamb`), provisions a fresh
+ *   container using `FLOCK_DEFAULT_NODE_PROXY` so queued tasks actually run
+ *   instead of hanging on "Checking..." forever.
+ * - Every admin query and write is explicitly scoped to `userId`.
+ */
+export async function ensureCloudNodeForUser(userId: string): Promise<EnsureCloudNodeResult> {
+  if (!userId) return { ready: false, reason: "Missing user id." };
+
+  const admin = supabaseAdmin();
+  const { data: existing } = await admin
+    .from("nodes")
+    .select("id, slug, status, token_id, extension_tokens ( revoked_at )")
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  const existingRow = existing as unknown as {
+    id: string;
+    slug: string;
+    status: string;
+    token_id: string | null;
+    extension_tokens: { revoked_at: string | null } | null;
+  } | null;
+
+  const hasValidToken = Boolean(
+    existingRow?.token_id && !existingRow.extension_tokens?.revoked_at
+  );
+
+  if (existingRow && hasValidToken) {
+    if (existingRow.status === "ready") {
+      return {
+        ready: true,
+        nodeId: existingRow.id,
+        slug: existingRow.slug,
+        provisionedNow: false,
+      };
+    }
+    if (existingRow.status === "paused") {
+      return {
+        ready: false,
+        nodeId: existingRow.id,
+        slug: existingRow.slug,
+        reason: "Your cloud browser is paused — resume it in Settings.",
+      };
+    }
+    if (existingRow.status === "provisioning") {
+      return {
+        ready: false,
+        nodeId: existingRow.id,
+        slug: existingRow.slug,
+        reason: "Your cloud browser is still starting up — retry in a moment.",
+      };
+    }
+  }
+
+  if (!provisionerConfigured()) {
+    return {
+      ready: false,
+      reason: "Cloud browsers aren't switched on for this deployment yet — use Flock's house accounts instead.",
+    };
+  }
+  if (!tokenEncryptionReady()) {
+    return {
+      ready: false,
+      reason: "CHANNEL_TOKEN_KEY isn't configured on this deployment yet.",
+    };
+  }
+
+  const { data: profile } = await admin
+    .from("profiles")
+    .select("plan, beta")
+    .eq("id", userId)
+    .maybeSingle();
+
+  const planId = (profile?.plan as string | null) ?? "lamb";
+  const isBeta = Boolean(profile?.beta);
+  if (planId === "lamb" && !isBeta) {
+    return {
+      ready: false,
+      reason:
+        "A dedicated cloud browser comes with Hogget and Mutton — or use Flock's house accounts with zero signup.",
+    };
+  }
+
+  if (existingRow) {
+    await retireNodeContainer(existingRow.slug);
+    if (existingRow.token_id) await revokeTokenById(userId, existingRow.token_id);
+  }
+
+  const slug = `n${randomBytes(4).toString("hex")}`;
+  const apiBase = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://www.sellonflock.com").replace(
+    /\/$/,
+    ""
+  );
+  const proxy = defaultNodeProxy();
+  const tz = defaultNodeTz();
+
+  let tokenId: string;
+  let token: string;
+  try {
+    const minted = await issueTokenForUserAdmin(userId, "Flock browser node");
+    token = minted.token;
+    tokenId = minted.id;
+  } catch (err) {
+    return {
+      ready: false,
+      reason: err instanceof Error ? err.message : "Couldn't create a pairing code.",
+    };
+  }
+
+  let provisioned: Provisioned;
+  try {
+    provisioned = await provisionNode({ slug, tz, proxy, token, apiBase });
+  } catch (err) {
+    await revokeTokenById(userId, tokenId);
+    await retireNodeContainer(slug);
+    return {
+      ready: false,
+      reason: `Couldn't start your cloud browser: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  const row = {
+    user_id: userId,
+    host: provisioned.host,
+    slug,
+    url: provisioned.url,
+    port: provisioned.port,
+    proxy,
+    password_enc: encryptToken(provisioned.password),
+    token_id: tokenId,
+    status: "ready",
+    error: null,
+  };
+
+  const { data: saved, error } = existingRow
+    ? await admin
+        .from("nodes")
+        .update(row)
+        .eq("id", existingRow.id)
+        .eq("user_id", userId)
+        .select("id")
+        .single()
+    : await admin.from("nodes").insert(row).select("id").single();
+
+  if (error || !saved) {
+    await retireNodeContainer(slug);
+    await revokeTokenById(userId, tokenId);
+    return {
+      ready: false,
+      reason: error?.message ?? "Couldn't save your new cloud browser.",
+    };
+  }
+
+  return {
+    ready: true,
+    nodeId: saved.id as string,
+    slug,
+    provisionedNow: true,
+  };
 }
 
 /**

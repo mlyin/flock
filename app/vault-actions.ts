@@ -2,6 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { CHANNEL_LABEL, CHANNELS, isConsignment, type Channel } from "@/lib/fees";
+import { ensureCloudNodeForUser } from "@/lib/nodes-server";
 import { encryptToken, tokenEncryptionReady } from "@/lib/secrets";
 import { supabaseAdmin, supabaseServer } from "@/lib/supabase/server";
 import {
@@ -166,7 +167,11 @@ async function queueOneTimeSignIn(
     .in("status", ["ready", "paused"])
     .maybeSingle();
 
-  const hasReadyNode = Boolean(node && node.status === "ready");
+  let hasReadyNode = Boolean(node && node.status === "ready");
+  if (!hasReadyNode) {
+    const ensuredNode = await ensureCloudNodeForUser(userId);
+    hasReadyNode = ensuredNode.ready;
+  }
 
   // Clear any stale queued/running sign_in task for this channel before enqueueing fresh work.
   await admin

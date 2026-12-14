@@ -655,7 +655,7 @@ function isAutoPublishConfirmation(safety, allowAutoPublish) {
   if (!allowAutoPublish || !safety || safety.decision !== "require_confirmation") return false;
   const reason = String(safety.explanation ?? "").toLowerCase();
   if (
-    /captcha|robot|human.?verification|anti.?bot|turnstile|legal|terms|consent|agreement|cookie|financial|payment|purchase|card|ssn|tax|identity|id check|bank|2fa|otp|verification code|sign.?in|log ?in|account/i.test(
+    /captcha|robot|human.?verification|anti.?bot|turnstile|legal|terms|consent|agreement|cookie|financial|payment|purchase|card|ssn|tax|identity|id check|bank|2fa|otp|verification code|sign.?in|log ?in|account|delete|remove|close/i.test(
       reason
     )
   ) {
@@ -862,9 +862,10 @@ async function handleFillJob(context, job) {
       channel: payload.channel,
       allowVaultSignIn: true,
       // The seller's standing consent to auto-publish (`autoSubmit`, decided by
-      // the server and never true for Facebook/Mercari) is the human
-      // confirmation that acknowledges Gemini's publish safety gate.
-      allowAutoPublish: job.autoSubmit,
+      // the server and defense-in-depth never true for Facebook/Mercari) is the
+      // human confirmation that acknowledges Gemini's publish safety gate.
+      allowAutoPublish:
+        Boolean(job.autoSubmit) && payload.channel !== "mercari" && payload.channel !== "facebook",
       detectPublishedUrl: true,
     });
 

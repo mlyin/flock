@@ -54,6 +54,28 @@ export async function issueToken(label = "Chrome extension") {
   return (await issueTokenWithId(label)).token;
 }
 
+/**
+ * Mint a pairing token for a specific user via the service role (used by
+ * server-side auto-provisioning where a cookie session may not be present,
+ * e.g. SMS onboarding). Scoped explicitly to `userId`.
+ */
+export async function issueTokenForUserAdmin(
+  userId: string,
+  label = "Flock browser node"
+): Promise<{ token: string; id: string }> {
+  const token = generate();
+  const { data, error } = await supabaseAdmin()
+    .from("extension_tokens")
+    .insert({ user_id: userId, token_hash: hash(token), label })
+    .select("id")
+    .single();
+
+  if (error || !data) {
+    throw new Error(`Couldn't create a pairing code: ${error?.message ?? "no row came back"}`);
+  }
+  return { token, id: data.id as string };
+}
+
 export async function revokeToken(id: string) {
   const supabase = await supabaseServer();
   await supabase.from("extension_tokens").update({ revoked_at: new Date().toISOString() }).eq("id", id);
