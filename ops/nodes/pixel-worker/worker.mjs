@@ -1688,9 +1688,24 @@ async function handleNodeTask(context, task) {
   }
 }
 
+async function isCdpReady() {
+  try {
+    const res = await fetch(`${CDP_URL.replace(/\/$/, "")}/json/version`, {
+      signal: AbortSignal.timeout(3_000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function pollOnce() {
   let browser;
   try {
+    // Wait until Chromium's CDP port is actually listening before claiming jobs
+    // or tasks so a freshly booted container never strands its first task.
+    if (!(await isCdpReady())) return;
+
     const [{ jobs = [] }, { tasks = [] }] = await Promise.all([
       api("/api/ext/jobs"),
       api("/api/ext/tasks"),
