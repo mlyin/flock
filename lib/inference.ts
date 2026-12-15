@@ -86,6 +86,10 @@ export type Extraction = {
   flaws: string[];
   questions: string[];
   notes: string;
+  /** Resale market ask price estimate in USD so sellers never start at a blank $0. */
+  estimated_price_usd?: number;
+  price_low_usd?: number;
+  price_high_usd?: number;
   confidence: Record<(typeof CONFIDENCE_FIELDS)[number], number>;
 };
 
@@ -125,7 +129,7 @@ const SCHEMA = {
   required: [
     "title", "brand", "category", "size", "sizes", "fit", "style_code", "color", "color_primary", "swatch",
     "material", "material_primary", "department", "condition", "era", "flaws",
-    "questions", "notes", "confidence",
+    "questions", "notes", "estimated_price_usd", "price_low_usd", "price_high_usd", "confidence",
   ],
   properties: {
     title: {
@@ -210,6 +214,19 @@ const SCHEMA = {
         "What you could not determine and need the seller to check in person. Ask about anything you scored below 0.7. Empty array only if you are confident about everything.",
     },
     notes: { type: "string", description: "Anything that affects value and doesn't belong in another field." },
+    estimated_price_usd: {
+      type: "number",
+      description:
+        "Realistic US secondhand resale asking price in whole USD (eBay/Poshmark/Depop/Grailed market value) accounting for brand, style, material, and condition. Always provide your best realistic integer estimate (e.g. 25, 45, 75).",
+    },
+    price_low_usd: {
+      type: "number",
+      description: "Conservative quick-sale resale price in whole USD (<= estimated_price_usd).",
+    },
+    price_high_usd: {
+      type: "number",
+      description: "Upper-end resale asking price in whole USD (>= estimated_price_usd).",
+    },
     confidence: {
       type: "object",
       additionalProperties: false,

@@ -1,5 +1,6 @@
 import { supabaseServer } from "./supabase/server";
 import { identifyGarment, type InferenceResult } from "./inference";
+import { computeDefaultFloor, estimateMarketPrice } from "./market-price";
 
 export const BUCKET = "photos";
 
@@ -193,6 +194,87 @@ export async function identifyAndDraft(photoIds: string[]): Promise<IdentifyOutc
 
   const x = result.extraction;
 
+  // Read seller's preferred negotiation floor % (defaults to 80%) and run live
+  // server-side Google Search market comps in parallel so list_price + floor_price
+  // are populated immediately at intake (SellRaze-style, zero Chrome extension).
+  const [identityRes, market] = await Promise.all([
+    supabase
+      .from("seller_identities")
+      .select("default_floor_pct")
+      .eq("user_id", user.id)
+      .maybeSingle(),
+    estimateMarketPrice(
+      {
+        title: x.title || "Garment",
+        brand: x.brand || null,
+        category: x.category || null,
+        size: x.size || null,
+        color: x.color || null,
+        material: x.material || null,
+        condition: x.condition || "good",
+        department: x.department || null,
+        styleCode: x.style_code || null,
+        flaws: x.flaws ?? [],
+      },
+      { timeoutMs: 14_000 }
+    ).catch(() => null),
+  ]);
+
+  const floorPct = Number(identityRes.data?.default_floor_pct) || 80;
+  const fallbackEst =
+    typeof x.estimated_price_usd === "number" &&
+    Number.isFinite(x.estimated_price_usd) &&
+    x.estimated_price_usd > 0
+      ? Math.max(5, Math.round(x.estimated_price_usd))
+      : null;
+
+  const autoListPrice = market?.suggested ?? fallbackEst;
+  const autoFloorPrice = autoListPrice ? computeDefaultFloor(autoListPrice, floorPct) : null;
+
+  const storedComps = market
+    ? {
+        ...(market.stats ?? {
+          n: market.prices.length,
+          discarded: 0,
+          median: market.suggested,
+          p25: market.low,
+          p75: market.high,
+          low: market.low,
+          high: market.high,
+        }),
+        suggested: market.suggested,
+        low: market.low,
+        high: market.high,
+        reasoning: market.reasoning,
+        source: "web_comps" as const,
+      }
+    : fallbackEst
+      ? {
+          n: 0,
+          discarded: 0,
+          median: fallbackEst,
+          p25:
+            typeof x.price_low_usd === "number" && x.price_low_usd > 0
+              ? Math.round(x.price_low_usd)
+              : Math.max(5, Math.round(fallbackEst * 0.75)),
+          p75:
+            typeof x.price_high_usd === "number" && x.price_high_usd > 0
+              ? Math.round(x.price_high_usd)
+              : Math.round(fallbackEst * 1.25),
+          low:
+            typeof x.price_low_usd === "number" && x.price_low_usd > 0
+              ? Math.round(x.price_low_usd)
+              : Math.max(5, Math.round(fallbackEst * 0.75)),
+          high:
+            typeof x.price_high_usd === "number" && x.price_high_usd > 0
+              ? Math.round(x.price_high_usd)
+              : Math.round(fallbackEst * 1.25),
+          suggested: fallbackEst,
+          reasoning: "Initial resale estimate from garment photos.",
+          source: "vision_estimate" as const,
+        }
+      : null;
+
   const { data: skuRow } = await supabase.rpc("next_sku", { p_user: user.id });
   const sku = (skuRow as string | null) ?? "CL-0001";
 
@@ -217,6 +299,10 @@ export async function identifyAndDraft(photoIds: string[]): Promise<IdentifyOutc
       material_primary: x.material_primary || null,
       department: x.department || null,
       condition: x.condition || "good",
+      list_price: autoListPrice,
+      floor_price: autoFloorPrice,
+      comps: storedComps,
+      comps_at: storedComps ? new Date().toISOString() : null,
       // The model sometimes answers "none" instead of returning an empty array,
       // which then renders as a flaw literally called "none" in a live listing.
       flaws: (x.flaws ?? []).filter(

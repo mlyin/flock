@@ -119,18 +119,24 @@ export default function ReviewForm({
             defaultValue={item.target_profit ?? ""}
           />
         </Field>
-        <Field name="list_price" label="List it at">
+        <Field
+          name="list_price"
+          label={!reviewed && item.list_price ? "List it at (auto-estimated)" : "List it at"}
+        >
           <input
             id="list_price"
             name="list_price"
             type="number"
             step="0.01"
             min="0"
-            placeholder="0.00"
+            placeholder="auto-estimated"
             defaultValue={item.list_price ?? ""}
           />
         </Field>
-        <Field name="floor_price" label="Won't go below">
+        <Field
+          name="floor_price"
+          label={!reviewed && item.floor_price ? "Won't go below (auto-set)" : "Won't go below"}
+        >
           <input
             id="floor_price"
             name="floor_price"

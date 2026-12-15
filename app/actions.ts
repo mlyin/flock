@@ -16,6 +16,7 @@ import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
 import { canList, transition, type Custody } from "@/lib/custody";
 import { applyDefaults, parseDefaults } from "@/lib/defaults";
 import { priceFromComps, summarise, trustworthy, type CompStats } from "@/lib/comps";
+import { computeDefaultFloor, estimateMarketPrice } from "@/lib/market-price";
 import { queueAutoCompsForItemIds } from "@/lib/auto-comps-server";
 import {
   recommendChannelsForGarment,
@@ -2572,7 +2573,121 @@ export async function saveComps(
 }
 
 /**
- * Take the comp median as the asking price.
+ * Estimate live resale market price server-side via Gemini Google Search
+ * grounding (zero Chrome extension needed). Saves structured comps on the item
+ * and automatically populates Ask (`list_price`) and Floor (`floor_price`)
+ * when requested or when the item has no price yet.
+ */
+export async function estimateItemMarketPrice(
+  itemId: string,
+  opts: { applyPrice?: boolean } = {}
+): Promise<{
+  ok: boolean;
+  error?: string;
+  suggested?: number;
+  low?: number;
+  high?: number;
+  reasoning?: string;
+}> {
+  const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "You're signed out." };
+
+  const { data: item, error: loadErr } = await supabase
+    .from("items")
+    .select(
+      "id, title, brand, category, size, color, material, condition, department, style_code, flaws, list_price, floor_price"
+    )
+    .eq("id", itemId)
+    .maybeSingle();
+
+  if (loadErr || !item) return { ok: false, error: "Garment not found." };
+
+  const estimate = await estimateMarketPrice({
+    title: (item.title as string) || "Garment",
+    brand: (item.brand as string | null) ?? null,
+    category: (item.category as string | null) ?? null,
+    size: (item.size as string | null) ?? null,
+    color: (item.color as string | null) ?? null,
+    material: (item.material as string | null) ?? null,
+    condition: (item.condition as string | null) ?? "good",
+    department: (item.department as string | null) ?? null,
+    styleCode: (item.style_code as string | null) ?? null,
+    flaws: Array.isArray(item.flaws) ? (item.flaws as string[]) : [],
+  });
+
+  if (!estimate) {
+    return {
+      ok: false,
+      error: "Couldn't fetch live resale comps right now — try again in a moment.",
+    };
+  }
+
+  const compsPayload = {
+    ...(estimate.stats ?? {
+      n: estimate.prices.length,
+      discarded: 0,
+      median: estimate.suggested,
+      p25: estimate.low,
+      p75: estimate.high,
+      low: estimate.low,
+      high: estimate.high,
+    }),
+    suggested: estimate.suggested,
+    low: estimate.low,
+    high: estimate.high,
+    reasoning: estimate.reasoning,
+    source: "web_comps" as const,
+  };
+
+  const currentList = Number(item.list_price);
+  const currentFloor = Number(item.floor_price);
+  const shouldApply = opts.applyPrice === true || !Number.isFinite(currentList) || currentList <= 0;
+
+  const patch: Record<string, unknown> = {
+    comps: compsPayload,
+    comps_at: new Date().toISOString(),
+  };
+
+  if (shouldApply) {
+    const { data: identity } = await supabase
+      .from("seller_identities")
+      .select("default_floor_pct")
+      .eq("user_id", user.id)
+      .maybeSingle();
+    const floorPct = Number(identity?.default_floor_pct) || 80;
+    patch.list_price = estimate.suggested;
+    if (!Number.isFinite(currentFloor) || currentFloor <= 0) {
+      patch.floor_price = computeDefaultFloor(estimate.suggested, floorPct);
+    }
+  }
+
+  const { error: updErr } = await supabase.from("items").update(patch).eq("id", itemId);
+  if (updErr) return { ok: false, error: updErr.message };
+
+  if (shouldApply) {
+    await supabase
+      .from("listings")
+      .update({ price: estimate.suggested })
+      .eq("item_id", itemId)
+      .in("status", ["draft", "live"]);
+  }
+
+  revalidatePath(`/items/${itemId}`);
+  revalidatePath("/");
+  return {
+    ok: true,
+    suggested: estimate.suggested,
+    low: estimate.low,
+    high: estimate.high,
+    reasoning: estimate.reasoning,
+  };
+}
+
+/**
+ * Take the comp median / suggested market estimate as the asking price.
  *
  * Separate from saveComps on purpose: reading the market and acting on it are
  * two decisions, and a tool that silently repriced a garment the moment it
@@ -2584,36 +2699,63 @@ export async function priceFromMarket(
   itemId: string
 ): Promise<{ ok: boolean; error?: string; price?: number }> {
   const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
 
   const { data: item } = await supabase
     .from("items")
-    .select("comps")
+    .select("comps, floor_price")
     .eq("id", itemId)
     .maybeSingle();
 
-  const stats = (item?.comps ?? null) as (CompStats & { query?: string }) | null;
-  if (!stats || !trustworthy(stats)) {
-    return { ok: false, error: "No trustworthy comps for this garment yet." };
+  const stats = (item?.comps ?? null) as
+    | (CompStats & {
+        query?: string;
+        suggested?: number;
+        source?: string;
+      })
+    | null;
+
+  let targetPrice: number | null = null;
+  if (stats && typeof stats.suggested === "number" && stats.suggested > 0) {
+    targetPrice = Math.max(5, Math.round(stats.suggested));
+  } else if (stats && trustworthy(stats)) {
+    targetPrice = priceFromComps(stats).suggested;
   }
 
-  const price = priceFromComps(stats);
+  if (!targetPrice) {
+    return { ok: false, error: "No market estimate for this garment yet." };
+  }
 
-  await supabase
-    .from("items")
-    .update({ list_price: price.suggested })
-    .eq("id", itemId);
+  const patch: Record<string, unknown> = { list_price: targetPrice };
+  const currentFloor = Number(item?.floor_price);
+  if (!Number.isFinite(currentFloor) || currentFloor <= 0) {
+    let floorPct = 80;
+    if (user) {
+      const { data: identity } = await supabase
+        .from("seller_identities")
+        .select("default_floor_pct")
+        .eq("user_id", user.id)
+        .maybeSingle();
+      floorPct = Number(identity?.default_floor_pct) || 80;
+    }
+    patch.floor_price = computeDefaultFloor(targetPrice, floorPct);
+  }
+
+  await supabase.from("items").update(patch).eq("id", itemId);
 
   // Draft AND live, same as every other price write. A price drop that only
   // moves the dashboard is the bug this codebase already fixed once.
   await supabase
     .from("listings")
-    .update({ price: price.suggested })
+    .update({ price: targetPrice })
     .eq("item_id", itemId)
     .in("status", ["draft", "live"]);
 
   revalidatePath(`/items/${itemId}`);
   revalidatePath("/");
-  return { ok: true, price: price.suggested };
+  return { ok: true, price: targetPrice };
 }
 
 export type CalendarFeedRow = {

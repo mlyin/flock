@@ -69,15 +69,18 @@ export default async function ItemPage({ params }: { params: Promise<{ id: strin
         query={broadComps?.query ?? narrowComps?.query ?? null}
         stored={(item.comps ?? null) as StoredComps | null}
         storedAt={item.comps_at ? shortDate(item.comps_at) : null}
+        currentListPrice={item.list_price}
       />
 
-      <CustodyCard
-        itemId={item.id}
-        custody={item.custody}
-        consignedTo={item.consigned_to}
-        consignedAt={item.consigned_at}
-        liveChannels={item.listings.filter((l) => l.status === "live").map((l) => l.channel)}
-      />
+      {item.custody === "consigned" && (
+        <CustodyCard
+          itemId={item.id}
+          custody={item.custody}
+          consignedTo={item.consigned_to}
+          consignedAt={item.consigned_at}
+          liveChannels={item.listings.filter((l) => l.status === "live").map((l) => l.channel)}
+        />
+      )}
 
       <div className="detail">
         <div>
