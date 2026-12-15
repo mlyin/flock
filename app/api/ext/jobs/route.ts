@@ -37,7 +37,7 @@ export async function GET(request: Request) {
 
   const { data: node } = await admin
     .from("nodes")
-    .select("id, status, auto_submit")
+    .select("id, status, auto_submit, is_house")
     .eq("user_id", who.userId)
     .eq("token_id", who.tokenId)
     .maybeSingle();
@@ -45,6 +45,17 @@ export async function GET(request: Request) {
   // Not a node, or paused: nothing to do, and no error — silence here is the
   // designed answer for a laptop, and the pause switch for a node.
   if (!node || node.status !== "ready") return json({ jobs: [] });
+
+  // If this seller opted into Managed House Selling, let the shared house node
+  // claim their fills instead of letting an unconnected personal node race it.
+  if (!node.is_house) {
+    const { data: prof } = await admin
+      .from("profiles")
+      .select("house_selling")
+      .eq("id", who.userId)
+      .maybeSingle();
+    if (prof?.house_selling) return json({ jobs: [] });
+  }
 
   // The node's setting, minus the channels it never applies to. Decided
   // here, not on the node, so no storage flag on a container can reach past

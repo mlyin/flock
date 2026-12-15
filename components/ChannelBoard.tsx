@@ -7,6 +7,7 @@ import { CHANNELS, CHANNEL_ACCESS, CHANNEL_LABEL, canFill, stockxSearchUrl, type
 import ChannelIcon from "./ChannelIcon";
 import { usd } from "@/lib/money";
 import { markListedWithUrl, recordSale, saveListingUrl, unmarkListed } from "@/app/actions";
+import { optIntoHouseSelling } from "@/app/identity-actions";
 import { queueFills } from "@/app/node-actions";
 
 export type ChannelRow = {
@@ -34,26 +35,37 @@ export default function ChannelBoard({
   rows,
   catalog,
   hasNode = false,
+  connectedChannels = [],
+  canOptInHouse = false,
+  houseChannels = [],
 }: {
   item: string;
   rows: ChannelRow[];
   /** Just enough of the garment to look it up in StockX's catalog. */
   catalog?: { style_code?: string | null; brand?: string | null; title?: string | null };
-  /** The seller has an always-on browser that can take this fill (docs/NODES.md). */
+  /** The seller has an always-on browser (own or Flock House) that can take fills. */
   hasNode?: boolean;
+  /** Channels already connected on the seller's active browser (own Vault or Flock House). */
+  connectedChannels?: Channel[];
+  /** Non-house seller who can 1-click opt into Flock House right from this page. */
+  canOptInHouse?: boolean;
+  /** Connected channels available on Flock House for 1-click House listing. */
+  houseChannels?: Channel[];
 }) {
   const [installed, setInstalled] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<{ channel: Channel; text: string; ok: boolean } | null>(null);
+  const [bulkNote, setBulkNote] = useState<{ text: string; ok: boolean } | null>(null);
   const [sending, startSending] = useTransition();
   const router = useRouter();
 
-  // Hand the fill to the node instead of this browser. The wording is
-  // "sent", never "posted": the dashboard's pending panel reports what the
-  // node did, and only the marketplace's own navigation makes it live.
+  // Hand the fill to the cloud browser. The wording is "queued", never "posted":
+  // the dashboard's pending panel reports what the worker did, and only the
+  // marketplace's own navigation makes it live.
   const sendToNode = (listingId: string, channel: Channel) =>
     startSending(async () => {
       setNote(null);
+      setBulkNote(null);
       const outcome = await queueFills([listingId]);
       setNote({
         channel,
@@ -61,8 +73,31 @@ export default function ChannelBoard({
         text: !outcome.ok
           ? outcome.error ?? "That did not work."
           : outcome.queued > 0
-            ? "Sent to your browser. Watch the dashboard for what it filled and what it left for you."
+            ? `Queued for ${CHANNEL_LABEL[channel]} — your cloud browser will fill and publish it shortly.`
             : "Already queued, or not a draft any more.",
+      });
+      router.refresh();
+    });
+
+  const sendBulkToNode = (listingIds: string[], label: string, enableHouseFirst = false) =>
+    startSending(async () => {
+      setNote(null);
+      setBulkNote(null);
+      if (enableHouseFirst) {
+        const opted = await optIntoHouseSelling();
+        if (!opted.ok) {
+          setBulkNote({ ok: false, text: opted.error });
+          return;
+        }
+      }
+      const outcome = await queueFills(listingIds);
+      setBulkNote({
+        ok: outcome.ok && outcome.queued > 0,
+        text: !outcome.ok
+          ? outcome.error ?? "Couldn't queue those listings."
+          : outcome.queued > 0
+            ? `Queued ${outcome.queued} listing${outcome.queued === 1 ? "" : "s"} (${label}) — Flock is posting them now.`
+            : "Already queued, or no draft listings left to send.",
       });
       router.refresh();
     });
@@ -111,9 +146,156 @@ export default function ChannelBoard({
 
   const byChannel = new Map(rows.map((r) => [r.channel, r]));
 
+  // Hide consignment-only The RealReal unless already live on it.
+  const visibleChannels = CHANNELS.filter(
+    (ch) => ch !== "therealreal" || byChannel.get(ch)?.status === "live"
+  );
+
+  const fillableDrafts = visibleChannels
+    .map((ch) => byChannel.get(ch))
+    .filter(
+      (r): r is ChannelRow & { listingId: string } =>
+        Boolean(r?.listingId) &&
+        r?.status === "draft" &&
+        r.channel !== "stockx" &&
+        CHANNEL_ACCESS[r.channel] !== "manual" &&
+        canFill(r.channel)
+    );
+
+  const connectedSet = new Set(connectedChannels);
+  const connectedDrafts = fillableDrafts.filter((r) => connectedSet.has(r.channel));
+  const houseSet = new Set(houseChannels);
+  const houseDrafts = fillableDrafts.filter((r) => houseSet.has(r.channel));
+
+  const formatListLabel = (list: Array<{ channel: Channel }>) => {
+    const names = list.map((r) => CHANNEL_LABEL[r.channel]);
+    if (names.length <= 3) return names.join(" & ");
+    return `${names.length} marketplaces`;
+  };
+
+  const showOneClickBar =
+    fillableDrafts.length > 0 && (hasNode || (canOptInHouse && houseDrafts.length > 0));
+
   return (
     <div className="board">
-      {CHANNELS.map((channel) => {
+      {showOneClickBar && (
+        <div
+          className="boardrow"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            paddingBottom: 14,
+          }}
+        >
+          <div>
+            <strong>1-click list</strong>
+            <div className="muted" style={{ fontSize: 13 }}>
+              {connectedDrafts.length > 0
+                ? `Ready to post automatically to ${formatListLabel(connectedDrafts)}.`
+                : canOptInHouse && houseDrafts.length > 0
+                  ? `Post right away through Flock's connected house accounts (${formatListLabel(houseDrafts)}) — zero signup.`
+                  : "Send your drafts straight to your cloud browser to list."}
+            </div>
+          </div>
+          <div className="boardrow-act">
+            {hasNode && connectedDrafts.length > 0 ? (
+              <>
+                <button
+                  type="button"
+                  className="button button-sm"
+                  disabled={sending}
+                  onClick={() =>
+                    sendBulkToNode(
+                      connectedDrafts.map((d) => d.listingId),
+                      formatListLabel(connectedDrafts)
+                    )
+                  }
+                >
+                  {sending
+                    ? "Queuing…"
+                    : `List on ${formatListLabel(connectedDrafts)} →`}
+                </button>
+                {fillableDrafts.length > connectedDrafts.length && (
+                  <button
+                    type="button"
+                    className="button button-sm button-quiet"
+                    disabled={sending}
+                    onClick={() =>
+                      sendBulkToNode(
+                        fillableDrafts.map((d) => d.listingId),
+                        `all ${fillableDrafts.length} marketplaces`
+                      )
+                    }
+                  >
+                    List all ({fillableDrafts.length})
+                  </button>
+                )}
+              </>
+            ) : canOptInHouse && houseDrafts.length > 0 ? (
+              <>
+                <button
+                  type="button"
+                  className="button button-sm"
+                  disabled={sending}
+                  onClick={() =>
+                    sendBulkToNode(
+                      houseDrafts.map((d) => d.listingId),
+                      formatListLabel(houseDrafts),
+                      true
+                    )
+                  }
+                >
+                  {sending
+                    ? "Starting Flock House…"
+                    : `List on ${formatListLabel(houseDrafts)} with Flock House →`}
+                </button>
+                {hasNode && (
+                  <button
+                    type="button"
+                    className="button button-sm button-quiet"
+                    disabled={sending}
+                    onClick={() =>
+                      sendBulkToNode(
+                        fillableDrafts.map((d) => d.listingId),
+                        `all ${fillableDrafts.length} marketplaces`
+                      )
+                    }
+                  >
+                    Use my browser ({fillableDrafts.length})
+                  </button>
+                )}
+              </>
+            ) : (
+              <button
+                type="button"
+                className="button button-sm"
+                disabled={sending}
+                onClick={() =>
+                  sendBulkToNode(
+                    fillableDrafts.map((d) => d.listingId),
+                    `all ${fillableDrafts.length} marketplaces`
+                  )
+                }
+              >
+                {sending ? "Queuing…" : `List everywhere (${fillableDrafts.length}) →`}
+              </button>
+            )}
+          </div>
+          {bulkNote && (
+            <div
+              className={bulkNote.ok ? "chipnote chipnote-ok" : "chipnote chipnote-bad"}
+              style={{ flexBasis: "100%" }}
+            >
+              {bulkNote.text}
+            </div>
+          )}
+        </div>
+      )}
+
+      {visibleChannels.map((channel) => {
         const row = byChannel.get(channel);
         const live = row?.status === "live";
         const drafted = Boolean(row?.listingId);
@@ -197,10 +379,22 @@ export default function ChannelBoard({
 
               {!live && drafted && channel !== "stockx" && (
                 <>
-                  {/* A manual channel has no form to fill — The RealReal takes
-                      the item in by hand and lists it itself. Offering "Fill"
-                      there would be a button whose only outcome is an error. */}
-                  {CHANNEL_ACCESS[channel] === "manual" ? (
+                  {hasNode && fillable && CHANNEL_ACCESS[channel] !== "manual" && canFill(channel) ? (
+                    <>
+                      <button
+                        type="button"
+                        className="button button-sm"
+                        onClick={() => sendToNode(row!.listingId!, channel)}
+                        disabled={sending}
+                        title="Queue this listing on your cloud browser."
+                      >
+                        {sending ? "Queuing…" : "List →"}
+                      </button>
+                      <Link href={`/post/${row!.listingId}`} className="button button-sm button-quiet">
+                        Copy
+                      </Link>
+                    </>
+                  ) : CHANNEL_ACCESS[channel] === "manual" ? (
                     <Link href={`/post/${row!.listingId}`} className="button button-sm button-quiet">
                       Intake copy
                     </Link>
@@ -217,17 +411,6 @@ export default function ChannelBoard({
                     <Link href={`/post/${row!.listingId}`} className="button button-sm button-quiet">
                       Post step by step
                     </Link>
-                  )}
-                  {hasNode && fillable && CHANNEL_ACCESS[channel] !== "manual" && canFill(channel) && (
-                    <button
-                      type="button"
-                      className="button button-sm button-quiet"
-                      onClick={() => sendToNode(row!.listingId!, channel)}
-                      disabled={sending}
-                      title="Your always-on browser fills this form. It publishes only where auto-submit is on and the marketplace allows it."
-                    >
-                      {sending ? "Sending…" : "Fill in my browser"}
-                    </button>
                   )}
                   {/* Fallback only. The extension watches the tab it filled and
                       records the URL the moment the marketplace navigates to the

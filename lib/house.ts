@@ -155,11 +155,11 @@ export async function houseSellingForUser(userId: string): Promise<HouseSellingS
 
   const canOptIn = !isHouseOwner && !enabled && hasReadyHouseNode;
 
-  if (!enabled) {
+  if (!enabled && !canOptIn) {
     return {
       enabled: false,
       hasReadyHouseNode: false,
-      canOptIn,
+      canOptIn: false,
       connectedHouseChannels: [],
     };
   }
@@ -177,8 +177,8 @@ export async function houseSellingForUser(userId: string): Promise<HouseSellingS
 
   return {
     enabled,
-    hasReadyHouseNode,
-    canOptIn: false,
+    hasReadyHouseNode: enabled ? hasReadyHouseNode : false,
+    canOptIn,
     connectedHouseChannels,
   };
 }
