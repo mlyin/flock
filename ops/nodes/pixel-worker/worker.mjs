@@ -25,6 +25,7 @@ import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import { GoogleGenAI } from "@google/genai";
+import sharp from "sharp";
 
 const API_BASE = (process.env.FLOCK_API_BASE || "https://www.sellonflock.com").replace(/\/$/, "");
 const NODE_TOKEN = (process.env.FLOCK_NODE_TOKEN || "").trim();
@@ -437,7 +438,12 @@ function parseJsonPayload(text, fallback) {
   }
 }
 
-/** Download signed garment photos into a temporary directory for Playwright file-chooser upload. */
+/**
+ * Download signed garment photos into a temporary directory for Playwright
+ * file-chooser upload, transcoding every photo (WebP, PNG, HEIC, AVIF, etc.)
+ * into genuine baseline JPEG so Depop / eBay / Poshmark never stall on
+ * disguised WebP or oversized phone files.
+ */
 async function stagePhotos(photoUrls) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "flock-photos-"));
   const files = [];
@@ -445,9 +451,20 @@ async function stagePhotos(photoUrls) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(20_000) });
       if (!res.ok) continue;
-      const buf = Buffer.from(await res.arrayBuffer());
+      const rawBuf = Buffer.from(await res.arrayBuffer());
+      let jpegBuf = rawBuf;
+      try {
+        jpegBuf = await sharp(rawBuf)
+          .rotate()
+          .resize(2048, 2048, { fit: "inside", withoutEnlargement: true })
+          .flatten({ background: { r: 255, g: 255, b: 255 } })
+          .jpeg({ quality: 90, progressive: false })
+          .toBuffer();
+      } catch (convErr) {
+        console.warn(`[pixel-worker] sharp JPEG convert failed on photo ${idx + 1}:`, convErr.message);
+      }
       const outPath = path.join(dir, `photo-${idx + 1}.jpg`);
-      await fs.writeFile(outPath, buf);
+      await fs.writeFile(outPath, jpegBuf);
       files.push(outPath);
     } catch {
       // skip failed photo download rather than aborting all
