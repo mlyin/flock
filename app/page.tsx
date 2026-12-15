@@ -147,7 +147,7 @@ export default async function Inventory({
             <OnboardingPicker initialChannels={onboarding.preferredChannels} />
           ) : (
             <>
-              {connectedVault === 0 && !hasReadyNode && houseState.canOptIn && <HouseOptInCard />}
+              {connectedVault === 0 && houseState.canOptIn && <HouseOptInCard />}
               <VaultPanel credentials={vaultCreds} hasReadyNode={hasReadyNode} compact />
             </>
           )}
