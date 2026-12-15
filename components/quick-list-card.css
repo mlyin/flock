@@ -124,6 +124,19 @@
   color: var(--sage);
 }
 
+.ql-pill-busy {
+  background: var(--ochre-soft);
+  border-color: var(--ochre-soft);
+  color: var(--ochre);
+  font-weight: 600;
+  cursor: default;
+}
+
+.ql-pill-busy:hover {
+  border-color: var(--ochre-soft);
+  color: var(--ochre);
+}
+
 .ql-cta-row {
   display: flex;
   flex-wrap: wrap;

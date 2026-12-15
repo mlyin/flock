@@ -6,7 +6,7 @@ import ListingDrafts from "@/components/ListingDrafts";
 import ItemMessages from "@/components/ItemMessages";
 import CustodyCard from "@/components/CustodyCard";
 import { type StoredComps } from "@/components/CompsCard";
-import QuickListCard from "@/components/QuickListCard";
+import QuickListCard, { type QuickListJob } from "@/components/QuickListCard";
 import { compQuery } from "@/lib/comps";
 import ChannelBoard from "@/components/ChannelBoard";
 import AskPlanner from "@/components/AskPlanner";
@@ -80,6 +80,32 @@ export default async function ItemPage({ params }: { params: Promise<{ id: strin
       net: listing?.price != null ? projectedNet(channel, listing.price) : null,
     };
   });
+
+  const listingIds = item.listings.map((l) => l.id);
+  const { data: openJobsRaw } = listingIds.length
+    ? await supabase
+        .from("fill_jobs")
+        .select("id, channel, status, error, requested_at")
+        .in("listing_id", listingIds)
+        .in("status", ["queued", "running", "filled", "needs_seller", "failed"])
+        .order("requested_at", { ascending: false })
+    : { data: [] };
+
+  // Keep only the latest open/failed job per non-live channel.
+  const liveChannels = new Set(item.listings.filter((l) => l.status === "live").map((l) => l.channel));
+  const seenJobChannels = new Set<string>();
+  const activeJobs: QuickListJob[] = [];
+  for (const row of openJobsRaw ?? []) {
+    const ch = row.channel as QuickListJob["channel"];
+    if (liveChannels.has(ch) || seenJobChannels.has(ch)) continue;
+    seenJobChannels.add(ch);
+    activeJobs.push({
+      id: row.id as string,
+      channel: ch,
+      status: row.status as QuickListJob["status"],
+      error: (row.error as string | null) ?? null,
+    });
+  }
 
   const liveCount = item.listings.filter((l) => l.status === "live").length;
   const draftCount = item.listings.filter((l) => l.status === "draft" && l.channel !== "therealreal").length;
@@ -167,6 +193,7 @@ export default async function ItemPage({ params }: { params: Promise<{ id: strin
             comps={(item.comps ?? null) as StoredComps | null}
             broadUrl={broadComps?.url ?? null}
             rows={channelRows}
+            activeJobs={activeJobs}
             hasNode={hasNode}
             connectedChannels={connectedChannels}
             canOptInHouse={houseState.canOptIn}

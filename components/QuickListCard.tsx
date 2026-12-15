@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, useTransition } from "react";
+import { useEffect, useMemo, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import ChannelIcon from "./ChannelIcon";
 import { estimateItemMarketPrice, priceFromMarket } from "@/app/actions";
@@ -19,9 +19,17 @@ export type QuickListRow = {
   price: number | null;
 };
 
+export type QuickListJob = {
+  id: string;
+  channel: Channel;
+  status: "queued" | "running" | "filled" | "needs_seller" | "failed";
+  error: string | null;
+};
+
 /**
  * Minimal above-the-fold pricing + 1-click List on all platforms card.
- * Keeps the entire item publish flow visible without scrolling.
+ * Persists live queued/running job state across refreshes and auto-polls
+ * every 5s until every active listing finishes.
  */
 export default function QuickListCard({
   itemId,
@@ -30,6 +38,7 @@ export default function QuickListCard({
   comps,
   broadUrl,
   rows,
+  activeJobs = [],
   hasNode,
   connectedChannels,
   canOptInHouse,
@@ -42,6 +51,7 @@ export default function QuickListCard({
   comps: StoredComps | null;
   broadUrl?: string | null;
   rows: QuickListRow[];
+  activeJobs?: QuickListJob[];
   hasNode: boolean;
   connectedChannels: Channel[];
   canOptInHouse: boolean;
@@ -53,6 +63,29 @@ export default function QuickListCard({
   const [priceBusy, startPricing] = useTransition();
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
+  const inFlightJobs = useMemo(
+    () => activeJobs.filter((j) => j.status === "queued" || j.status === "running" || j.status === "filled"),
+    [activeJobs]
+  );
+  const attentionJobs = useMemo(
+    () => activeJobs.filter((j) => j.status === "needs_seller" || j.status === "failed"),
+    [activeJobs]
+  );
+  const inFlightByChannel = useMemo(() => {
+    const m = new Map<Channel, QuickListJob>();
+    for (const j of inFlightJobs) m.set(j.channel, j);
+    return m;
+  }, [inFlightJobs]);
+
+  // Auto-refresh every 5s while any platform is actively queuing or listing.
+  useEffect(() => {
+    if (inFlightJobs.length === 0) return;
+    const timer = setInterval(() => {
+      router.refresh();
+    }, 5_000);
+    return () => clearInterval(timer);
+  }, [inFlightJobs.length, router]);
+
   const fillableDrafts = useMemo(
     () =>
       rows.filter(
@@ -61,10 +94,11 @@ export default function QuickListCard({
           r.channel !== "stockx" &&
           Boolean(r.listingId) &&
           r.status === "draft" &&
+          !inFlightByChannel.has(r.channel) &&
           CHANNEL_ACCESS[r.channel] !== "manual" &&
           canFill(r.channel)
       ),
-    [rows]
+    [rows, inFlightByChannel]
   );
 
   const liveRows = useMemo(
@@ -237,7 +271,7 @@ export default function QuickListCard({
 
       {comps?.reasoning && <p className="ql-reason">{comps.reasoning}</p>}
 
-      {!sold && (liveRows.length > 0 || fillableDrafts.length > 0) && (
+      {!sold && (liveRows.length > 0 || inFlightJobs.length > 0 || fillableDrafts.length > 0) && (
         <div className="ql-pills" role="group" aria-label="Select platforms to list on">
           {liveRows.map((r) => (
             <a
@@ -250,6 +284,19 @@ export default function QuickListCard({
               <ChannelIcon channel={r.channel} size={14} />
               <span>✓ {CHANNEL_LABEL[r.channel]} live</span>
             </a>
+          ))}
+
+          {inFlightJobs.map((j) => (
+            <span key={`busy-${j.id}`} className="ql-pill ql-pill-busy" role="status">
+              <ChannelIcon channel={j.channel} size={14} />
+              <span>
+                {j.status === "running"
+                  ? `Listing ${CHANNEL_LABEL[j.channel]}…`
+                  : j.status === "filled"
+                    ? `Publishing ${CHANNEL_LABEL[j.channel]}…`
+                    : `Queued · ${CHANNEL_LABEL[j.channel]}`}
+              </span>
+            </span>
           ))}
 
           {fillableDrafts.map((d) => {
@@ -271,7 +318,28 @@ export default function QuickListCard({
         </div>
       )}
 
-      {!sold && fillableDrafts.length > 0 && (hasNode || canOptInHouse) && (
+      {!sold && inFlightJobs.length > 0 && (
+        <p className="ql-status ql-status-ok" role="status">
+          Actively posting{" "}
+          <strong>
+            {inFlightJobs.map((j) => CHANNEL_LABEL[j.channel]).join(" & ")}
+          </strong>{" "}
+          now — this page updates automatically once each listing goes live (usually 2–4 min).
+        </p>
+      )}
+
+      {!sold &&
+        attentionJobs.map((j) => (
+          <p key={`attn-${j.id}`} className="ql-status ql-status-err" role="status">
+            <strong>{CHANNEL_LABEL[j.channel]}:</strong>{" "}
+            {j.error || "Paused — select it above to retry or check your cloud browser."}
+          </p>
+        ))}
+
+      {!sold &&
+        fillableDrafts.length > 0 &&
+        (hasNode || canOptInHouse) &&
+        (selectedDrafts.length > 0 || inFlightJobs.length === 0) && (
         <div className="ql-cta-row">
           <button
             type="button"
@@ -294,7 +362,7 @@ export default function QuickListCard({
         </div>
       )}
 
-      {feedback && (
+      {feedback && inFlightJobs.length === 0 && (
         <p
           className={feedback.ok ? "ql-status ql-status-ok" : "ql-status ql-status-err"}
           role="status"
