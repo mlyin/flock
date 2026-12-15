@@ -5,12 +5,13 @@ import DeleteItem from "@/components/DeleteItem";
 import ListingDrafts from "@/components/ListingDrafts";
 import ItemMessages from "@/components/ItemMessages";
 import CustodyCard from "@/components/CustodyCard";
-import CompsCard, { type StoredComps } from "@/components/CompsCard";
+import { type StoredComps } from "@/components/CompsCard";
+import QuickListCard from "@/components/QuickListCard";
 import { compQuery } from "@/lib/comps";
 import ChannelBoard from "@/components/ChannelBoard";
 import AskPlanner from "@/components/AskPlanner";
 import FillReports from "@/components/FillReports";
-import { CHANNELS, CHANNEL_ACCESS, CHANNEL_LABEL, computeFees, projectedNet } from "@/lib/fees";
+import { CHANNELS, CHANNEL_LABEL, computeFees, projectedNet } from "@/lib/fees";
 import { LISTABLE } from "@/lib/listing";
 import { usd, shortDate, daysSince } from "@/lib/money";
 import { daysListedFor, fillReportsFor, getItem, signPhotos } from "@/lib/data";
@@ -63,14 +64,25 @@ export default async function ItemPage({ params }: { params: Promise<{ id: strin
       : houseState.enabled
         ? houseState.connectedHouseChannels
         : [];
-  // Two searches: with the size and without. Size moves resale price but cuts
-  // the result count hard, so the card tries the precise one and widens if it
-  // comes back too thin to be evidence.
-  const narrowComps = compQuery(item, { narrow: true });
   const broadComps = compQuery(item, { narrow: false });
 
   const fields = (inference?.fields ?? {}) as { questions?: string[] };
   const confidence = (inference?.confidence ?? {}) as Record<string, number>;
+
+  const channelRows = CHANNELS.map((channel) => {
+    const listing = item.listings.find((l) => l.channel === channel);
+    return {
+      channel,
+      listingId: listing?.id ?? null,
+      status: listing?.status ?? null,
+      url: listing?.url ?? null,
+      price: listing?.price ?? null,
+      net: listing?.price != null ? projectedNet(channel, listing.price) : null,
+    };
+  });
+
+  const liveCount = item.listings.filter((l) => l.status === "live").length;
+  const draftCount = item.listings.filter((l) => l.status === "draft" && l.channel !== "therealreal").length;
 
   return (
     <>
@@ -79,16 +91,6 @@ export default async function ItemPage({ params }: { params: Promise<{ id: strin
           <Link href="/">← Inventory</Link>
         </h2>
       </div>
-
-      <CompsCard
-        itemId={item.id}
-        narrowUrl={narrowComps?.url ?? null}
-        broadUrl={broadComps?.url ?? null}
-        query={broadComps?.query ?? narrowComps?.query ?? null}
-        stored={(item.comps ?? null) as StoredComps | null}
-        storedAt={item.comps_at ? shortDate(item.comps_at) : null}
-        currentListPrice={item.list_price}
-      />
 
       {item.custody === "consigned" && (
         <CustodyCard
@@ -125,43 +127,24 @@ export default async function ItemPage({ params }: { params: Promise<{ id: strin
 
           <dl className="spec">
             <div>
-              <dt>SKU</dt>
-              <dd>{item.sku}</dd>
-            </div>
-            <div>
               <dt>Brand</dt>
               <dd>{item.brand ?? "—"}</dd>
-            </div>
-            <div>
-              <dt>Category</dt>
-              <dd>{item.category}</dd>
             </div>
             <div>
               <dt>Size</dt>
               <dd>{item.size ?? "—"}</dd>
             </div>
             <div>
-              <dt>Colour</dt>
-              <dd>{item.color ?? "—"}</dd>
-            </div>
-            <div>
-              <dt>Material</dt>
-              <dd>{item.material ?? "—"}</dd>
-            </div>
-            <div>
               <dt>Condition</dt>
               <dd>{item.condition}</dd>
             </div>
             <div>
-              <dt>Cost basis</dt>
-              <dd>{usd(item.cost_basis)}</dd>
+              <dt>Colour</dt>
+              <dd>{item.color ?? "—"}</dd>
             </div>
             <div>
-              <dt>Sourced</dt>
-              <dd>
-                {item.source ?? "—"}
-                {held !== null && <span className="muted"> · {held}d ago</span>}
-              </dd>
+              <dt>SKU</dt>
+              <dd>{item.sku}</dd>
             </div>
           </dl>
         </div>
@@ -170,130 +153,26 @@ export default async function ItemPage({ params }: { params: Promise<{ id: strin
           <h1>{item.title}</h1>
           <div className="detail-sub">
             <span className={`badge badge-${unreviewed ? "draft" : item.status}`}>
-              {unreviewed ? "unreviewed" : item.status}
+              {unreviewed ? "draft" : item.status}
             </span>
-            {days !== null && <span>listed {days} days ago</span>}
+            {days !== null && <span>listed {days}d ago</span>}
+            {held !== null && days === null && <span>added {held === 0 ? "today" : `${held}d ago`}</span>}
             {item.sale && <span>sold on {CHANNEL_LABEL[item.sale.channel]}</span>}
           </div>
 
-          {/* Where it's live, and the link to it. Sits above the edit form
-              because "where is this posted" is the question you open the page
-              with far more often than "let me change the size". */}
-          <div className="sectionhead">
-            <h2>Channels</h2>
-            <p>Post in one click, or pick individual marketplaces below.</p>
-          </div>
-          <ChannelBoard
-            item={item.id}
+          <QuickListCard
+            itemId={item.id}
+            listPrice={item.list_price}
+            floorPrice={item.floor_price}
+            comps={(item.comps ?? null) as StoredComps | null}
+            broadUrl={broadComps?.url ?? null}
+            rows={channelRows}
             hasNode={hasNode}
             connectedChannels={connectedChannels}
             canOptInHouse={houseState.canOptIn}
             houseChannels={houseState.connectedHouseChannels}
-            catalog={{ style_code: item.style_code, brand: item.brand, title: item.title }}
-            rows={CHANNELS.map((channel) => {
-              const listing = item.listings.find((l) => l.channel === channel);
-              return {
-                channel,
-                listingId: listing?.id ?? null,
-                status: listing?.status ?? null,
-                url: listing?.url ?? null,
-                price: listing?.price ?? null,
-                net: listing?.price != null ? projectedNet(channel, listing.price) : null,
-              };
-            })}
+            sold={Boolean(item.sale)}
           />
-
-          {/* Open while the read is unconfirmed, because that IS the job then.
-              Once confirmed it folds away: the questions you open this page with
-              are "where is it listed" and "what did it make", and a twelve-field
-              form sitting between the channels and the listing copy pushed both
-              off the screen. Still one page, still one click — but shut. */}
-          <details className="foldout" open={unreviewed}>
-            <summary>
-              <span>{unreviewed ? "Unreviewed draft — check this" : "Details"}</span>
-              <span className="muted">
-                {/* The model id used to sit here. It told the seller nothing
-                    they could act on — which model read the tag doesn't change
-                    whether the tag was read right — and "check this" in the
-                    heading already carries the only signal that matters. The
-                    garment's own facts are more use in the same space. */}
-                {[item.brand, item.size, item.color].filter(Boolean).join(" · ")}
-              </span>
-            </summary>
-            <ReviewForm
-              item={item}
-              confidence={confidence}
-              questions={fields.questions ?? []}
-              reviewed={!unreviewed}
-            />
-          </details>
-
-          {!unreviewed && (
-            <ListingDrafts
-              itemId={item.id}
-              addressSet={Boolean(defaultAddress)}
-              listings={item.listings
-                .filter((l) => LISTABLE.includes(l.channel))
-                .map((l) => ({
-                  id: l.id,
-                  channel: l.channel,
-                  title: l.title,
-                  description: l.description,
-                  price: l.price,
-                  draft: l.draft,
-                }))}
-            />
-          )}
-
-          {item.listings.some((l) => l.status !== "draft") && (
-            <>
-              <div className="sectionhead">
-                <h2>Live listings</h2>
-                <p>One row per channel. Net is what you&apos;d clear at that price.</p>
-              </div>
-              <div className="tablewrap">
-                <table className="grid" style={{ minWidth: 620 }}>
-                  <thead>
-                    <tr>
-                      <th>Channel</th>
-                      <th>Access</th>
-                      <th className="num">Price</th>
-                      <th className="num">Postage</th>
-                      <th className="num">Net</th>
-                      <th>Status</th>
-                      <th>Posted</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {item.listings.filter((l) => l.status !== "draft").map((listing) => (
-                      <tr key={listing.id}>
-                        <td style={{ fontWeight: 600 }}>{CHANNEL_LABEL[listing.channel]}</td>
-                        <td className="cell-sku">{CHANNEL_ACCESS[listing.channel]}</td>
-                        <td className="num">{usd(listing.price)}</td>
-                        <td className="num muted">
-                          {listing.shipping_price ? usd(listing.shipping_price) : "included"}
-                        </td>
-                        <td className="num">
-                          {usd(
-                            projectedNet(listing.channel, listing.price, {
-                              shippingCollected: listing.shipping_price,
-                              shippingCost: listing.shipping_price,
-                            })
-                          )}
-                        </td>
-                        <td>
-                          <span className={`badge badge-${listing.status === "live" ? "listed" : "draft"}`}>
-                            {listing.status}
-                          </span>
-                        </td>
-                        <td className="cell-sku">{shortDate(listing.posted_at)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </>
-          )}
 
           {item.sale && (
             <>
@@ -342,58 +221,120 @@ export default async function ItemPage({ params }: { params: Promise<{ id: strin
             </>
           )}
 
-          <FillReports reports={reports} />
+          <details className="foldout">
+            <summary>
+              <span>Edit details &amp; price</span>
+              <span className="muted">
+                {[item.brand, item.size, item.list_price ? usd(item.list_price) : null]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </span>
+            </summary>
+            <ReviewForm
+              item={item}
+              confidence={confidence}
+              questions={fields.questions ?? []}
+              reviewed={!unreviewed}
+            />
+          </details>
+
+          <details className="foldout">
+            <summary>
+              <span>Individual marketplaces &amp; manual links</span>
+              <span className="muted">
+                {liveCount > 0 ? `${liveCount} live` : `${draftCount} ready`}
+              </span>
+            </summary>
+            <ChannelBoard
+              item={item.id}
+              hasNode={hasNode}
+              connectedChannels={connectedChannels}
+              canOptInHouse={houseState.canOptIn}
+              houseChannels={houseState.connectedHouseChannels}
+              catalog={{ style_code: item.style_code, brand: item.brand, title: item.title }}
+              rows={channelRows}
+            />
+          </details>
+
+          <details className="foldout">
+            <summary>
+              <span>Listing copy</span>
+              <span className="muted">Per-platform titles &amp; descriptions</span>
+            </summary>
+            <ListingDrafts
+              itemId={item.id}
+              addressSet={Boolean(defaultAddress)}
+              listings={item.listings
+                .filter((l) => LISTABLE.includes(l.channel) && l.channel !== "therealreal")
+                .map((l) => ({
+                  id: l.id,
+                  channel: l.channel,
+                  title: l.title,
+                  description: l.description,
+                  price: l.price,
+                  draft: l.draft,
+                }))}
+            />
+          </details>
 
           {!item.sale && (
-            <AskPlanner
-              itemId={item.id}
-              costBasis={item.cost_basis}
-              targetProfit={item.target_profit}
-              listPrice={item.list_price}
-              // Live only. Every channel gets a draft the moment an item is
-              // identified, so passing all listings marked every row "listed"
-              // on a page whose own form says nothing is listed anywhere yet.
-              listedOn={item.listings.filter((l) => l.status === "live").map((l) => l.channel)}
-            />
+            <details className="foldout">
+              <summary>
+                <span>Fee breakdown &amp; profit planner</span>
+                <span className="muted">
+                  {item.askingPrice ? `at ${usd(item.askingPrice)}` : "compare channel nets"}
+                </span>
+              </summary>
+              <AskPlanner
+                itemId={item.id}
+                costBasis={item.cost_basis}
+                targetProfit={item.target_profit}
+                listPrice={item.list_price}
+                listedOn={item.listings.filter((l) => l.status === "live").map((l) => l.channel)}
+              />
+              {item.askingPrice && (
+                <div className="ledger" style={{ marginTop: 12 }}>
+                  {CHANNELS.filter((ch) => ch !== "therealreal").map((channel) => {
+                    const ask = item.askingPrice!;
+                    const fees = computeFees(channel, { soldPrice: ask, shippingCollected: 0 });
+                    const total = fees.reduce((s, f) => s + f.amount, 0);
+                    return (
+                      <div key={channel} className="ledger-row">
+                        <span>{CHANNEL_LABEL[channel]}</span>
+                        <span>
+                          {usd(projectedNet(channel, ask))}
+                          <span className="muted"> · {usd(total)} fees</span>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </details>
           )}
 
-          {!item.sale && item.askingPrice && (
-            <>
-              <div className="sectionhead">
-                <h2>If it sold today at {usd(item.askingPrice)}</h2>
-                <p>Fees only, postage excluded, so the channels compare like for like.</p>
-              </div>
-              <div className="ledger">
-                {CHANNELS.map((channel) => {
-                  const ask = item.askingPrice!;
-                  const fees = computeFees(channel, { soldPrice: ask, shippingCollected: 0 });
-                  const total = fees.reduce((s, f) => s + f.amount, 0);
-                  const alreadyOn = item.listings.some((l) => l.channel === channel);
-                  return (
-                    <div key={channel} className="ledger-row">
-                      <span>
-                        {CHANNEL_LABEL[channel]}
-                        {!alreadyOn && <span className="muted"> · not listed here</span>}
-                      </span>
-                      <span>
-                        {usd(projectedNet(channel, ask))}
-                        <span className="muted"> · {usd(total)} fees</span>
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </>
+          {reports.length > 0 && (
+            <details className="foldout">
+              <summary>
+                <span>Fill activity</span>
+                <span className="muted">{reports.length} run{reports.length === 1 ? "" : "s"}</span>
+              </summary>
+              <FillReports reports={reports} />
+            </details>
           )}
-          {/* Last thing on the page, deliberately: destructive and rarely
-              wanted, so it should never be next to something routine. */}
-          <div className="dangerzone">
-            <DeleteItem itemId={item.id} sku={item.sku} />
-          </div>
 
+          <details className="foldout">
+            <summary>
+              <span>Messages &amp; danger zone</span>
+              <span className="muted">Buyer threads · delete item</span>
+            </summary>
+            <ItemMessages itemId={item.id} />
+            <div className="dangerzone">
+              <DeleteItem itemId={item.id} sku={item.sku} />
+            </div>
+          </details>
         </div>
       </div>
-      <ItemMessages itemId={item.id} />
     </>
   );
 }

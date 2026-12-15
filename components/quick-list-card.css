@@ -1,0 +1,157 @@
+/* Compact above-the-fold 1-click listing card on /items/[id]. */
+
+.ql-card {
+  background: var(--raised);
+  border: 1px solid var(--rule);
+  border-radius: 14px;
+  padding: 18px 20px;
+  margin: 14px 0 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ql-price-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ql-price-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.ql-price-num {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.ql-price-meta {
+  font-size: 13px;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.ql-price-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ql-link-btn {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-size: 13px;
+  color: var(--ink-2);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.ql-link-btn:hover {
+  color: var(--ink);
+}
+
+.ql-link-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.ql-reason {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.ql-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ql-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.ql-pill:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.ql-pill-on {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: var(--brand-ink);
+  font-weight: 600;
+}
+
+.ql-pill-on:hover {
+  color: var(--brand-ink);
+  border-color: var(--brand);
+}
+
+.ql-pill-live {
+  background: var(--sage-soft);
+  border-color: var(--sage-soft);
+  color: var(--sage);
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.ql-pill-live:hover {
+  border-color: var(--sage);
+  color: var(--sage);
+}
+
+.ql-cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.ql-cta-btn {
+  flex: 1 1 220px;
+  justify-content: center;
+  min-height: 44px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.ql-status {
+  margin: 0;
+  font-size: 13px;
+  padding: 9px 12px;
+  border-radius: 10px;
+}
+
+.ql-status-ok {
+  background: var(--sage-soft);
+  color: var(--sage);
+}
+
+.ql-status-err {
+  background: var(--brick-soft);
+  color: var(--brick);
+}
