@@ -57,36 +57,11 @@ export async function resolveHouseUserId(): Promise<string | null> {
 }
 
 /**
- * The set of user_ids a bearer caller may act on. For every node but the house
- * node's owner this is just the caller themself. The house node's owner may
- * also act on users who opted into Managed House Selling — exactly the users
- * claim_fill_jobs hands their jobs to.
- *
- * Degrades to `[callerUserId]` before 0049 has run (profiles.house_selling
- * won't exist yet), so pre-migration deployments behave exactly as before.
+ * Strict single-tenant scope: shared Flock House accounts are disabled, so
+ * every bearer caller may act ONLY on their own `callerUserId`.
  */
 export async function callerScopeUserIds(callerUserId: string): Promise<string[]> {
-  const houseId = await resolveHouseUserId();
-  if (!houseId || houseId !== callerUserId) return [callerUserId];
-
-  const admin = supabaseAdmin();
-  let houseUsers: Array<{ id: string }> = [];
-  try {
-    const { data } = await admin
-      .from("profiles")
-      .select("id")
-      .eq("house_selling", true);
-    houseUsers = (data ?? []) as Array<{ id: string }>;
-  } catch {
-    // profiles.house_selling does not exist until 0049 is applied.
-    houseUsers = [];
-  }
-
-  const ids = [callerUserId];
-  for (const row of houseUsers) {
-    if (row.id && !ids.includes(row.id)) ids.push(row.id);
-  }
-  return ids;
+  return [callerUserId];
 }
 
 export type HouseSellingState = {
@@ -99,86 +74,14 @@ export type HouseSellingState = {
 };
 
 /**
- * Whether `userId` is opted into Managed House Selling and the shared house
- * node is currently able to take their fills. Used by `queueFills`, `/`,
- * `/add`, and `/items/[id]` so house-opted sellers get the full zero-signup
- * listing experience without needing their own browser container.
+ * Shared Flock House selling is disabled — every seller strictly uses their
+ * own dedicated cloud browser and marketplace accounts.
  */
-export async function houseSellingForUser(userId: string): Promise<HouseSellingState> {
-  const admin = supabaseAdmin();
-  let enabled = false;
-  try {
-    const { data } = await admin
-      .from("profiles")
-      .select("house_selling")
-      .eq("id", userId)
-      .maybeSingle();
-    enabled = Boolean(data?.house_selling);
-  } catch {
-    // Pre-0049: no house_selling column.
-    enabled = false;
-  }
-
-  const houseId = await resolveHouseUserId();
-  if (!houseId) {
-    return {
-      enabled,
-      hasReadyHouseNode: false,
-      canOptIn: false,
-      connectedHouseChannels: [],
-    };
-  }
-
-  const isHouseOwner = houseId === userId;
-
-  const { data: node } = await admin
-    .from("nodes")
-    .select("id, status, token_id, extension_tokens ( revoked_at )")
-    .eq("user_id", houseId)
-    .eq("is_house", true)
-    .in("status", ["ready", "paused"])
-    .maybeSingle();
-
-  const houseNode = node as unknown as {
-    id: string;
-    status: string;
-    token_id: string | null;
-    extension_tokens: { revoked_at: string | null } | null;
-  } | null;
-
-  const hasReadyHouseNode = Boolean(
-    houseNode &&
-      houseNode.status === "ready" &&
-      houseNode.token_id &&
-      !houseNode.extension_tokens?.revoked_at
-  );
-
-  const canOptIn = !isHouseOwner && !enabled && hasReadyHouseNode;
-
-  if (!enabled && !canOptIn) {
-    return {
-      enabled: false,
-      hasReadyHouseNode: false,
-      canOptIn: false,
-      connectedHouseChannels: [],
-    };
-  }
-
-  // Strictly non-secret channel metadata from the house owner's connected sessions.
-  const { data: houseVault } = await admin
-    .from("vault_credentials")
-    .select("channel")
-    .eq("user_id", houseId)
-    .eq("session_status", "connected");
-
-  const connectedHouseChannels = (houseVault ?? [])
-    .map((r) => r.channel as Channel)
-    .filter((ch): ch is Channel => CHANNELS.includes(ch));
-
+export async function houseSellingForUser(_userId: string): Promise<HouseSellingState> {
   return {
-    enabled,
-    hasReadyHouseNode: enabled ? hasReadyHouseNode : false,
-    canOptIn,
-    connectedHouseChannels,
+    enabled: false,
+    hasReadyHouseNode: false,
+    canOptIn: false,
+    connectedHouseChannels: [],
   };
 }

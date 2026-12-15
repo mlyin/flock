@@ -7,7 +7,6 @@ import { CHANNELS, CHANNEL_ACCESS, CHANNEL_LABEL, canFill, stockxSearchUrl, type
 import ChannelIcon from "./ChannelIcon";
 import { usd } from "@/lib/money";
 import { markListedWithUrl, recordSale, saveListingUrl, unmarkListed } from "@/app/actions";
-import { optIntoHouseSelling } from "@/app/identity-actions";
 import { queueFills } from "@/app/node-actions";
 
 export type ChannelRow = {
@@ -79,17 +78,10 @@ export default function ChannelBoard({
       router.refresh();
     });
 
-  const sendBulkToNode = (listingIds: string[], label: string, enableHouseFirst = false) =>
+  const sendBulkToNode = (listingIds: string[], label: string) =>
     startSending(async () => {
       setNote(null);
       setBulkNote(null);
-      if (enableHouseFirst) {
-        const opted = await optIntoHouseSelling();
-        if (!opted.ok) {
-          setBulkNote({ ok: false, text: opted.error });
-          return;
-        }
-      }
       const outcome = await queueFills(listingIds);
       setBulkNote({
         ok: outcome.ok && outcome.queued > 0,
@@ -164,8 +156,6 @@ export default function ChannelBoard({
 
   const connectedSet = new Set(connectedChannels);
   const connectedDrafts = fillableDrafts.filter((r) => connectedSet.has(r.channel));
-  const houseSet = new Set(houseChannels);
-  const houseDrafts = fillableDrafts.filter((r) => houseSet.has(r.channel));
 
   const formatListLabel = (list: Array<{ channel: Channel }>) => {
     const names = list.map((r) => CHANNEL_LABEL[r.channel]);
@@ -173,8 +163,7 @@ export default function ChannelBoard({
     return `${names.length} marketplaces`;
   };
 
-  const showOneClickBar =
-    fillableDrafts.length > 0 && (hasNode || (canOptInHouse && houseDrafts.length > 0));
+  const showOneClickBar = fillableDrafts.length > 0 && hasNode;
 
   return (
     <div className="board">
@@ -195,13 +184,11 @@ export default function ChannelBoard({
             <div className="muted" style={{ fontSize: 13 }}>
               {connectedDrafts.length > 0
                 ? `Ready to post automatically to ${formatListLabel(connectedDrafts)}.`
-                : canOptInHouse && houseDrafts.length > 0
-                  ? `Post right away through Flock's connected house accounts (${formatListLabel(houseDrafts)}) — zero signup.`
-                  : "Send your drafts straight to your cloud browser to list."}
+                : "Send your drafts straight to your cloud browser to list."}
             </div>
           </div>
           <div className="boardrow-act">
-            {hasNode && connectedDrafts.length > 0 ? (
+            {connectedDrafts.length > 0 ? (
               <>
                 <button
                   type="button"
@@ -231,40 +218,6 @@ export default function ChannelBoard({
                     }
                   >
                     List all ({fillableDrafts.length})
-                  </button>
-                )}
-              </>
-            ) : canOptInHouse && houseDrafts.length > 0 ? (
-              <>
-                <button
-                  type="button"
-                  className="button button-sm"
-                  disabled={sending}
-                  onClick={() =>
-                    sendBulkToNode(
-                      houseDrafts.map((d) => d.listingId),
-                      formatListLabel(houseDrafts),
-                      true
-                    )
-                  }
-                >
-                  {sending
-                    ? "Starting Flock House…"
-                    : `List on ${formatListLabel(houseDrafts)} with Flock House →`}
-                </button>
-                {hasNode && (
-                  <button
-                    type="button"
-                    className="button button-sm button-quiet"
-                    disabled={sending}
-                    onClick={() =>
-                      sendBulkToNode(
-                        fillableDrafts.map((d) => d.listingId),
-                        `all ${fillableDrafts.length} marketplaces`
-                      )
-                    }
-                  >
-                    Use my browser ({fillableDrafts.length})
                   </button>
                 )}
               </>

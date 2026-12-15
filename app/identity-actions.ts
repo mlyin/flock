@@ -854,73 +854,13 @@ export type HouseSellingOutcome =
   | ActionErr;
 
 /**
- * Opt the current web-authenticated seller into Managed House Selling.
- *
- * Sets profiles.house_selling + profiles.seller_contact (payout attribution)
- * and marks onboarding complete, but queues NO create_account / sign_in tasks —
- * the shared house node's already-connected marketplace sessions are reused, so
- * the seller skips signup CAPTCHAs/OTPs by routing fills through the house node
- * (claim_fill_jobs in 0049 picks their jobs up).
- *
- * The house account itself can't opt in (it already owns the shared browser),
- * and a seller can still choose "create my own accounts" or "sign in to
- * existing" from the picker instead.
+ * Shared Flock House selling is disabled — every seller uses their own
+ * dedicated cloud browser and marketplace accounts.
  */
 export async function optIntoHouseSelling(): Promise<HouseSellingOutcome> {
-  const { user } = await currentAuthedUser();
-  if (!user) return fail("You're signed out. Sign in and try again.");
-
-  const houseUserId = await resolveHouseUserId();
-  if (!houseUserId) {
-    return fail(
-      "Managed house selling isn't set up on this deployment yet — no shared house browser is configured."
-    );
-  }
-  if (houseUserId === user.id) {
-    return fail("This is the shared house account itself; it already owns the browser.");
-  }
-
-  const admin = supabaseAdmin();
-  const now = new Date().toISOString();
-  const sellerContact = (user.email ?? null) as string | null;
-
-  // 0049 adds these columns. This action ships with that migration in the
-  // image -> migrate -> deploy pipeline, so the columns exist by the time a
-  // seller can reach it.
-  const { error } = await admin
-    .from("profiles")
-    .update({
-      house_selling: true,
-      seller_contact: sellerContact,
-      onboarded_at: now,
-    })
-    .eq("id", user.id);
-
-  if (error) return fail(`Couldn't switch you to house selling: ${error.message}`);
-
-  // Honest readiness: whether the shared house node can take fills right now
-  // (same check auto-onboard uses for its own node).
-  const { data: houseNode } = await admin
-    .from("nodes")
-    .select("id, status, token_id, extension_tokens ( revoked_at )")
-    .eq("user_id", houseUserId)
-    .eq("is_house", true)
-    .in("status", ["ready", "paused"])
-    .maybeSingle();
-  const node = houseNode as unknown as {
-    status: string;
-    token_id: string | null;
-    extension_tokens: { revoked_at: string | null } | null;
-  } | null;
-  const hasReadyHouseNode = Boolean(
-    node && node.status === "ready" && node.token_id && !node.extension_tokens?.revoked_at
+  return fail(
+    "Shared house accounts are disabled — connect or create your own dedicated marketplace accounts in Vault."
   );
-
-  revalidatePath("/");
-  revalidatePath("/identity");
-  revalidatePath("/vault");
-  revalidatePath("/add");
-  return { ok: true, mode: "house", sellerContact, hasReadyHouseNode };
 }
 
 export async function toggleAliasSetting(

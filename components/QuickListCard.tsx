@@ -1,10 +1,10 @@
 "use client";
 
 import { useEffect, useMemo, useState, useTransition } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import ChannelIcon from "./ChannelIcon";
 import { estimateItemMarketPrice, priceFromMarket } from "@/app/actions";
-import { optIntoHouseSelling } from "@/app/identity-actions";
 import { queueFills } from "@/app/node-actions";
 import { CHANNEL_ACCESS, CHANNEL_LABEL, canFill, type Channel } from "@/lib/fees";
 import { usd } from "@/lib/money";
@@ -110,15 +110,8 @@ export default function QuickListCard({
     const connectedSet = new Set(connectedChannels);
     const connected = fillableDrafts.filter((r) => connectedSet.has(r.channel));
     if (connected.length > 0) return connected.map((r) => r.channel);
-
-    if (canOptInHouse && houseChannels.length > 0) {
-      const houseSet = new Set(houseChannels);
-      const house = fillableDrafts.filter((r) => houseSet.has(r.channel));
-      if (house.length > 0) return house.map((r) => r.channel);
-    }
-
     return fillableDrafts.map((r) => r.channel);
-  }, [fillableDrafts, connectedChannels, canOptInHouse, houseChannels]);
+  }, [fillableDrafts, connectedChannels]);
 
   const [picked, setPicked] = useState<Channel[]>(defaultSelected);
 
@@ -137,11 +130,7 @@ export default function QuickListCard({
     (!listPrice || Math.round(listPrice) !== suggestedPrice);
 
   const selectedDrafts = fillableDrafts.filter((r) => picked.includes(r.channel));
-  const useHouseOnClick =
-    canOptInHouse &&
-    connectedChannels.length === 0 &&
-    selectedDrafts.length > 0 &&
-    selectedDrafts.every((d) => houseChannels.includes(d.channel));
+  const needsAccountConnect = connectedChannels.length === 0;
 
   function toggleChannel(ch: Channel) {
     setFeedback(null);
@@ -188,13 +177,6 @@ export default function QuickListCard({
     if (selectedDrafts.length === 0) return;
     setFeedback(null);
     startListing(async () => {
-      if (useHouseOnClick) {
-        const opted = await optIntoHouseSelling();
-        if (!opted.ok) {
-          setFeedback({ ok: false, text: opted.error });
-          return;
-        }
-      }
       const res = await queueFills(selectedDrafts.map((d) => d.listingId));
       if (!res.ok) {
         setFeedback({ ok: false, text: res.error ?? "Couldn't queue listings." });
@@ -213,16 +195,14 @@ export default function QuickListCard({
   }
 
   const ctaLabel = (() => {
-    if (listingBusy) return useHouseOnClick ? "Starting Flock House…" : "Listing now…";
+    if (listingBusy) return "Listing now…";
     if (selectedDrafts.length === 0) return "Pick at least 1 platform";
     if (selectedDrafts.length === fillableDrafts.length && fillableDrafts.length > 2) {
       return `List on all ${selectedDrafts.length} platforms →`;
     }
     const names = selectedDrafts.map((d) => CHANNEL_LABEL[d.channel]);
     const listText = names.length <= 2 ? names.join(" & ") : `${selectedDrafts.length} platforms`;
-    return useHouseOnClick
-      ? `1-click list on ${listText} (Flock House) →`
-      : `List on ${listText} →`;
+    return `List on ${listText} →`;
   })();
 
   return (
@@ -336,9 +316,18 @@ export default function QuickListCard({
           </p>
         ))}
 
+      {!sold && needsAccountConnect && liveRows.length === 0 && inFlightJobs.length === 0 && (
+        <div className="ql-cta-row">
+          <Link href="/vault?wizard=1" className="button ql-cta-btn">
+            Connect your accounts once to 1-click list →
+          </Link>
+        </div>
+      )}
+
       {!sold &&
+        !needsAccountConnect &&
         fillableDrafts.length > 0 &&
-        (hasNode || canOptInHouse) &&
+        hasNode &&
         (selectedDrafts.length > 0 || inFlightJobs.length === 0) && (
         <div className="ql-cta-row">
           <button
