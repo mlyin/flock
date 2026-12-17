@@ -893,17 +893,21 @@ async function queueDelistTasksForItems(
     const itemTitle = Array.isArray(row.items)
       ? row.items[0]?.title ?? null
       : row.items?.title ?? null;
+    // Leave item_id and listing_id null here because node_tasks has ON DELETE CASCADE
+    // on both FKs and the caller deletes the item right after queuing this delist task.
     const { error } = await admin.from("node_tasks").insert({
       user_id: userId,
       kind: "delist",
       channel: row.channel,
-      item_id: row.item_id,
-      listing_id: row.id,
+      item_id: null,
+      listing_id: null,
       payload: {
         url: row.url ?? null,
         externalId: row.external_id ?? null,
         title: row.title ?? itemTitle ?? null,
         price: row.price !== null ? Number(row.price) : null,
+        removedItemId: row.item_id,
+        removedListingId: row.id,
         reason: "seller_removed_item",
         allowAutoDelist: true,
       },

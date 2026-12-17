@@ -106,21 +106,33 @@ export type ItemFilter = {
 const round = (n: number) => Math.round(n * 100) / 100;
 const sum = (ns: number[]) => ns.reduce((a, b) => a + b, 0);
 
-export function daysListedFor(item: ItemFull, nowMs = Date.now()): number | null {
-  const posted = item.listings.map((l) => l.posted_at).filter(Boolean) as string[];
-  if (!posted.length) return null;
-  return Math.max(0, Math.floor((nowMs - Math.min(...posted.map((p) => Date.parse(p)))) / 86_400_000));
+/** Earliest valid listing timestamp across all marketplaces for an item. */
+export function earliestPostedMs(item: ItemFull): number | null {
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const l of item.listings) {
+    if (!l.posted_at) continue;
+    const ms = Date.parse(l.posted_at);
+    if (Number.isFinite(ms) && ms < earliest) earliest = ms;
+  }
+  return Number.isFinite(earliest) ? earliest : null;
 }
 
-/** Live for an unsold item, days-to-sell for a sold one. */
+export function daysListedFor(item: ItemFull, nowMs = Date.now()): number | null {
+  const firstMs = earliestPostedMs(item);
+  if (firstMs === null) return null;
+  return Math.max(0, Math.floor((nowMs - firstMs) / 86_400_000));
+}
+
+/** Live age from the first listing across all platforms, or days-to-sell for a sold item. */
 export function shelfAge(
   item: ItemFull,
   nowMs = Date.now()
 ): { days: number; kind: "listed" | "to-sell" } | null {
   if (item.sale) {
-    const sold = item.listings.find((l) => l.status === "sold");
-    if (!sold?.posted_at) return null;
-    const days = Math.round((Date.parse(item.sale.sold_at) - Date.parse(sold.posted_at)) / 86_400_000);
+    const firstMs = earliestPostedMs(item);
+    const soldMs = Date.parse(item.sale.sold_at);
+    if (firstMs === null || !Number.isFinite(soldMs)) return null;
+    const days = Math.round((soldMs - firstMs) / 86_400_000);
     return { days: Math.max(0, days), kind: "to-sell" };
   }
   const listed = daysListedFor(item, nowMs);

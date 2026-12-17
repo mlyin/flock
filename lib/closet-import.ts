@@ -349,6 +349,191 @@ export function deriveExternalIdFromUrl(url: string | null | undefined, channel?
   }
 }
 
+const MONTH_NAME_TO_INDEX: Record<string, number> = {
+  jan: 0,
+  january: 0,
+  feb: 1,
+  february: 1,
+  mar: 2,
+  march: 2,
+  apr: 3,
+  april: 3,
+  may: 4,
+  jun: 5,
+  june: 5,
+  jul: 6,
+  july: 6,
+  aug: 7,
+  august: 7,
+  sep: 8,
+  sept: 8,
+  september: 8,
+  oct: 9,
+  october: 9,
+  nov: 10,
+  november: 10,
+  dec: 11,
+  december: 11,
+};
+
+const MIN_LISTING_MS = Date.UTC(2010, 0, 1);
+
+function clampListingDateMs(ms: number, nowMs: number): string | null {
+  if (!Number.isFinite(ms)) return null;
+  if (ms < MIN_LISTING_MS) return null;
+  // Reject wildly future dates, but clamp minor timezone skew (up to 36h ahead) to now.
+  if (ms > nowMs + 36 * 3_600_000) return null;
+  return new Date(Math.min(ms, nowMs)).toISOString();
+}
+
+function resolveMonthDayMs(monthIdx: number, day: number, nowMs: number): number | null {
+  if (monthIdx < 0 || monthIdx > 11 || day < 1 || day > 31) return null;
+  const nowDate = new Date(nowMs);
+  let year = nowDate.getUTCFullYear();
+  let candidate = Date.UTC(year, monthIdx, day, 12, 0, 0);
+  // Check month/day didn't overflow (e.g. Feb 31).
+  const check = new Date(candidate);
+  if (check.getUTCMonth() !== monthIdx || check.getUTCDate() !== day) return null;
+  // If that calendar date is more than 1 day ahead of now, it belongs to the previous year.
+  if (candidate > nowMs + 86_400_000) {
+    year -= 1;
+    candidate = Date.UTC(year, monthIdx, day, 12, 0, 0);
+  }
+  return candidate;
+}
+
+/**
+ * Parse a marketplace listing creation/start timestamp into ISO-8601.
+ * Handles ISO timestamps, epoch seconds/ms, calendar dates (`"Nov 12, 2026"`, `"10/10"`,
+ * `"Listed on 10/10"`), and relative phrases (`"3 days ago"`, `"2 weeks ago"`, `"Uploaded 1 month ago"`).
+ */
+export function parseListingPostedAt(raw: unknown, nowMs = Date.now()): string | null {
+  if (raw === null || raw === undefined) return null;
+
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    const ms = raw > 1e11 ? raw : raw > 1e8 ? raw * 1000 : Number.NaN;
+    return clampListingDateMs(ms, nowMs);
+  }
+
+  if (typeof raw !== "string") return null;
+  let s = raw.replace(/\s+/g, " ").trim();
+  if (!s) return null;
+
+  // Strip common marketplace labels ("Listed on 10/10", "Uploaded 3 days ago", "Start date: Nov 12, 2026").
+  s = s
+    .replace(
+      /^(?:listed(?:\s+on)?|uploaded(?:\s+on)?|posted(?:\s+on)?|started(?:\s+on)?|start\s+date|created(?:\s+on)?|added(?:\s+on)?)\s*:?\s*/i,
+      ""
+    )
+    .trim();
+  if (!s) return null;
+
+  // Pure numeric epoch string.
+  if (/^\d{9,13}$/.test(s)) {
+    const n = Number(s);
+    return parseListingPostedAt(n, nowMs);
+  }
+
+  const lower = s.toLowerCase();
+  if (/^(?:just\s+now|today|moments?\s+ago)$/.test(lower)) {
+    return new Date(nowMs).toISOString();
+  }
+  if (/^yesterday$/.test(lower)) {
+    return new Date(nowMs - 86_400_000).toISOString();
+  }
+  if (/^over\s+a\s+year\s+ago$/.test(lower)) {
+    return new Date(nowMs - 365 * 86_400_000).toISOString();
+  }
+
+  // Relative phrases: "3 days ago", "a week ago", "2mo ago", "5h ago", "1 month ago".
+  const rel = lower.match(
+    /^(?:about\s+|almost\s+|over\s+)?(\d+|a|an)\s*(min(?:ute)?s?|h(?:ou)?rs?|h|days?|d|weeks?|wks?|w|months?|mos?|mo|years?|yrs?|y)\s+ago$/
+  );
+  if (rel) {
+    const qty = rel[1] === "a" || rel[1] === "an" ? 1 : Number(rel[1]);
+    if (!Number.isFinite(qty) || qty < 0) return null;
+    const unit = rel[2];
+    let unitMs = 0;
+    if (unit.startsWith("min")) unitMs = 60_000;
+    else if (unit === "h" || unit.startsWith("h")) unitMs = 3_600_000;
+    else if (unit === "d" || unit.startsWith("day")) unitMs = 86_400_000;
+    else if (unit === "w" || unit.startsWith("w")) unitMs = 7 * 86_400_000;
+    else if (unit.startsWith("mo")) unitMs = 30 * 86_400_000;
+    else if (unit === "y" || unit.startsWith("y")) unitMs = 365 * 86_400_000;
+    if (unitMs > 0) {
+      return clampListingDateMs(nowMs - qty * unitMs, nowMs);
+    }
+  }
+
+  // ISO date-only `YYYY-MM-DD` -> normalize to 12:00 UTC so timezone offsets don't shift the day.
+  const isoDateOnly = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (isoDateOnly) {
+    const ms = Date.UTC(Number(isoDateOnly[1]), Number(isoDateOnly[2]) - 1, Number(isoDateOnly[3]), 12, 0, 0);
+    return clampListingDateMs(ms, nowMs);
+  }
+
+  // Numeric M/D or M/D/YY(YY) (e.g. Facebook "10/10" or eBay "11/12/26" / "11/12/2026").
+  const slashDate = s.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?(?:\b|$)/);
+  if (slashDate) {
+    const monthIdx = Number(slashDate[1]) - 1;
+    const day = Number(slashDate[2]);
+    if (slashDate[3]) {
+      const rawYear = Number(slashDate[3]);
+      const year = rawYear < 100 ? 2000 + rawYear : rawYear;
+      const ms = Date.UTC(year, monthIdx, day, 12, 0, 0);
+      const check = new Date(ms);
+      if (check.getUTCMonth() === monthIdx && check.getUTCDate() === day) {
+        return clampListingDateMs(ms, nowMs);
+      }
+      return null;
+    }
+    const ms = resolveMonthDayMs(monthIdx, day, nowMs);
+    return ms === null ? null : clampListingDateMs(ms, nowMs);
+  }
+
+  // Named month without year: "Nov 12", "Oct 10", "12 Nov".
+  const monthDay = s.match(/^([a-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?$/i);
+  if (monthDay) {
+    const mIdx = MONTH_NAME_TO_INDEX[monthDay[1].toLowerCase()];
+    if (mIdx !== undefined) {
+      const ms = resolveMonthDayMs(mIdx, Number(monthDay[2]), nowMs);
+      return ms === null ? null : clampListingDateMs(ms, nowMs);
+    }
+  }
+  const dayMonth = s.match(/^(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3,9})\.?$/i);
+  if (dayMonth) {
+    const mIdx = MONTH_NAME_TO_INDEX[dayMonth[2].toLowerCase()];
+    if (mIdx !== undefined) {
+      const ms = resolveMonthDayMs(mIdx, Number(dayMonth[1]), nowMs);
+      return ms === null ? null : clampListingDateMs(ms, nowMs);
+    }
+  }
+
+  // Named month with year (optionally with trailing time/tz, e.g. eBay "Nov 12, 2026 09:41:00 PST").
+  const monthDayYear = s.match(/^([a-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b/i);
+  if (monthDayYear) {
+    const mIdx = MONTH_NAME_TO_INDEX[monthDayYear[1].toLowerCase()];
+    if (mIdx !== undefined) {
+      const parsedFull = Date.parse(s);
+      if (Number.isFinite(parsedFull)) {
+        return clampListingDateMs(parsedFull, nowMs);
+      }
+      const ms = Date.UTC(Number(monthDayYear[3]), mIdx, Number(monthDayYear[2]), 12, 0, 0);
+      return clampListingDateMs(ms, nowMs);
+    }
+  }
+
+  // General ISO-8601 / RFC-2822 fallback (requires a 4-digit year so Date.parse doesn't guess year 2001).
+  if (/\b20\d{2}\b/.test(s)) {
+    const parsed = Date.parse(s);
+    if (Number.isFinite(parsed)) {
+      return clampListingDateMs(parsed, nowMs);
+    }
+  }
+
+  return null;
+}
+
 export type RawScrapedListing = {
   external_id?: unknown;
   url?: unknown;
@@ -356,6 +541,10 @@ export type RawScrapedListing = {
   price?: unknown;
   photo_url?: unknown;
   status?: unknown;
+  posted_at?: unknown;
+  listed_at?: unknown;
+  start_date?: unknown;
+  created_at?: unknown;
   raw?: unknown;
 };
 
@@ -366,6 +555,7 @@ export type NormalizedImportedListing = {
   price: number | null;
   photo_url: string | null;
   status: "active" | "sold" | "ended";
+  posted_at: string | null;
   raw: Record<string, unknown> | null;
 };
 
@@ -375,6 +565,7 @@ export type NormalizedImportedListing = {
  * - Parses comma-formatted prices (`"$1,250.00"` -> `1250`) cleanly.
  * - Derives deterministic fallback `external_id` from URL slug (or slugified title
  *   when visual scraping couldn't read a link).
+ * - Parses original listing dates (`posted_at`) when provided.
  * - Normalizes status to `active` | `sold` | `ended`.
  * - Drops empty/invalid rows.
  * - Deduplicates by `external_id` (merging missing fields onto the first row so
@@ -382,7 +573,8 @@ export type NormalizedImportedListing = {
  */
 export function normalizeImportedListings(
   rawListings: unknown,
-  channel: Channel
+  channel: Channel,
+  nowMs = Date.now()
 ): NormalizedImportedListing[] {
   if (!Array.isArray(rawListings)) return [];
 
@@ -397,6 +589,10 @@ export function normalizeImportedListings(
     const photoUrl = sanitizeHttpUrl(raw.photo_url);
     const price = parseMarketplacePrice(raw.price);
     const status = normalizeListingStatus(raw.status);
+    const postedAt = parseListingPostedAt(
+      raw.posted_at ?? raw.listed_at ?? raw.start_date ?? raw.created_at,
+      nowMs
+    );
 
     let externalId: string | null = null;
     if (typeof raw.external_id === "string" && raw.external_id.trim()) {
@@ -430,6 +626,12 @@ export function normalizeImportedListings(
       if (existing.price === null && price !== null) existing.price = price;
       if (!existing.photo_url && photoUrl) existing.photo_url = photoUrl;
       if (existing.status === "active" && status !== "active") existing.status = status;
+      if (
+        postedAt &&
+        (!existing.posted_at || Date.parse(postedAt) < Date.parse(existing.posted_at))
+      ) {
+        existing.posted_at = postedAt;
+      }
       continue;
     }
 
@@ -440,6 +642,7 @@ export function normalizeImportedListings(
       price,
       photo_url: photoUrl,
       status,
+      posted_at: postedAt,
       raw: rawRecord,
     });
   }

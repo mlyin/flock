@@ -1676,14 +1676,14 @@ async function handleNodeTask(context, task) {
       const handle = typeof task.payload?.handle === "string" ? task.payload.handle.trim() : "";
       const channelImportHint =
         task.channel === "facebook"
-          ? "On Facebook Marketplace (facebook.com/marketplace/you/selling), read every active/available listing under Your Listings (scroll down to load all). Skip Drafts and Deleted listings; include active listings with their exact title, numeric price, status='active', and listing URL if visible."
+          ? "On Facebook Marketplace (facebook.com/marketplace/you/selling), read every active/available listing under Your Listings (scroll down to load all). Skip Drafts and Deleted listings; include active listings with their exact title, numeric price, status='active', posted_at (the 'Listed on MM/DD' or 'Listed X ago' date shown under the item), and listing URL if visible."
           : task.channel === "ebay"
-            ? "On eBay Seller Hub Active Listings (ebay.com/sh/lst/active), read every active listing row — capture the exact listing title, Buy It Now price, item ID (12-digit eBay item number -> external_id and url https://www.ebay.com/itm/<itemId>), and status='active'."
+            ? "On eBay Seller Hub Active Listings (ebay.com/sh/lst/active), read every active listing row — capture the exact listing title, Buy It Now price, item ID (12-digit eBay item number -> external_id and url https://www.ebay.com/itm/<itemId>), posted_at (the listing Start date if shown, e.g. 'Nov 12, 2026'), and status='active'."
             : task.channel === "vinted"
-              ? "On Vinted (vinted.com), click your profile avatar in the top-right corner and select 'Profile' (your Wardrobe) to see all your active listings. Scroll down to read every active item's exact title, price, and URL if visible."
+              ? "On Vinted (vinted.com), click your profile avatar in the top-right corner and select 'Profile' (your Wardrobe) to see all your active listings. Scroll down to read every active item's exact title, price, posted_at if visible, and URL if visible."
               : task.channel === "poshmark"
-                ? "On Poshmark, click your profile avatar in the top-right corner and select 'My Closet' to view your active unsold listings. Scroll down to read every active listing's exact title and price."
-                : `Read every active listing shown on your ${task.channel} selling/closet page, capturing the exact title, price, listing URL/external_id if visible, photo_url if visible, and status='active'.`;
+                ? "On Poshmark, click your profile avatar in the top-right corner and select 'My Closet' to view your active unsold listings. Scroll down to read every active listing's exact title, price, and posted_at if visible."
+                : `Read every active listing shown on your ${task.channel} selling/closet page, capturing the exact title, price, listing URL/external_id if visible, photo_url if visible, posted_at (original listing date or relative age like '3 days ago' if visible), and status='active'.`;
 
       const prompt = [
         `Read the seller's active listings on ${task.channel} from this shop/selling page (${startUrl}).`,
@@ -1694,8 +1694,8 @@ async function handleNodeTask(context, task) {
         "Scroll down up to 6 times if needed to collect all active listings (up to 50 listings).",
         "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then navigate to the active listings page and read them.",
         "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA, SMS/email 2FA, or missing Vault login blocks you, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
-        'Finish by replying strictly with: DONE: {"listings":[{"external_id":"optional-id","url":"https://...","title":"Exact listing title","price":45,"photo_url":"https://...","status":"active"}]}',
-        'Set any unknown field (such as url, external_id, or photo_url if not visibly displayed) to null — NEVER invent URLs, titles, or prices. If the shop has no active listings, reply strictly with: DONE: {"listings":[]}',
+        'Finish by replying strictly with: DONE: {"listings":[{"external_id":"optional-id","url":"https://...","title":"Exact listing title","price":45,"photo_url":"https://...","posted_at":"2026-10-10 or Listed on 10/10 or null","status":"active"}]}',
+        'Set any unknown field (such as url, external_id, photo_url, or posted_at if not visibly displayed) to null — NEVER invent URLs, dates, titles, or prices. If the shop has no active listings, reply strictly with: DONE: {"listings":[]}',
       ]
         .filter(Boolean)
         .join("\n");
@@ -1712,32 +1712,47 @@ async function handleNodeTask(context, task) {
         const parsed = parseJsonPayload(signal.summary || rawText, { listings: [] });
         const listings = Array.isArray(parsed.listings) ? parsed.listings : [];
 
-        // Best-effort real-Chrome cover-photo capture for listings with a URL
+        // Best-effort real-Chrome cover-photo + original posted_at capture for listings with a URL
         // (uses real Chrome TLS + cookies + US residential IP via passive network
         // response listening — zero DOM scripts, and never blocked by datacenter 403s).
         for (const item of listings.slice(0, 10)) {
-          if (!item || typeof item !== "object" || item.photo_data_url) continue;
+          if (!item || typeof item !== "object") continue;
+          if (item.photo_data_url && item.posted_at) continue;
           if (typeof item.url !== "string" || !/^https?:\/\//i.test(item.url)) continue;
           try {
             let bestBuf = null;
             let bestCt = "image/jpeg";
             let bestUrl = null;
             let ogUrl = null;
+            let capturedPostedAt = null;
             const onRes = async (res) => {
               try {
                 if (res.status() !== 200) return;
                 const u = res.url();
                 const ct = (res.headers()["content-type"] || "").split(";")[0].trim().toLowerCase();
-                if (!ogUrl && ct.includes("html") && u.includes(new URL(item.url).hostname)) {
-                  const html = (await res.text().catch(() => "")).slice(0, 350_000);
-                  const og =
-                    html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
-                    html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
-                  if (og?.[1] && /^https?:\/\//i.test(og[1])) {
-                    ogUrl = og[1].replace(/&amp;/g, "&");
+                if ((ct.includes("html") || ct.includes("json")) && u.includes(new URL(item.url).hostname)) {
+                  const body = (await res.text().catch(() => "")).slice(0, 350_000);
+                  if (!ogUrl && ct.includes("html")) {
+                    const og =
+                      body.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
+                      body.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
+                    if (og?.[1] && /^https?:\/\//i.test(og[1])) {
+                      ogUrl = og[1].replace(/&amp;/g, "&");
+                    }
+                  }
+                  if (!capturedPostedAt && !item.posted_at) {
+                    const isVinted = /(^|\.)vinted\./i.test(new URL(item.url).hostname);
+                    const dm = isVinted
+                      ? body.match(/\bUploaded\s+(\d+\s+(?:hours?|days?|weeks?|months?)\s+ago)\b/i)
+                      : body.match(/"(?:dateCreated|startTime|listingStartDate|pubDate|pub_date)"\s*:\s*"([^"]{8,40})"/i) ||
+                        (task.channel === "depop"
+                          ? body.match(/"created_at"\s*:\s*"(20\d{2}-\d{2}-\d{2}T[^"]{5,30})"/i)
+                          : null);
+                    if (dm?.[1]) capturedPostedAt = dm[1];
                   }
                 }
                 if (
+                  !item.photo_data_url &&
                   ct.startsWith("image/") &&
                   /(?:ebayimg\.com\/images\/g\/|vinted\.net\/t\/|depop\.com|fbcdn\.net|cloudfront\.net|mercdn\.net|grailed\.com)/i.test(
                     u
@@ -1761,6 +1776,7 @@ async function handleNodeTask(context, task) {
             await page.waitForTimeout(2_000);
             page.off("response", onRes);
             if (ogUrl && !item.photo_url) item.photo_url = ogUrl;
+            if (capturedPostedAt && !item.posted_at) item.posted_at = capturedPostedAt;
             if (bestBuf) {
               if (!item.photo_url && bestUrl) item.photo_url = bestUrl;
               item.photo_data_url = `data:${bestCt};base64,${bestBuf.toString("base64")}`;

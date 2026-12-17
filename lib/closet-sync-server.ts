@@ -435,7 +435,7 @@ export async function reconcileAndAdoptImportedListings(input: {
         .eq("user_id", userId),
       admin
         .from("listings")
-        .select("id, item_id, channel, external_id, url, title, status, price")
+        .select("id, item_id, channel, external_id, url, title, status, price, posted_at")
         .eq("user_id", userId),
       admin.from("photos").select("item_id").eq("user_id", userId),
       admin
@@ -461,7 +461,13 @@ export async function reconcileAndAdoptImportedListings(input: {
   const sameChannelByUrl = new Map<string, string>();
   const listingByItemAndChannel = new Map<
     string,
-    { id: string; url: string | null; status: string; external_id: string | null }
+    {
+      id: string;
+      url: string | null;
+      status: string;
+      external_id: string | null;
+      posted_at: string | null;
+    }
   >();
   const titlesByItemId = new Map<string, string[]>();
 
@@ -473,12 +479,14 @@ export async function reconcileAndAdoptImportedListings(input: {
     url: string | null;
     title: string | null;
     status: string;
+    posted_at: string | null;
   }>) {
     listingByItemAndChannel.set(`${l.item_id}:${l.channel}`, {
       id: l.id,
       url: l.url,
       status: l.status,
       external_id: l.external_id,
+      posted_at: l.posted_at ?? null,
     });
     if (l.title) {
       const arr = titlesByItemId.get(l.item_id) ?? [];
@@ -539,7 +547,12 @@ export async function reconcileAndAdoptImportedListings(input: {
     return { photoUrls, photoDataUrls };
   };
 
+  const postedAtByExternalId = new Map<string, string | null>(
+    normalized.map((l) => [l.external_id, l.posted_at ?? null])
+  );
+
   for (const row of rows) {
+    const importedPostedAt = postedAtByExternalId.get(row.external_id) ?? null;
     let matchedItemId: string | null =
       sameChannelByExternalId.get(row.external_id) ??
       (row.url ? sameChannelByUrl.get(row.url) ?? null : null);
@@ -578,6 +591,14 @@ export async function reconcileAndAdoptImportedListings(input: {
         }
         if (row.status === "active" && existingListing.status === "draft") patch.status = "live";
         if (row.status === "ended" && existingListing.status === "live") patch.status = "ended";
+        if (importedPostedAt) {
+          const existingMs = existingListing.posted_at ? Date.parse(existingListing.posted_at) : Number.NaN;
+          const importedMs = Date.parse(importedPostedAt);
+          if (Number.isFinite(importedMs) && (!Number.isFinite(existingMs) || importedMs < existingMs)) {
+            patch.posted_at = importedPostedAt;
+            existingListing.posted_at = importedPostedAt;
+          }
+        }
 
         await admin
           .from("listings")
@@ -599,6 +620,7 @@ export async function reconcileAndAdoptImportedListings(input: {
         const itemSold = itemStatusById.get(matchedItemId) === "sold";
         const listingStatus =
           row.status === "sold" || itemSold ? "sold" : "live";
+        const listingPostedAt = importedPostedAt ?? now;
 
         const { data: createdListing } = await admin
           .from("listings")
@@ -614,7 +636,7 @@ export async function reconcileAndAdoptImportedListings(input: {
               market_price: row.price ?? null,
               market_price_at: row.price ? now : null,
               status: listingStatus,
-              posted_at: now,
+              posted_at: listingPostedAt,
               posted_via: "imported",
               last_synced_at: now,
             },
@@ -629,6 +651,7 @@ export async function reconcileAndAdoptImportedListings(input: {
             url: row.url,
             status: listingStatus,
             external_id: row.external_id,
+            posted_at: listingPostedAt,
           });
         }
         if (listingStatus === "live" && !itemSold) {
@@ -707,6 +730,7 @@ export async function reconcileAndAdoptImportedListings(input: {
     if (itemErr || !newItem?.id) continue;
 
     const newItemId = newItem.id as string;
+    const adoptedPostedAt = importedPostedAt ?? now;
     const { data: newListing } = await admin
       .from("listings")
       .upsert(
@@ -721,7 +745,7 @@ export async function reconcileAndAdoptImportedListings(input: {
           market_price: row.price ?? null,
           market_price_at: row.price ? now : null,
           status: isSold ? "sold" : "live",
-          posted_at: now,
+          posted_at: adoptedPostedAt,
           posted_via: "imported",
           last_synced_at: now,
         },
@@ -747,6 +771,7 @@ export async function reconcileAndAdoptImportedListings(input: {
         url: row.url,
         status: isSold ? "sold" : "live",
         external_id: row.external_id,
+        posted_at: adoptedPostedAt,
       });
     }
     candidates.push({

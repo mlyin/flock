@@ -11,6 +11,7 @@ import {
   normalizeImportedListings,
   normalizeListingStatus,
   normalizeSyncedMessages,
+  parseListingPostedAt,
   parseMarketplacePrice,
 } from "./closet-import";
 
@@ -471,5 +472,54 @@ describe("findCrossPlatformMatch", () => {
       ]
     );
     expect(match.itemId).toBe("item-shorts");
+  });
+});
+
+describe("parseListingPostedAt", () => {
+  const NOW = Date.parse("2026-12-17T22:00:00.000Z");
+
+  it("parses ISO timestamps, Facebook 'Listed on M/D', eBay calendar dates, and Vinted relative phrases", () => {
+    expect(parseListingPostedAt("2026-08-19T00:37:07.028218Z", NOW)).toBe(
+      "2026-08-19T00:37:07.028Z"
+    );
+    expect(parseListingPostedAt("Listed on 10/10", NOW)).toBe("2026-10-10T12:00:00.000Z");
+    expect(parseListingPostedAt("9/11", NOW)).toBe("2026-09-11T12:00:00.000Z");
+    // A month/day later than Dec 17 rolls back to the previous year.
+    expect(parseListingPostedAt("Listed on 12/25", NOW)).toBe("2025-12-25T12:00:00.000Z");
+    expect(parseListingPostedAt("Start date: Nov 12, 2026", NOW)).toMatch(/^2026-11-12T/);
+    expect(parseListingPostedAt("Uploaded 8 weeks ago", NOW)).toBe(
+      new Date(NOW - 56 * 86_400_000).toISOString()
+    );
+    expect(parseListingPostedAt("3 days ago", NOW)).toBe(
+      new Date(NOW - 3 * 86_400_000).toISOString()
+    );
+    expect(parseListingPostedAt("yesterday", NOW)).toBe(
+      new Date(NOW - 86_400_000).toISOString()
+    );
+    expect(parseListingPostedAt("not a date", NOW)).toBeNull();
+    expect(parseListingPostedAt("2035-01-01", NOW)).toBeNull();
+  });
+
+  it("keeps the earliest posted_at when deduplicating imported listings", () => {
+    const out = normalizeImportedListings(
+      [
+        {
+          external_id: "coat-1",
+          title: "Cole Haan Coat",
+          price: 90,
+          posted_at: "2026-12-15T04:43:18Z",
+        },
+        {
+          external_id: "coat-1",
+          title: "Cole Haan Coat",
+          price: 90,
+          posted_at: "Uploaded 8 weeks ago",
+        },
+      ],
+      "vinted",
+      NOW
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0].posted_at).toBe(new Date(NOW - 56 * 86_400_000).toISOString());
   });
 });

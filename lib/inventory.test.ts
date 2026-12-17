@@ -220,4 +220,108 @@ describe("inventory filtering, search, sorting, and analytics", () => {
     expect(summary.potentialLiveNet).toBeGreaterThan(100);
     expect(summary.aging).toEqual(buckets);
   });
+
+  it("computes Age from the earliest listing across all platforms for both live and sold items", () => {
+    const crossListed = makeItem({
+      id: "i-cross",
+      sku: "FLK-020",
+      status: "listed",
+      listings: [
+        {
+          id: "l-depop",
+          item_id: "i-cross",
+          channel: "depop",
+          url: null,
+          title: "Coat",
+          description: null,
+          price: 90,
+          shipping_price: 0,
+          status: "live",
+          posted_at: daysAgo(2),
+          draft: null,
+          drafted_by: null,
+        },
+        {
+          id: "l-vinted",
+          item_id: "i-cross",
+          channel: "vinted",
+          url: null,
+          title: "Coat",
+          description: null,
+          price: 90,
+          shipping_price: 0,
+          status: "live",
+          posted_at: daysAgo(56),
+          draft: null,
+          drafted_by: null,
+        },
+        {
+          id: "l-bad",
+          item_id: "i-cross",
+          channel: "ebay",
+          url: null,
+          title: "Coat",
+          description: null,
+          price: 90,
+          shipping_price: 0,
+          status: "live",
+          posted_at: "not-a-date",
+          draft: null,
+          drafted_by: null,
+        },
+      ],
+    });
+    expect(shelfAge(crossListed, NOW)).toEqual({ days: 56, kind: "listed" });
+
+    const crossSold = makeItem({
+      id: "i-cross-sold",
+      sku: "FLK-021",
+      status: "sold",
+      listings: [
+        {
+          id: "l-orig",
+          item_id: "i-cross-sold",
+          channel: "vinted",
+          url: null,
+          title: "Jacket",
+          description: null,
+          price: 150,
+          shipping_price: 0,
+          status: "ended",
+          posted_at: daysAgo(40),
+          draft: null,
+          drafted_by: null,
+        },
+        {
+          id: "l-sold-ebay",
+          item_id: "i-cross-sold",
+          channel: "ebay",
+          url: null,
+          title: "Jacket",
+          description: null,
+          price: 150,
+          shipping_price: 0,
+          status: "sold",
+          posted_at: daysAgo(3),
+          draft: null,
+          drafted_by: null,
+        },
+      ],
+      sale: {
+        id: "s-2",
+        listing_id: "l-sold-ebay",
+        sold_price: 150,
+        shipping_collected: 0,
+        shipping_cost: 0,
+        sold_at: daysAgo(1),
+        channel: "ebay",
+        fees: [],
+        feeTotal: 0,
+        net: 150,
+        profit: 130,
+      },
+    });
+    // Sold 1 day ago after first listing on Vinted 40 days ago -> 39 days to sell (not 2).
+    expect(shelfAge(crossSold, NOW)).toEqual({ days: 39, kind: "to-sell" });
+  });
 });
