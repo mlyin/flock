@@ -23,6 +23,7 @@ import {
   type GarmentChannelRecommendation,
 } from "@/lib/channel-recommend";
 import { houseSellingForUser } from "@/lib/house";
+import { attachReferencePhotosForItem, type AttachReferencePhotosOutcome } from "@/lib/reference-photos-server";
 
 export type AnalyzePhotosOutcome =
   | {
@@ -2332,7 +2333,7 @@ export type CategorizeAndListOutcome =
  */
 export async function categorizeAndListItems(
   itemIds: string[],
-  opts?: { channels?: Channel[] }
+  opts?: { channels?: Channel[]; includeReferencePhotos?: boolean }
 ): Promise<CategorizeAndListOutcome> {
   const uniqueIds = Array.from(new Set(itemIds.filter(Boolean)));
   if (uniqueIds.length === 0) return { ok: false, error: "Nothing selected." };
@@ -2361,6 +2362,9 @@ export async function categorizeAndListItems(
     if (res.ok) {
       categorized++;
       readyIds.push(id);
+      if (opts?.includeReferencePhotos) {
+        await attachReferencePhotosForItem({ userId: user.id, itemId: id, count: 3 }).catch(() => {});
+      }
       if (res.recommendation.tier === "general_goods") {
         generalIds.push(id);
       } else {
@@ -2450,6 +2454,71 @@ export async function categorizeAndListItems(
     askPrice: firstAsk,
     recommendation: firstRec,
   };
+}
+
+/**
+ * Find official brand/retailer product reference photos via Gemini Google
+ * Search grounding and attach them AFTER the seller's real cover photo.
+ */
+export async function addItemReferencePhotos(
+  itemId: string,
+  opts?: { count?: number; sourceUrl?: string }
+): Promise<AttachReferencePhotosOutcome> {
+  const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "You're signed out." };
+
+  const { data: owned } = await supabase
+    .from("items")
+    .select("id")
+    .eq("id", itemId)
+    .maybeSingle();
+  if (!owned) return { ok: false, error: "Couldn't find that item." };
+
+  const outcome = await attachReferencePhotosForItem({
+    userId: user.id,
+    itemId,
+    count: opts?.count ?? 3,
+    sourceUrl: opts?.sourceUrl?.trim() || null,
+  });
+
+  if (outcome.ok) {
+    revalidatePath(`/items/${itemId}`);
+    revalidatePath("/");
+  }
+  return outcome;
+}
+
+/** Remove an individual photo (e.g. a website reference shot) from an item. */
+export async function removeItemPhoto(
+  photoId: string
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "You're signed out." };
+
+  const { data: photo, error: readErr } = await supabase
+    .from("photos")
+    .select("id, item_id, storage_path")
+    .eq("id", photoId)
+    .maybeSingle();
+
+  if (readErr || !photo) return { ok: false, error: "Couldn't find that photo." };
+
+  const { error: delErr } = await supabase.from("photos").delete().eq("id", photoId);
+  if (delErr) return { ok: false, error: delErr.message };
+
+  if (photo.storage_path) {
+    await supabase.storage.from(BUCKET).remove([photo.storage_path as string]).catch(() => {});
+  }
+
+  if (photo.item_id) revalidatePath(`/items/${photo.item_id}`);
+  revalidatePath("/");
+  return { ok: true };
 }
 
 /**

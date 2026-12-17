@@ -66,6 +66,7 @@ import {
   type InboundTwilioSms,
 } from "./twilio";
 import { normalizeImageUpload } from "./heic";
+import { attachReferencePhotosForItem } from "./reference-photos-server";
 import { flockContactCardUrl, sendSendblueMessage, sendblueConfigured } from "./sendblue";
 
 /**
@@ -3036,6 +3037,30 @@ async function runAgentTurn(
           floorPrice: floor,
           queuedMarketplaces: formatMarketplaceNames(queued.length ? queued : channels),
           browserOnline: hasNode,
+        };
+      },
+
+      addReferencePhotos: async (opts) => {
+        if (!activeSession?.item_id) {
+          return {
+            ok: false,
+            error: "No active item draft yet — send a photo of the item first.",
+          };
+        }
+        const res = await attachReferencePhotosForItem({
+          userId: contact.user_id,
+          itemId: activeSession.item_id,
+          count: opts.count ?? 3,
+          queryOverride: opts.query ?? null,
+          sourceUrl: opts.sourceUrl ?? null,
+        });
+        if (!res.ok) return { ok: false, error: res.error };
+        return {
+          ok: true,
+          added: res.added,
+          totalPhotos: res.totalPhotos,
+          source: res.sourceName || res.sourceDomain || "the product website",
+          note: "Kept your real item photo as Cover #1 and appended the official website reference photos right after it.",
         };
       },
 

@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  addItemReferencePhotos,
   analyzePhotos,
   categorizeAndListItems,
   cleanPhotoBackgrounds,
@@ -102,6 +103,7 @@ export default function Uploader({
   const [uploadStage, setUploadStage] = useState<string | null>(null);
   const [errors, setErrors] = useState<string[]>([]);
   const [studio, setStudio] = useState(false);
+  const [includeRefPhotos, setIncludeRefPhotos] = useState(false);
 
   const [localShots, setLocalShots] = useState<LocalShot[]>([]);
   const [removedIds, setRemovedIds] = useState<string[]>([]);
@@ -120,10 +122,11 @@ export default function Uploader({
 
   const router = useRouter();
 
-  // Hydrate persisted background-removal preference safely after mount.
+  // Hydrate persisted background-removal & website reference photo preferences safely after mount.
   useEffect(() => {
     try {
       setStudio(localStorage.getItem("flock:studio") === "on");
+      setIncludeRefPhotos(localStorage.getItem("flock:refphotos") === "on");
     } catch {
       // ignore storage restrictions
     }
@@ -375,7 +378,9 @@ export default function Uploader({
       }
 
       setActionPhase("listing");
-      const listed = await categorizeAndListItems([analyzed.itemId]);
+      const listed = await categorizeAndListItems([analyzed.itemId], {
+        includeReferencePhotos: includeRefPhotos,
+      });
       setActionPhase("idle");
       setClaimedIds((prev) => [...prev, ...ids]);
       setLocalShots((prev) => prev.filter((s) => !s.photoId || !ids.includes(s.photoId)));
@@ -467,6 +472,9 @@ export default function Uploader({
         setActionError(analyzed.error);
         return;
       }
+      if (includeRefPhotos) {
+        await addItemReferencePhotos(analyzed.itemId, { count: 3 }).catch(() => {});
+      }
       setClaimedIds((prev) => [...prev, ...ids]);
       setLocalShots((prev) => prev.filter((s) => !s.photoId || !ids.includes(s.photoId)));
       router.push(`/items/${analyzed.itemId}`);
@@ -507,6 +515,15 @@ export default function Uploader({
     }
   };
 
+  const toggleRefPhotos = (checked: boolean) => {
+    setIncludeRefPhotos(checked);
+    try {
+      localStorage.setItem("flock:refphotos", checked ? "on" : "off");
+    } catch {
+      // ignore storage restrictions
+    }
+  };
+
   return (
     <section className="studio-card" aria-label="Photo-to-Everywhere Studio">
       {/* Mode bar: Single Garment (default) vs Manual Multi-Garment Grouping */}
@@ -538,16 +555,29 @@ export default function Uploader({
           </button>
         </div>
 
-        <label className="studio-switch">
-          <input
-            type="checkbox"
-            checked={studio}
-            onChange={(e) => toggleStudioBg(e.target.checked)}
-            disabled={busy || acting}
-          />
-          <span className="studio-switch-track" aria-hidden />
-          <span className="studio-switch-text">Clean white background</span>
-        </label>
+        <div className="studio-switches">
+          <label className="studio-switch">
+            <input
+              type="checkbox"
+              checked={includeRefPhotos}
+              onChange={(e) => toggleRefPhotos(e.target.checked)}
+              disabled={busy || acting}
+            />
+            <span className="studio-switch-track" aria-hidden />
+            <span className="studio-switch-text">Website reference photos</span>
+          </label>
+
+          <label className="studio-switch">
+            <input
+              type="checkbox"
+              checked={studio}
+              onChange={(e) => toggleStudioBg(e.target.checked)}
+              disabled={busy || acting}
+            />
+            <span className="studio-switch-track" aria-hidden />
+            <span className="studio-switch-text">Clean white background</span>
+          </label>
+        </div>
       </div>
 
       {/* Hidden inputs: rear mobile camera capture + multi-photo gallery/HEIC */}

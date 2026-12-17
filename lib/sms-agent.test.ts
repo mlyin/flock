@@ -56,6 +56,7 @@ describe("sms-agent conversation builder & tools", () => {
         "submit_verification_code",
         "update_current_item",
         "publish_current_item",
+        "add_reference_photos",
         "get_closet_overview",
         "reprice_items",
         "respond_to_buyer",

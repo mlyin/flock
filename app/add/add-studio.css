@@ -392,6 +392,13 @@
   color: var(--st-ink-2);
 }
 
+.studio-switches {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
 .studio-switch {
   display: inline-flex;
   align-items: center;

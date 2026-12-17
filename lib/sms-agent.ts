@@ -150,6 +150,11 @@ export type AgentToolExecutors = {
     defaultFloorPct?: number;
     shippingNote?: string;
   }) => Promise<Record<string, unknown>>;
+  addReferencePhotos?: (input: {
+    count?: number;
+    query?: string;
+    sourceUrl?: string;
+  }) => Promise<Record<string, unknown>>;
 };
 
 const CHANNEL_ENUM = [...VAULT_CHANNELS];
@@ -446,6 +451,29 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
       },
     },
   },
+  {
+    type: "function",
+    name: "add_reference_photos",
+    description:
+      "Search the official brand or retailer website for clean studio product reference photos of the current item, verify they visually match, and attach them AFTER the seller's real cover photo so the real photo stays photo #1. Call this whenever the seller asks to include/add website, official, or reference photos (or pastes a product URL).",
+    parameters: {
+      type: "object",
+      properties: {
+        count: {
+          type: "number",
+          description: "How many reference photos to attach (1 to 4, default 3).",
+        },
+        query: {
+          type: "string",
+          description: "Optional refined product name/model to search if different from the draft title.",
+        },
+        source_url: {
+          type: "string",
+          description: "Optional official brand or retailer product page HTTPS URL if the seller pasted one.",
+        },
+      },
+    },
+  },
 ];
 
 export function buildSmsAgentSystemInstruction(state: AgentStateSnapshot): string {
@@ -467,6 +495,7 @@ export function buildSmsAgentSystemInstruction(state: AgentStateSnapshot): strin
     "- Always use tools for real actions and live numbers — NEVER invent prices, fee math, listing URLs, or claim an item was posted/updated/sold without calling the matching tool.",
     "- Only call `publish_current_item` when the seller clearly says to list/post it (e.g. 'yeah send it', 'post it', 'go ahead', 'looks good', 'post to facebook', 'retry facebook'). If they only tweak details or prices, call `update_current_item` and ask if it looks good to put up.",
     "- AUTO-PUBLISH & RETRIES: Both eBay and Facebook Marketplace auto-publish end-to-end — NEVER tell the seller that Facebook requires tapping Publish manually. Whenever the seller asks to post or retry a channel (even if `activeDraft.stage` is already 'listed' or an earlier message mentioned 'Finish in 1 click'), ALWAYS call `publish_current_item` with that channel so Flock re-queues and auto-publishes it.",
+    "- WEBSITE REFERENCE PHOTOS: You CAN fetch official product reference photos from the brand or retailer website! Whenever the seller asks to include/add official, stock, or website reference photos (or pastes a product link), call `add_reference_photos` immediately — it attaches verified studio photos AFTER the seller's real cover photo so their real photo still leads. If they ask to add reference photos AND post/list the item, call `add_reference_photos` first and then `publish_current_item`.",
     "- If a marketplace is waiting on a 2FA code (`needs_2fa`) and the seller sends a code, call `submit_verification_code` immediately.",
     "- If the seller asks to accept a buyer offer that nets LESS than their floor, double-check once unless they explicitly said to take it anyway.",
     "- Include any returned 1-click URL verbatim on its own line so iMessage renders a clean tappable link.",
@@ -763,6 +792,19 @@ export async function runConversationalSmsAgent(input: {
                   shippingNote: typeof args.shipping_note === "string" ? args.shipping_note : undefined,
                 })
               : { ok: false, error: "Seller setup profile unavailable." };
+            break;
+          }
+          case "add_reference_photos": {
+            toolResult = input.tools.addReferencePhotos
+              ? await input.tools.addReferencePhotos({
+                  count: cleanNumberArg(args.count),
+                  query: typeof args.query === "string" && args.query.trim() ? args.query.trim() : undefined,
+                  sourceUrl:
+                    typeof args.source_url === "string" && args.source_url.trim()
+                      ? args.source_url.trim()
+                      : undefined,
+                })
+              : { ok: false, error: "Website reference photo search is unavailable." };
             break;
           }
           default:

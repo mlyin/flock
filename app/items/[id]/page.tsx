@@ -11,6 +11,7 @@ import { compQuery } from "@/lib/comps";
 import ChannelBoard from "@/components/ChannelBoard";
 import AskPlanner from "@/components/AskPlanner";
 import FillReports from "@/components/FillReports";
+import ItemPhotosPanel from "@/components/ItemPhotosPanel";
 import { CHANNELS, CHANNEL_LABEL, computeFees, projectedNet } from "@/lib/fees";
 import { LISTABLE } from "@/lib/listing";
 import { usd, shortDate, daysSince } from "@/lib/money";
@@ -18,6 +19,7 @@ import { daysListedFor, fillReportsFor, getItem, signPhotos } from "@/lib/data";
 import { latestInference } from "@/lib/intake";
 import { isClothingCategory } from "@/lib/inference";
 import { recommendChannelsForGarment } from "@/lib/channel-recommend";
+import { isReferencePhotoPath } from "@/lib/reference-photos";
 import { houseSellingForUser } from "@/lib/house";
 import { currentUser, supabaseServer } from "@/lib/supabase/server";
 import { getNode } from "@/app/node-actions";
@@ -144,26 +146,22 @@ export default async function ItemPage({ params }: { params: Promise<{ id: strin
 
       <div className="detail">
         <div>
-          {item.photos.length > 0 ? (
-            <div className="shots shots-detail">
-              {item.photos.map((photo) => {
+          <ItemPhotosPanel
+            itemId={item.id}
+            fallbackSwatch={item.swatch}
+            photos={item.photos
+              .map((photo) => {
                 const url = signed[photo.storage_path];
                 if (!url) return null;
-                return (
-                  <a key={photo.id} className="shot" href={url} target="_blank" rel="noreferrer">
-                    <img src={url} alt={photo.role} />
-                    <span className="shot-meta">
-                      <span className="shot-name">{photo.role}</span>
-                    </span>
-                  </a>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="hero" style={{ background: item.swatch ?? "var(--surface)" }}>
-              <span>No photo yet</span>
-            </div>
-          )}
+                return {
+                  id: photo.id,
+                  url,
+                  role: photo.role,
+                  isReference: isReferencePhotoPath(photo.storage_path),
+                };
+              })
+              .filter((p): p is NonNullable<typeof p> => Boolean(p))}
+          />
 
           <dl className="spec">
             <div>
