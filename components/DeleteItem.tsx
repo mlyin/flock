@@ -38,14 +38,16 @@ export default function DeleteItem({ itemId, sku }: { itemId: string; sku: strin
 
   return (
     <span className="deleteconfirm">
-      <span className="muted">Delete {sku} and its photos?</span>
+      <span className="muted">
+        Delist from live marketplaces &amp; delete {sku}?
+      </span>
       <button
         type="button"
         className="button button-sm button-danger"
         disabled={pending}
         onClick={() =>
           start(async () => {
-            const outcome = await deleteItem(itemId);
+            const outcome = await deleteItem(itemId, { delistLive: true });
             if (outcome.ok) {
               router.push("/");
               router.refresh();
@@ -56,7 +58,7 @@ export default function DeleteItem({ itemId, sku }: { itemId: string; sku: strin
           })
         }
       >
-        {pending ? "Deleting…" : "Yes, delete"}
+        {pending ? "Delisting & deleting…" : "Delist & delete"}
       </button>
       <button type="button" className="linkish" onClick={() => setConfirming(false)} disabled={pending}>
         Cancel

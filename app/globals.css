@@ -1103,7 +1103,9 @@ a.mchip {
 }
 a.mchip { text-decoration: none; }
 .mchip-draft:hover,
-a.mchip-live:hover { border-color: var(--denim); color: var(--denim); }
+button.mchip-off:hover,
+button.mchip-live:hover,
+a.mchip-live:hover { border-color: var(--denim); color: var(--denim); opacity: 1; }
 button.mchip:disabled { cursor: default; opacity: .5; }
 .mchip-busy { border-color: var(--denim); color: var(--denim); }
 

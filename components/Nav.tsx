@@ -7,16 +7,15 @@ import ThemeToggle from "./ThemeToggle";
 
 const LINKS = [
   { href: "/", label: "Closet", icon: "closet" as const, mobile: true },
+  { href: "/chat", label: "Chat", icon: "chat" as const, mobile: true },
   { href: "/add", label: "Upload", icon: "upload" as const, mobile: true },
   { href: "/import", label: "Import", icon: "import" as const, mobile: false },
   { href: "/autopilot", label: "Autopilot", icon: "autopilot" as const, mobile: true },
-  { href: "/inbox", label: "Inbox", icon: "inbox" as const, mobile: true },
+  { href: "/inbox", label: "Inbox", icon: "inbox" as const, mobile: false },
   { href: "/vault", label: "Vault", icon: "vault" as const, mobile: true },
   { href: "/identity", label: "Identities", icon: "identity" as const, mobile: false },
   { href: "/settings", label: "Settings", icon: "settings" as const, mobile: false },
 ];
-
-const IMESSAGE_HREF = "sms:+19293649402";
 
 function NavIcon({ kind }: { kind: (typeof LINKS)[number]["icon"] }) {
   switch (kind) {
@@ -25,6 +24,12 @@ function NavIcon({ kind }: { kind: (typeof LINKS)[number]["icon"] }) {
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <rect x="3" y="4" width="18" height="16" rx="2" />
           <path d="M3 10h18M9 10v10" />
+        </svg>
+      );
+    case "chat":
+      return (
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" />
         </svg>
       );
     case "upload":
@@ -136,13 +141,13 @@ export default function Nav({
 
           <ThemeToggle />
 
-          <a
-            href={IMESSAGE_HREF}
+          <Link
+            href="/chat"
             className="imsg-nav-link"
-            title="Text a photo to Flock on iMessage"
+            title="Chat with Flock on the web (synced with iMessage)"
           >
             Text Flock
-          </a>
+          </Link>
           {email && (
             <form action="/auth/signout" method="post" className="navuser">
               {avatar && (

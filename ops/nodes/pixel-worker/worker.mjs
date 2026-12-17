@@ -1100,16 +1100,64 @@ async function handleNodeTask(context, task) {
       return;
     }
 
-    if (task.kind === "delist" && task.payload?.url) {
+    if (task.kind === "delist" && task.channel) {
+      const payloadUrl =
+        typeof task.payload?.url === "string" && /^https?:\/\//i.test(task.payload.url.trim())
+          ? task.payload.url.trim()
+          : "";
+      const listingTitle =
+        typeof task.payload?.title === "string" ? task.payload.title.trim() : "";
+      const externalId =
+        typeof task.payload?.externalId === "string" ? task.payload.externalId.trim() : "";
+
+      // On eBay, Seller Hub Active Listings has direct "Actions -> End listing"
+      // controls whereas public /itm/ pages do not. On Facebook Marketplace,
+      // "Your Listings" also exposes direct "... -> Delete listing".
+      const startUrl =
+        task.channel === "ebay"
+          ? "https://www.ebay.com/sh/lst/active"
+          : task.channel === "facebook"
+            ? "https://www.facebook.com/marketplace/you/selling"
+            : payloadUrl || CLOSET_URL[task.channel];
+
+      if (!startUrl) {
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ok: false, status: "failed", error: `No delist URL for ${task.channel}` }),
+        });
+        return;
+      }
+
+      const targetDesc = [
+        listingTitle ? `Listing title: "${listingTitle}"` : null,
+        externalId ? `Listing ID: ${externalId}` : null,
+        payloadUrl ? `Listing URL: ${payloadUrl}` : null,
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const channelDelistHint =
+        task.channel === "ebay"
+          ? "On eBay Seller Hub Active Listings (ebay.com/sh/lst/active), find the matching active listing row (by title or item number), click its Actions dropdown arrow (next to Edit), click 'End listing', choose 'The item is no longer available' if asked for a reason, and click 'End listing' to confirm. If the item is NOT present in Active Listings (already ended/gone), reply immediately: DONE: already ended."
+          : task.channel === "facebook"
+            ? "On Facebook Marketplace Your Listings (facebook.com/marketplace/you/selling), scroll to find the matching listing, click the '...' menu on that listing, click 'Delete listing' (or 'Mark as sold' if Delete is unavailable), and confirm deletion. If it is already gone, reply: DONE: already ended."
+            : `Find and open the matching listing on ${task.channel} (if on your closet/selling grid, click the matching item first), then click Delete / End listing / Mark as Sold / Remove and complete any confirmation modal. If the listing is already gone or sold, reply: DONE: already ended.`;
+
       const prompt = [
-        `Remove / delete / mark as sold this listing on ${task.channel}: ${task.payload.url}.`,
+        `End / delete / delist this marketplace listing on ${task.channel}:`,
+        targetDesc,
+        channelDelistHint,
         "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then finish delisting.",
-        "Complete any confirmation modal, then reply: DONE: delisted.",
+        "Complete any confirmation modal, verify it is ended/removed, and reply: DONE: delisted.",
         "If 2FA SMS/email code, CAPTCHA, or unable to confirm, reply: BLOCKED: <reason>.",
-      ].join("\n");
+      ]
+        .filter(Boolean)
+        .join("\n");
 
       const { signal } = await runPixelLoop(page, {
-        startUrl: task.payload.url,
+        startUrl,
         prompt,
         channel: task.channel,
         allowVaultSignIn: true,

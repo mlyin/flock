@@ -32,8 +32,7 @@ export default function BulkBar({
 }) {
   const [percent, setPercent] = useState("10");
   const [confirmingDrop, setConfirmingDrop] = useState(false);
-  const [confirmingDelete, setConfirmingDelete] = useState<"normal" | "force" | null>(null);
-  const [liveBlockedIds, setLiveBlockedIds] = useState<string[]>([]);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [note, setNote] = useState<{ tone: "ok" | "bad"; text: string; itemId?: string } | null>(
     null
@@ -44,8 +43,7 @@ export default function BulkBar({
   // Reset pending confirmation whenever selection or percent changes.
   useEffect(() => {
     setConfirmingDrop(false);
-    setConfirmingDelete(null);
-    setLiveBlockedIds([]);
+    setConfirmingDelete(false);
   }, [selected.length, percent]);
 
   if (selected.length === 0 && !note) return null;
@@ -161,45 +159,28 @@ export default function BulkBar({
     });
   };
 
-  const executeDelete = (force = false) => {
-    const targetIds = force && liveBlockedIds.length > 0 ? liveBlockedIds : selected;
-    if (targetIds.length === 0) return;
+  const executeDelete = () => {
+    if (selected.length === 0) return;
     setNote(null);
     setConfirmingDrop(false);
     setBusyAction("delete");
     start(async () => {
-      const outcome = await bulkDeleteItems(targetIds, { force });
+      const outcome = await bulkDeleteItems(selected, { delistLive: true });
       setBusyAction(null);
       if (!outcome.ok) {
-        if (!force && outcome.error.includes("Still live on")) {
-          setLiveBlockedIds(targetIds);
-          setConfirmingDelete("force");
-        } else {
-          setConfirmingDelete(null);
-        }
+        setConfirmingDelete(false);
         setNote({ tone: "bad", text: outcome.error });
         return;
       }
 
-      if (outcome.skippedLive.length > 0) {
-        const skippedChannels = Array.from(
-          new Set(outcome.skippedLive.flatMap((s) => s.channels))
-        ).join(", ");
-        setLiveBlockedIds(outcome.skippedLive.map((s) => s.id));
-        setConfirmingDelete("force");
-        setNote({
-          tone: "bad",
-          text: `Deleted ${outcome.deleted} ${outcome.deleted === 1 ? "item" : "items"} · Skipped ${outcome.skippedLive.length} still live on ${skippedChannels} (deleting from Flock won't take down marketplace listings).`,
-        });
-        router.refresh();
-        return;
-      }
-
-      setConfirmingDelete(null);
-      setLiveBlockedIds([]);
+      setConfirmingDelete(false);
+      const delistNote =
+        outcome.delistQueued > 0
+          ? ` and queued automatic delist on ${outcome.delistChannels.join(", ")} in your cloud browser.`
+          : " and removed stored photos.";
       setNote({
         tone: "ok",
-        text: `Deleted ${outcome.deleted} ${outcome.deleted === 1 ? "item" : "items"} and removed stored photos.`,
+        text: `Removed ${outcome.deleted} ${outcome.deleted === 1 ? "item" : "items"}${delistNote}`,
       });
       onClear();
       router.refresh();
@@ -215,7 +196,7 @@ export default function BulkBar({
         if (e.key === "Escape" && (confirmingDrop || confirmingDelete)) {
           e.preventDefault();
           setConfirmingDrop(false);
-          setConfirmingDelete(null);
+          setConfirmingDelete(false);
         }
       }}
     >
@@ -225,8 +206,7 @@ export default function BulkBar({
         <div className="bulkbar-confirm" role="group" aria-label="Confirm bulk price drop">
           <span>
             Confirm: drop <strong>{selected.length}</strong>{" "}
-            {selected.length === 1 ? "item" : "items"} by <strong>{pctNum}%</strong>? Floors are
-            never breached.
+            {selected.length === 1 ? "item" : "items"} by <strong>{pctNum}%</strong>?
           </span>
           <button type="button" className="button button-sm" disabled={pending} onClick={executeDrop}>
             {busyAction === "drop" ? "Dropping…" : `Confirm −${pctNum}%`}
@@ -244,55 +224,28 @@ export default function BulkBar({
         <div
           className="bulkbar-confirm bulkbar-confirm-danger"
           role="group"
-          aria-label="Confirm bulk delete"
+          aria-label="Confirm bulk delete and delist"
         >
-          {confirmingDelete === "force" ? (
-            <>
-              <span>
-                <strong>
-                  {liveBlockedIds.length || selected.length}{" "}
-                  {(liveBlockedIds.length || selected.length) === 1 ? "item is" : "items are"} still
-                  marked live.
-                </strong>{" "}
-                Remove from Flock anyway? (Marketplace listings will stay up until ended.)
-              </span>
-              <button
-                type="button"
-                className="button button-sm button-danger"
-                disabled={pending}
-                onClick={() => executeDelete(true)}
-              >
-                {busyAction === "delete"
-                  ? "Removing…"
-                  : `Remove ${liveBlockedIds.length || selected.length} anyway`}
-              </button>
-            </>
-          ) : (
-            <>
-              <span>
-                Permanently delete <strong>{selected.length}</strong>{" "}
-                {selected.length === 1 ? "item" : "items"} and their photos? This cannot be undone.
-              </span>
-              <button
-                type="button"
-                className="button button-sm button-danger"
-                disabled={pending}
-                onClick={() => executeDelete(false)}
-              >
-                {busyAction === "delete"
-                  ? "Deleting…"
-                  : `Delete ${selected.length} ${selected.length === 1 ? "item" : "items"}`}
-              </button>
-            </>
-          )}
+          <span>
+            Delist &amp; delete <strong>{selected.length}</strong>{" "}
+            {selected.length === 1 ? "item" : "items"}? Any live marketplace listings will be ended
+            automatically in your cloud browser so everything stays in sync.
+          </span>
+          <button
+            type="button"
+            className="button button-sm button-danger"
+            disabled={pending}
+            onClick={executeDelete}
+          >
+            {busyAction === "delete"
+              ? "Delisting & deleting…"
+              : `Delist & delete ${selected.length}`}
+          </button>
           <button
             type="button"
             className="button button-sm button-quiet"
             disabled={pending}
-            onClick={() => {
-              setConfirmingDelete(null);
-              setLiveBlockedIds([]);
-            }}
+            onClick={() => setConfirmingDelete(false)}
           >
             Cancel
           </button>
@@ -365,7 +318,7 @@ export default function BulkBar({
             className="pill"
             disabled={pending || !pctValid}
             onClick={() => {
-              setConfirmingDelete(null);
+              setConfirmingDelete(false);
               setConfirmingDrop(true);
             }}
           >
@@ -379,10 +332,10 @@ export default function BulkBar({
             onClick={() => {
               setNote(null);
               setConfirmingDrop(false);
-              setConfirmingDelete("normal");
+              setConfirmingDelete(true);
             }}
           >
-            {busyAction === "delete" ? "Deleting…" : "Delete…"}
+            {busyAction === "delete" ? "Deleting…" : "Delist & delete…"}
           </button>
         </>
       )}
@@ -412,8 +365,8 @@ export default function BulkBar({
 
       <span className="muted bulkbar-fine">
         {canMerge
-          ? "Same garment split across rows? Merge combines all photos, categorizes & prices with AI, and lists across every platform in one click."
-          : "Categorizes, fills in a suggested ask & floor if blank, writes copy, and lists across all platforms in one click."}
+          ? "Same item split across rows? Merge combines all photos, categorizes & prices with AI, and lists across every platform in one click."
+          : "Categorizes, fills in a suggested ask if blank, writes copy, and lists across all platforms in one click. Deleting automatically ends live marketplace listings."}
       </span>
     </div>
   );

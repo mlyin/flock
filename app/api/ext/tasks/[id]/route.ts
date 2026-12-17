@@ -205,32 +205,48 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       }
     }
 
-    if (task.kind === "delist" && task.listing_id) {
+    if (task.kind === "delist") {
       if (nextStatus === "done") {
-        await admin
-          .from("delist_tasks")
-          .update({ state: "gone", resolved_at: now })
-          .eq("listing_id", task.listing_id)
-          .eq("user_id", who.userId);
-        await admin
-          .from("listings")
-          .update({ status: "ended" })
-          .eq("id", task.listing_id)
-          .eq("user_id", who.userId);
-      } else if (nextStatus === "needs_seller" && task.item_id) {
-        const { data: item } = await admin
-          .from("items")
-          .select("title, sms_seller_phone")
-          .eq("id", task.item_id)
-          .eq("user_id", who.userId)
-          .maybeSingle();
-        const payload = (task.payload ?? {}) as { url?: string };
-        if (item?.sms_seller_phone) {
+        if (task.listing_id) {
+          await admin
+            .from("delist_tasks")
+            .update({ state: "gone", resolved_at: now })
+            .eq("listing_id", task.listing_id)
+            .eq("user_id", who.userId);
+          await admin
+            .from("listings")
+            .update({ status: "ended" })
+            .eq("id", task.listing_id)
+            .eq("user_id", who.userId);
+        }
+      } else if (nextStatus === "needs_seller" || nextStatus === "failed") {
+        const payload = (task.payload ?? {}) as { url?: string; title?: string };
+        const { data: item } = task.item_id
+          ? await admin
+              .from("items")
+              .select("title, sms_seller_phone")
+              .eq("id", task.item_id)
+              .eq("user_id", who.userId)
+              .maybeSingle()
+          : { data: null };
+        const { data: fallbackContact } = !item?.sms_seller_phone
+          ? await admin
+              .from("sms_contacts")
+              .select("phone")
+              .eq("user_id", who.userId)
+              .order("last_inbound_at", { ascending: false })
+              .limit(1)
+              .maybeSingle()
+          : { data: null };
+        const notifyPhone =
+          (item?.sms_seller_phone as string | null) ?? (fallbackContact?.phone as string | null) ?? null;
+        if (notifyPhone) {
           const ch = (task.channel as Channel) ?? "depop";
+          const label = (item?.title as string | null) ?? payload.title ?? "your listing";
           const link = payload.url ? ` ${payload.url}` : "";
           await sendSms(
-            item.sms_seller_phone as string,
-            `Heads up: please take down ${item.title} on ${CHANNEL_LABEL[ch]} so it doesn't double-sell.${link}`
+            notifyPhone,
+            `Heads up: please take down ${label} on ${CHANNEL_LABEL[ch]} so it stays in sync.${link}`
           );
         }
       }

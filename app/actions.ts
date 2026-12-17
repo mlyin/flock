@@ -2,7 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { supabaseServer } from "@/lib/supabase/server";
+import { supabaseAdmin, supabaseServer } from "@/lib/supabase/server";
 import { BUCKET, createItemByHand, identifyAndDraft, type IdentifyOutcome } from "@/lib/intake";
 import { identifyGarment } from "@/lib/inference";
 import { geminiConfigured } from "@/lib/ai";
@@ -12,7 +12,7 @@ import { issueToken } from "@/lib/exttoken";
 import { closeOpenJobsForListing } from "@/lib/nodes-server";
 import { issueFeedToken, revokeFeed } from "@/lib/calfeed";
 import { standing } from "@/lib/plan";
-import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
+import { CHANNEL_LABEL, isConsignment, type Channel } from "@/lib/fees";
 import { canList, transition, type Custody } from "@/lib/custody";
 import { applyDefaults, parseDefaults } from "@/lib/defaults";
 import { priceFromComps, summarise, trustworthy, type CompStats } from "@/lib/comps";
@@ -858,22 +858,91 @@ export async function saveListingUrl(
  * Storage objects go too. Orphaned photos in a private bucket are invisible and
  * still billed.
  */
-export async function deleteItem(itemId: string): Promise<{ ok: true } | { ok: false; error: string }> {
-  const supabase = await supabaseServer();
-
-  const { data: listings } = await supabase
+/**
+ * Queue cloud-browser `delist` tasks for every live listing attached to the
+ * given items so removing an item from Flock always takes down its marketplace
+ * listings in sync.
+ */
+async function queueDelistTasksForItems(
+  userId: string,
+  itemIds: string[]
+): Promise<{ queued: number; channels: string[] }> {
+  if (itemIds.length === 0) return { queued: 0, channels: [] };
+  const admin = supabaseAdmin();
+  const { data: liveRows } = await admin
     .from("listings")
-    .select("channel, status")
-    .eq("item_id", itemId);
+    .select("id, item_id, channel, url, external_id, title, price, items (title)")
+    .eq("user_id", userId)
+    .in("item_id", itemIds)
+    .eq("status", "live");
 
-  const live = (listings ?? []).filter((l) => l.status === "live");
-  if (live.length > 0) {
-    return {
-      ok: false,
-      error: `Still live on ${live
-        .map((l) => l.channel)
-        .join(", ")}. Deleting here wouldn't take those listings down — end them first, or mark them ended.`,
-    };
+  const channels = new Set<string>();
+  let queued = 0;
+
+  for (const row of (liveRows ?? []) as unknown as Array<{
+    id: string;
+    item_id: string;
+    channel: Channel;
+    url: string | null;
+    external_id: string | null;
+    title: string | null;
+    price: number | string | null;
+    items: { title?: string | null } | Array<{ title?: string | null }> | null;
+  }>) {
+    if (isConsignment(row.channel)) continue;
+    const itemTitle = Array.isArray(row.items)
+      ? row.items[0]?.title ?? null
+      : row.items?.title ?? null;
+    const { error } = await admin.from("node_tasks").insert({
+      user_id: userId,
+      kind: "delist",
+      channel: row.channel,
+      item_id: row.item_id,
+      listing_id: row.id,
+      payload: {
+        url: row.url ?? null,
+        externalId: row.external_id ?? null,
+        title: row.title ?? itemTitle ?? null,
+        price: row.price !== null ? Number(row.price) : null,
+        reason: "seller_removed_item",
+        allowAutoDelist: true,
+      },
+      status: "queued",
+    });
+    if (!error) {
+      queued += 1;
+      channels.add(CHANNEL_LABEL[row.channel] ?? row.channel);
+    }
+  }
+
+  return { queued, channels: [...channels] };
+}
+
+/**
+ * Delete a garment, its stored photos, and automatically queue cloud-browser
+ * delists for every live marketplace listing so Flock and marketplaces stay in sync.
+ */
+export async function deleteItem(
+  itemId: string,
+  opts?: { delistLive?: boolean }
+): Promise<
+  | { ok: true; delistQueued: number; delistChannels: string[] }
+  | { ok: false; error: string }
+> {
+  const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "You're signed out. Sign in and try again." };
+
+  const delistLive = opts?.delistLive !== false;
+  let delistQueued = 0;
+  let delistChannels: string[] = [];
+
+  if (delistLive) {
+    const delist = await queueDelistTasksForItems(user.id, [itemId]);
+    delistQueued = delist.queued;
+    delistChannels = delist.channels;
   }
 
   const { data: photos } = await supabase
@@ -891,24 +960,26 @@ export async function deleteItem(itemId: string): Promise<{ ok: true } | { ok: f
 
   revalidatePath("/");
   revalidatePath("/add");
-  return { ok: true };
+  revalidatePath("/import");
+  return { ok: true, delistQueued, delistChannels };
 }
 
 /**
  * Bulk-delete Closet items and their Storage photos.
  *
- * By default refuses items with `status = 'live'` listings so a seller never
- * accidentally forgets about something still up for sale. Pass `{ force: true }`
- * only after an explicit second confirmation when the seller has already ended
- * those listings externally.
+ * By default (`delistLive: true`), automatically queues cloud-browser `delist`
+ * tasks for every live listing on those items before removing them from Flock
+ * so marketplaces stay 100% in sync and items never linger live after deletion.
  */
 export async function bulkDeleteItems(
   itemIdsRaw: string[],
-  opts?: { force?: boolean }
+  opts?: { force?: boolean; delistLive?: boolean }
 ): Promise<
   | {
       ok: true;
       deleted: number;
+      delistQueued: number;
+      delistChannels: string[];
       skippedLive: Array<{ id: string; channels: string[] }>;
     }
   | { ok: false; error: string }
@@ -923,59 +994,331 @@ export async function bulkDeleteItems(
   } = await supabase.auth.getUser();
   if (!user) return { ok: false, error: "You're signed out. Sign in and try again." };
 
-  const force = opts?.force === true;
-  const skippedLive: Array<{ id: string; channels: string[] }> = [];
-  let deletableIds = itemIds;
+  const delistLive = opts?.delistLive !== false;
+  let delistQueued = 0;
+  let delistChannels: string[] = [];
 
-  if (!force) {
-    const { data: liveRows, error: liveErr } = await supabase
-      .from("listings")
-      .select("item_id, channel")
-      .in("item_id", itemIds)
-      .eq("status", "live");
-
-    if (liveErr) return { ok: false, error: liveErr.message };
-
-    const liveByItem = new Map<string, string[]>();
-    for (const row of liveRows ?? []) {
-      const id = row.item_id as string;
-      const ch = String(row.channel);
-      const list = liveByItem.get(id) ?? [];
-      if (!list.includes(ch)) list.push(ch);
-      liveByItem.set(id, list);
-    }
-
-    deletableIds = itemIds.filter((id) => !liveByItem.has(id));
-    for (const [id, channels] of liveByItem.entries()) {
-      skippedLive.push({ id, channels });
-    }
-  }
-
-  if (deletableIds.length === 0) {
-    const channelsList = Array.from(new Set(skippedLive.flatMap((s) => s.channels))).join(", ");
-    return {
-      ok: false,
-      error: `Still live on ${channelsList || "marketplaces"}. Deleting here won't take those listings down — end them first, or remove anyway if already taken down.`,
-    };
+  if (delistLive) {
+    const delist = await queueDelistTasksForItems(user.id, itemIds);
+    delistQueued = delist.queued;
+    delistChannels = delist.channels;
   }
 
   const { data: photos } = await supabase
     .from("photos")
     .select("storage_path")
-    .in("item_id", deletableIds);
+    .in("item_id", itemIds);
 
   const paths = (photos ?? []).map((p) => p.storage_path).filter(Boolean);
   if (paths.length > 0) {
     await supabase.storage.from(BUCKET).remove(paths);
   }
 
-  const { error } = await supabase.from("items").delete().in("id", deletableIds);
+  const { error } = await supabase.from("items").delete().in("id", itemIds);
   if (error) return { ok: false, error: error.message };
 
   revalidatePath("/");
   revalidatePath("/add");
   revalidatePath("/import");
-  return { ok: true, deleted: deletableIds.length, skippedLive };
+  return {
+    ok: true,
+    deleted: itemIds.length,
+    delistQueued,
+    delistChannels,
+    skippedLive: [],
+  };
+}
+
+/**
+ * 1-click cross-list from any marketplace icon in the Closet table:
+ * ensures per-channel copy + ask price exist and immediately queues an
+ * auto-submit `fill_job` on the seller's cloud browser.
+ */
+export async function quickListItemOnChannel(
+  itemId: string,
+  channel: Channel
+): Promise<
+  | { ok: true; queued: boolean; alreadyLive?: boolean; listingId?: string; message: string }
+  | { ok: false; error: string }
+> {
+  if (isConsignment(channel)) {
+    return { ok: false, error: `${CHANNEL_LABEL[channel]} is consignment-only.` };
+  }
+
+  const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "You're signed out. Sign in and try again." };
+
+  const { data: item, error: itemErr } = await supabase
+    .from("items")
+    .select(
+      "id, title, brand, category, size, color, material, condition, department, style_code, flaws, notes, list_price, floor_price, custody, consigned_to"
+    )
+    .eq("id", itemId)
+    .maybeSingle();
+
+  if (itemErr || !item) return { ok: false, error: "Could not find that item." };
+
+  const custodyVerdict = canList(
+    {
+      custody: (item.custody as Custody | null) ?? "hand",
+      consigned_to: (item.consigned_to as Channel | null) ?? null,
+    },
+    channel
+  );
+  if (!custodyVerdict.allowed) {
+    return { ok: false, error: custodyVerdict.reason ?? `Cannot list on ${CHANNEL_LABEL[channel]}.` };
+  }
+
+  const { data: existingListings } = await supabase
+    .from("listings")
+    .select("id, channel, status, price, title, description")
+    .eq("item_id", itemId);
+
+  const existing = (existingListings ?? []).find((l) => l.channel === channel);
+  if (existing?.status === "live") {
+    return {
+      ok: true,
+      queued: false,
+      alreadyLive: true,
+      listingId: existing.id as string,
+      message: `Already live on ${CHANNEL_LABEL[channel]}.`,
+    };
+  }
+
+  let askPrice =
+    Number(item.list_price) > 0
+      ? Number(item.list_price)
+      : Number(existing?.price) > 0
+        ? Number(existing?.price)
+        : Number(
+            (existingListings ?? []).find((l) => Number(l.price) > 0)?.price ?? 0
+          );
+
+  if (!Number.isFinite(askPrice) || askPrice <= 0) {
+    const est = await estimateMarketPrice({
+      title: (item.title as string) || "Item",
+      brand: (item.brand as string | null) ?? null,
+      category: (item.category as string | null) ?? null,
+      size: (item.size as string | null) ?? null,
+      color: (item.color as string | null) ?? null,
+      material: (item.material as string | null) ?? null,
+      condition: (item.condition as string | null) ?? "good",
+      department: (item.department as string | null) ?? null,
+      styleCode: (item.style_code as string | null) ?? null,
+      flaws: Array.isArray(item.flaws) ? (item.flaws as string[]) : [],
+    }).catch(() => null);
+    if (est?.suggested && est.suggested > 0) {
+      askPrice = est.suggested;
+      await supabase.from("items").update({ list_price: askPrice }).eq("id", itemId);
+    } else {
+      return { ok: false, error: "Set an asking price on this item first." };
+    }
+  }
+
+  let listingId = (existing?.id as string | undefined) ?? undefined;
+  const needsCopy =
+    !existing || !existing.title || !existing.description || existing.status === "ended";
+
+  if (needsCopy) {
+    const { data: defaultsRow } = await supabase
+      .from("listing_defaults")
+      .select("footer, preamble, per_channel")
+      .eq("user_id", user.id)
+      .maybeSingle();
+    const defaults = parseDefaults(defaultsRow);
+
+    let title = (item.title as string) || "Item";
+    let description = [
+      `${title} - ${(item.condition as string) || "good"} condition.`,
+      item.brand ? `Brand: ${item.brand}` : null,
+      item.size ? `Size: ${item.size}` : null,
+      item.color ? `Color: ${item.color}` : null,
+      item.material ? `Material: ${item.material}` : null,
+      item.notes ? String(item.notes) : null,
+    ]
+      .filter(Boolean)
+      .join("\n");
+    let draftMeta: Record<string, unknown> = {};
+    let draftedBy = "quick-template";
+
+    try {
+      const out = await draftListings({
+        title: (item.title as string) || "Item",
+        brand: (item.brand as string | null) ?? null,
+        category: (item.category as string | null) || "Other",
+        size: (item.size as string | null) ?? null,
+        color: (item.color as string | null) ?? null,
+        material: (item.material as string | null) ?? null,
+        condition: (item.condition as string | null) ?? "good",
+        flaws: Array.isArray(item.flaws) ? (item.flaws as string[]) : [],
+        notes: (item.notes as string | null) ?? null,
+      });
+      draftedBy = out.model;
+      const d = out.draft;
+      if (channel === "ebay") {
+        title = d.ebay.title;
+        description = d.ebay.description;
+        draftMeta = { category: d.ebay.category, specifics: d.ebay.specifics, price: d.price };
+      } else if (channel === "depop") {
+        title = d.depop.title;
+        description = d.depop.description;
+        draftMeta = { tags: d.depop.tags, price: d.price };
+      } else if (channel === "grailed") {
+        title = d.grailed.title;
+        description = d.grailed.description;
+        draftMeta = { price: d.price };
+      } else if (channel === "poshmark") {
+        title = d.poshmark.title;
+        description = d.poshmark.description;
+        draftMeta = { price: d.price };
+      } else if (channel === "vinted" || channel === "mercari") {
+        title = d.vinted.title;
+        description = d.vinted.description;
+        draftMeta = { price: d.price };
+      } else if (channel === "facebook") {
+        title = d.facebook.title;
+        description = d.facebook.description;
+        draftMeta = { price: d.price };
+      }
+    } catch {
+      // Keep clean factual template fallback.
+    }
+
+    const row = {
+      user_id: user.id,
+      item_id: itemId,
+      channel,
+      title,
+      description: applyDefaults(description, defaults, channel),
+      price: askPrice,
+      status: "draft" as const,
+      draft: draftMeta,
+      drafted_by: draftedBy,
+      drafted_at: new Date().toISOString(),
+    };
+
+    if (listingId) {
+      const { error: upErr } = await supabase.from("listings").update(row).eq("id", listingId);
+      if (upErr) return { ok: false, error: upErr.message };
+    } else {
+      const { data: inserted, error: insErr } = await supabase
+        .from("listings")
+        .insert(row)
+        .select("id")
+        .single();
+      if (insErr || !inserted?.id) {
+        return { ok: false, error: insErr?.message ?? "Could not create listing draft." };
+      }
+      listingId = inserted.id as string;
+    }
+  }
+
+  const admin = supabaseAdmin();
+  const { data: node } = await admin
+    .from("nodes")
+    .select("id, status")
+    .eq("user_id", user.id)
+    .in("status", ["ready", "paused"])
+    .maybeSingle();
+
+  let queued = false;
+  if (node && listingId) {
+    const { data: openJob } = await admin
+      .from("fill_jobs")
+      .select("id")
+      .eq("user_id", user.id)
+      .eq("listing_id", listingId)
+      .in("status", ["queued", "running"])
+      .limit(1)
+      .maybeSingle();
+
+    if (openJob?.id) {
+      queued = true;
+    } else {
+      const { error: jobErr } = await admin.from("fill_jobs").insert({
+        user_id: user.id,
+        listing_id: listingId,
+        channel,
+        auto_submit: true,
+        status: "queued",
+      });
+      if (!jobErr) queued = true;
+    }
+  }
+
+  revalidatePath("/");
+  revalidatePath(`/items/${itemId}`);
+  return {
+    ok: true,
+    queued,
+    listingId,
+    message: queued
+      ? `Queued on ${CHANNEL_LABEL[channel]} at $${askPrice}. Posting in your cloud browser now.`
+      : `Drafted for ${CHANNEL_LABEL[channel]} at $${askPrice}. Bring your cloud browser online to auto-post.`,
+  };
+}
+
+/**
+ * 1-click delist of one live marketplace listing from the Closet table,
+ * queueing a cloud-browser `delist` task and syncing the listing to `ended`.
+ */
+export async function quickDelistItemFromChannel(
+  itemId: string,
+  listingId: string,
+  channel: Channel
+): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
+  const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "You're signed out. Sign in and try again." };
+
+  const admin = supabaseAdmin();
+  const { data: listing } = await admin
+    .from("listings")
+    .select("id, item_id, channel, url, external_id, title, price, items (title)")
+    .eq("id", listingId)
+    .eq("user_id", user.id)
+    .maybeSingle();
+
+  if (!listing) return { ok: false, error: "Could not find that listing." };
+
+  const itemTitle = Array.isArray(listing.items)
+    ? (listing.items[0] as { title?: string | null } | undefined)?.title ?? null
+    : (listing.items as { title?: string | null } | null)?.title ?? null;
+
+  await admin.from("node_tasks").insert({
+    user_id: user.id,
+    kind: "delist",
+    channel,
+    item_id: itemId,
+    listing_id: listingId,
+    payload: {
+      url: (listing.url as string | null) ?? null,
+      externalId: (listing.external_id as string | null) ?? null,
+      title: (listing.title as string | null) ?? itemTitle ?? null,
+      price: listing.price !== null ? Number(listing.price) : null,
+      reason: "seller_delisted",
+      allowAutoDelist: true,
+    },
+    status: "queued",
+  });
+
+  await admin
+    .from("listings")
+    .update({ status: "ended" })
+    .eq("id", listingId)
+    .eq("user_id", user.id);
+
+  revalidatePath("/");
+  revalidatePath(`/items/${itemId}`);
+  return {
+    ok: true,
+    message: `Ending on ${CHANNEL_LABEL[channel]} in your cloud browser now.`,
+  };
 }
 
 /**

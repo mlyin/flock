@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { supabaseAdmin } from "./supabase/server";
 import { GEMINI_FAST_MODEL, geminiConfigured, generateGeminiJson } from "./ai";
@@ -282,6 +283,8 @@ async function checkRecentPhotoBurst(
   return { exactDuplicateMedia, recentBurst };
 }
 
+const webChatDeliveryCtx = new AsyncLocalStorage<{ skipSmsPush: boolean }>();
+
 async function sendAndLogSms(
   userId: string,
   phone: string,
@@ -289,7 +292,11 @@ async function sendAndLogSms(
   sessionId?: string | null
 ) {
   const cleanBody = body.replace(/\s*—\s*/g, " - ");
-  const sent = await sendSms(phone, cleanBody);
+  const skipPush =
+    Boolean(webChatDeliveryCtx.getStore()?.skipSmsPush) || phone.startsWith("web:");
+  const sent = skipPush
+    ? { ok: true as const, sid: null }
+    : await sendSms(phone, cleanBody);
   await logSms({
     userId,
     sessionId,
@@ -1182,11 +1189,11 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
   };
 }
 
-/** Download MMS photos, identify with Gemini vision, create draft item, queue eBay comps. */
+/** Download MMS photos (or accept preloaded web buffers), identify with Gemini vision, create draft item, queue eBay comps. */
 async function processMediaIntake(
   contact: ContactRow,
   activeSession: SessionRow | null,
-  media: Array<{ url: string; contentType: string }>,
+  media: Array<{ url: string; contentType: string; data?: Buffer; filename?: string }>,
   caption: string,
   opts: { fromBurst?: boolean } = {}
 ) {
@@ -1196,11 +1203,12 @@ async function processMediaIntake(
 
   try {
     for (const m of media.slice(0, 8)) {
-      const downloaded = await downloadTwilioMedia(m.url);
+      const rawBuf = m.data ? m.data : (await downloadTwilioMedia(m.url)).data;
+      const rawCt = m.data ? m.contentType : m.contentType;
       const { data, contentType, ext } = await normalizeImageUpload(
-        downloaded.data,
-        downloaded.contentType || m.contentType,
-        m.url
+        rawBuf,
+        rawCt,
+        m.filename || m.url
       );
       const filename = `${randomUUID()}${ext}`;
       const storagePath = inboxKey(contact.user_id, filename);
@@ -4350,4 +4358,251 @@ async function runAgentTurn(
       activeSession?.id ?? null
     );
   }
+}
+
+/* ==========================================================================
+   Synced Web Chat Interface (/chat <-> iMessage shared sms_messages thread)
+   ========================================================================== */
+
+export type WebChatMessage = {
+  id: string;
+  direction: "inbound" | "outbound";
+  body: string;
+  mediaUrls: string[];
+  createdAt: string;
+};
+
+/**
+ * Find the authenticated seller's primary SMS/iMessage contact (e.g. +16015948002)
+ * so Web Chat shares 100% of the exact same conversation history and AI context
+ * as their iPhone iMessage thread. Creates a virtual `web:<userId>` contact if
+ * they haven't texted from a phone yet.
+ */
+export async function resolveWebChatContact(userId: string): Promise<ContactRow> {
+  const admin = supabaseAdmin();
+  const { data: existing } = await admin
+    .from("sms_contacts")
+    .select("id, phone, user_id, display_name, use_house_node, default_channels, auto_negotiate, onboarding_stage")
+    .eq("user_id", userId)
+    .order("last_inbound_at", { ascending: false, nullsFirst: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (existing) {
+    return {
+      ...(existing as unknown as ContactRow),
+      default_channels:
+        Array.isArray(existing.default_channels) && existing.default_channels.length > 0
+          ? (existing.default_channels as Channel[])
+          : DEFAULT_SMS_CHANNELS,
+    };
+  }
+
+  const { data: profile } = await admin
+    .from("profiles")
+    .select("display_name, preferred_channels")
+    .eq("id", userId)
+    .maybeSingle();
+
+  const virtualPhone = `web:${userId}`;
+  const defaultChannels =
+    Array.isArray(profile?.preferred_channels) && profile.preferred_channels.length > 0
+      ? (profile.preferred_channels as Channel[])
+      : DEFAULT_SMS_CHANNELS;
+
+  const { data: created, error } = await admin
+    .from("sms_contacts")
+    .upsert(
+      {
+        phone: virtualPhone,
+        user_id: userId,
+        display_name: (profile?.display_name as string | null) ?? null,
+        use_house_node: false,
+        default_channels: defaultChannels,
+        auto_negotiate: true,
+        onboarding_stage: "done",
+        last_inbound_at: new Date().toISOString(),
+      },
+      { onConflict: "phone" }
+    )
+    .select("id, phone, user_id, display_name, use_house_node, default_channels, auto_negotiate, onboarding_stage")
+    .single();
+
+  if (error || !created) {
+    throw new Error(error?.message ?? "Could not initialize web chat contact.");
+  }
+  return created as unknown as ContactRow;
+}
+
+export async function getWebChatHistory(
+  userId: string,
+  limit = 80
+): Promise<{
+  phone: string;
+  hasImessage: boolean;
+  messages: WebChatMessage[];
+}> {
+  const admin = supabaseAdmin();
+  const contact = await resolveWebChatContact(userId);
+  const { data: rows } = await admin
+    .from("sms_messages")
+    .select("id, direction, body, media_urls, created_at")
+    .eq("user_id", userId)
+    .eq("phone", contact.phone)
+    .order("created_at", { ascending: false })
+    .limit(Math.min(120, Math.max(10, limit)));
+
+  const ordered = ((rows ?? []) as Array<{
+    id: string;
+    direction: "inbound" | "outbound";
+    body: string | null;
+    media_urls: unknown;
+    created_at: string;
+  }>).reverse();
+
+  // Resolve any `storage:<path>` references to fresh 1-hour signed URLs in one batch.
+  const storagePaths = new Set<string>();
+  for (const r of ordered) {
+    const arr = Array.isArray(r.media_urls) ? (r.media_urls as unknown[]) : [];
+    for (const u of arr) {
+      if (typeof u === "string" && u.startsWith("storage:")) {
+        storagePaths.add(u.slice("storage:".length));
+      }
+    }
+  }
+
+  const signedByPath = new Map<string, string>();
+  if (storagePaths.size > 0) {
+    const { data: signed } = await admin.storage
+      .from(BUCKET)
+      .createSignedUrls([...storagePaths], 3600);
+    for (const entry of signed ?? []) {
+      if (entry.path && entry.signedUrl) signedByPath.set(entry.path, entry.signedUrl);
+    }
+  }
+
+  const messages: WebChatMessage[] = ordered.map((r) => {
+    const rawUrls = Array.isArray(r.media_urls) ? (r.media_urls as unknown[]) : [];
+    const mediaUrls = rawUrls
+      .filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+      .map((u) => (u.startsWith("storage:") ? signedByPath.get(u.slice("storage:".length)) ?? "" : u))
+      .filter((u) => /^https?:\/\//i.test(u));
+
+    return {
+      id: r.id,
+      direction: r.direction,
+      body: (r.body ?? "").trim(),
+      mediaUrls,
+      createdAt: r.created_at,
+    };
+  });
+
+  return {
+    phone: contact.phone,
+    hasImessage: !contact.phone.startsWith("web:"),
+    messages,
+  };
+}
+
+/**
+ * Send a text and/or photo message to Flock from the web app (`/chat`), running
+ * the exact same agent brain and logging directly into the shared `sms_messages`
+ * thread so iPhone iMessage and `sellonflock.com/chat` stay 100% synced.
+ */
+export async function sendWebChatMessage(input: {
+  userId: string;
+  body: string;
+  files?: Array<{ data: Buffer; contentType: string; filename: string }>;
+  mirrorToSms?: boolean;
+}): Promise<{ ok: true; messages: WebChatMessage[] } | { ok: false; error: string }> {
+  const text = input.body.trim();
+  const files = (input.files ?? []).slice(0, 8);
+  if (!text && files.length === 0) {
+    return { ok: false, error: "Type a message or attach a photo first." };
+  }
+
+  const admin = supabaseAdmin();
+  const contact = await resolveWebChatContact(input.userId);
+  const activeSession = await getLatestActiveSession(contact.phone, contact.user_id);
+  const skipSmsPush = input.mirrorToSms !== true;
+
+  // Store lightweight preview copies of attached web-chat images so they render
+  // cleanly in the synced chat thread even after items are created/edited.
+  const storedMediaRefs: string[] = [];
+  const intakeMedia: Array<{ url: string; contentType: string; data: Buffer; filename: string }> = [];
+
+  for (const file of files) {
+    const normalized = await normalizeImageUpload(file.data, file.contentType, file.filename);
+    const previewPath = `${input.userId}/webchat/${randomUUID()}${normalized.ext}`;
+    const { error: upErr } = await admin.storage.from(BUCKET).upload(previewPath, normalized.data, {
+      contentType: normalized.contentType,
+      upsert: false,
+    });
+    if (!upErr) {
+      storedMediaRefs.push(`storage:${previewPath}`);
+    }
+    intakeMedia.push({
+      url: `storage:${previewPath}`,
+      contentType: normalized.contentType,
+      data: normalized.data,
+      filename: file.filename || `photo${normalized.ext}`,
+    });
+  }
+
+  const claim = await logSms({
+    userId: contact.user_id,
+    sessionId: activeSession?.id ?? null,
+    phone: contact.phone,
+    direction: "inbound",
+    twilioSid: `web-${randomUUID()}`,
+    body: text,
+    mediaUrls: storedMediaRefs,
+  });
+
+  await admin
+    .from("sms_contacts")
+    .update({ last_inbound_at: new Date().toISOString() })
+    .eq("id", contact.id);
+
+  await webChatDeliveryCtx.run({ skipSmsPush }, async () => {
+    if (intakeMedia.length > 0) {
+      if (contact.onboarding_stage === "ask_channels") {
+        await admin
+          .from("sms_contacts")
+          .update({ onboarding_stage: "done" })
+          .eq("id", contact.id);
+      }
+      await processMediaIntake(contact, activeSession, intakeMedia, text);
+      return;
+    }
+
+    let hasPending2fa = false;
+    try {
+      const { count } = await admin
+        .from("vault_credentials")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", contact.user_id)
+        .eq("session_status", "needs_2fa");
+      hasPending2fa = (count ?? 0) > 0;
+    } catch {
+      // ignore
+    }
+
+    const cmd = parseSmsCommand(text, {
+      hasPendingOffer: Boolean(activeSession?.last_offer_message_id),
+      hasPending2fa,
+      currentChannels: activeSession?.channels ?? contact.default_channels,
+    });
+
+    if (cmd.kind === "verify_code") {
+      const reply = await handleVerifyCode(contact, cmd.code, cmd.channel);
+      await sendAndLogSms(contact.user_id, contact.phone, reply, activeSession?.id ?? null);
+      return;
+    }
+
+    await runAgentTurn(contact, activeSession, text, claim.id);
+  });
+
+  const fresh = await getWebChatHistory(input.userId, 80);
+  return { ok: true, messages: fresh.messages };
 }

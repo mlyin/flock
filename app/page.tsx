@@ -396,6 +396,7 @@ export default async function Inventory({
 
                     <td data-cell="channels" data-label="Channels">
                       <ChannelActions
+                        itemId={item.id}
                         states={item.listings.map((l) => ({
                           channel: l.channel,
                           listingId: l.id,
