@@ -152,6 +152,7 @@ async function runScheduledAutomation(request: NextRequest) {
     sharesQueued: 0,
     offersQueued: 0,
     priceDropsApplied: 0,
+    priceDropAlertsSent: 0,
     skipped: 0,
     sessionChecksQueued: 0,
     reauthAlertsSent: 0,
@@ -239,14 +240,29 @@ async function runScheduledAutomation(request: NextRequest) {
 
     // 1. Scheduled floor-safe price drops (runs before refresh so updated price is reflected).
     const droppedListingIds = new Set<string>();
+    const droppedByItem = new Map<
+      string,
+      {
+        title: string;
+        oldPrice: number;
+        nextPrice: number;
+        floorPrice: number;
+        clampedToFloor: boolean;
+        channels: Channel[];
+      }
+    >();
     if (rules.autoPriceDropEnabled) {
+      // Allow a 2-hour cron jitter grace window for daily (1-day) drops so a
+      // 14:00 UTC daily run never skips a listing updated at 14:01 yesterday.
+      const effectiveDropDays =
+        rules.priceDropEveryDays === 1 ? 22 / 24 : rules.priceDropEveryDays;
       const dueForDrop = findStaleListingsForRefresh(
         liveListings.map((l) => ({
           ...l,
           postedAt: l.posted_at,
           lastRefreshedAt: l.last_refreshed_at,
         })),
-        rules.priceDropEveryDays,
+        effectiveDropDays,
         nowMs
       );
 
@@ -287,9 +303,33 @@ async function runScheduledAutomation(request: NextRequest) {
           continue;
         }
 
+        await admin
+          .from("items")
+          .update({ list_price: drop.nextPrice })
+          .eq("id", listing.item_id)
+          .eq("user_id", userId);
+
         droppedListingIds.add(listing.id);
         dropsThisUser++;
         totals.priceDropsApplied++;
+
+        const prevSummary = droppedByItem.get(listing.item_id);
+        if (prevSummary) {
+          if (!prevSummary.channels.includes(listing.channel)) {
+            prevSummary.channels.push(listing.channel);
+          }
+          prevSummary.nextPrice = Math.min(prevSummary.nextPrice, drop.nextPrice);
+          prevSummary.clampedToFloor = prevSummary.clampedToFloor || drop.clampedToFloor;
+        } else {
+          droppedByItem.set(listing.item_id, {
+            title,
+            oldPrice: askPrice,
+            nextPrice: drop.nextPrice,
+            floorPrice,
+            clampedToFloor: drop.clampedToFloor,
+            channels: [listing.channel],
+          });
+        }
 
         if (!busyRefreshIds.has(listing.id)) {
           await admin.from("node_tasks").insert({
@@ -524,6 +564,50 @@ async function runScheduledAutomation(request: NextRequest) {
 
     if (runLogs.length > 0) {
       await admin.from("automation_runs").insert(runLogs);
+    }
+
+    // Daily iMessage/SMS ping whenever scheduled auto-markdowns lowered any prices.
+    if (droppedByItem.size > 0) {
+      try {
+        const { data: contacts } = await admin
+          .from("sms_contacts")
+          .select("phone, last_inbound_at")
+          .eq("user_id", userId)
+          .order("last_inbound_at", { ascending: false })
+          .limit(1);
+        const phone = (contacts?.[0] as { phone?: string } | undefined)?.phone;
+        if (phone) {
+          const lines = [...droppedByItem.values()].slice(0, 8).map((d) => {
+            const chNames = d.channels
+              .map((c) => (c === "facebook" ? "FB" : CHANNEL_LABEL[c]))
+              .join(", ");
+            const floorNote = d.clampedToFloor ? " (at floor)" : ` (floor $${Math.round(d.floorPrice)})`;
+            return `- ${d.title} (${chNames}): $${Math.round(d.oldPrice)} -> $${Math.round(d.nextPrice)}${floorNote}`;
+          });
+          const smsBody = [
+            `Flock ${rules.priceDropEveryDays === 1 ? "daily " : ""}price drop update (-${rules.priceDropPct}%):`,
+            ...lines,
+            "Your cloud browser is updating the live listings now.",
+          ].join("\n");
+          const sent = await sendSms(phone, smsBody);
+          if (sent.ok) {
+            totals.priceDropAlertsSent++;
+            await admin.from("sms_messages").insert({
+              user_id: userId,
+              phone,
+              direction: "outbound",
+              twilio_sid: sent.sid ?? null,
+              body: smsBody,
+              media_urls: [],
+            });
+          }
+        }
+      } catch (err) {
+        console.warn(
+          "[flock/cron/automation] daily price drop SMS ping warning:",
+          err instanceof Error ? err.message : String(err)
+        );
+      }
     }
 
     await admin

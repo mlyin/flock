@@ -128,13 +128,13 @@ export const DEFAULT_AUTOMATION_RULES: AutomationRules = {
   lastRunAt: null,
 };
 
-/** Bounds matching the SQL CHECK constraints in 0046_listing_automation.sql. */
+/** Bounds matching the SQL CHECK constraints in 0046/0050 listing automation. */
 export const AUTOMATION_RULE_LIMITS = {
   refreshIntervalDays: { min: 1, max: 90 },
   shareCadenceHours: { min: 1, max: 72 },
   offerDiscountPct: { min: 5, max: 50 },
   priceDropPct: { min: 1, max: 40 },
-  priceDropEveryDays: { min: 3, max: 90 },
+  priceDropEveryDays: { min: 1, max: 90 },
   autoAcceptPctOfAsk: { min: 50, max: 100 },
 } as const;
 

@@ -82,6 +82,13 @@ export type AgentStateSnapshot = {
     recommended: Channel[];
     headline: string;
   } | null;
+  automationRules?: {
+    autoPriceDropEnabled: boolean;
+    priceDropPct: number;
+    priceDropEveryDays: number;
+    autoRefreshEnabled: boolean;
+    autoOfferLikersEnabled: boolean;
+  };
 };
 
 export type AgentToolExecutors = {
@@ -104,6 +111,7 @@ export type AgentToolExecutors = {
     channels?: Channel[];
   }) => Promise<Record<string, unknown>>;
   publishCurrentItem: (opts: {
+    itemQuery?: string;
     askPrice?: number;
     floorPrice?: number;
     channels?: Channel[];
@@ -151,9 +159,18 @@ export type AgentToolExecutors = {
     shippingNote?: string;
   }) => Promise<Record<string, unknown>>;
   addReferencePhotos?: (input: {
+    itemQuery?: string;
     count?: number;
     query?: string;
     sourceUrl?: string;
+  }) => Promise<Record<string, unknown>>;
+  configureAutopilot?: (input: {
+    autoPriceDropEnabled?: boolean;
+    priceDropPct?: number;
+    priceDropEveryDays?: number;
+    autoRefreshEnabled?: boolean;
+    autoOfferLikersEnabled?: boolean;
+    offerDiscountPct?: number;
   }) => Promise<Record<string, unknown>>;
 };
 
@@ -254,10 +271,15 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
     type: "function",
     name: "publish_current_item",
     description:
-      "Draft per-channel copy and queue cross-listings for the active draft item on the seller's cloud browser. ONLY call this once the seller agrees or asks to list/post it.",
+      "Draft per-channel copy and queue cross-listings for the active draft item OR any specific item from `recentItems` (pass `item_query` like 'LED mask', 'RF device', or a SKU) on the seller's cloud browser. ONLY call this once the seller agrees or asks to list/post it.",
     parameters: {
       type: "object",
       properties: {
+        item_query: {
+          type: "string",
+          description:
+            "Optional item name/keyword (e.g. 'LED mask', 'RF device', 'jeans') to target any draft or item in `recentItems`, not just the most recent one.",
+        },
         ask_price: { type: "number", description: "Optional final ask price override in USD." },
         floor_price: { type: "number", description: "Optional final floor price override in USD." },
         channels: {
@@ -455,10 +477,14 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
     type: "function",
     name: "add_reference_photos",
     description:
-      "Search the official brand or retailer website for clean studio product reference photos of the current item, verify they visually match, and attach them AFTER the seller's real cover photo so the real photo stays photo #1. Call this whenever the seller asks to include/add website, official, or reference photos (or pastes a product URL).",
+      "Search the official brand or retailer website for clean studio product reference photos of the current item (or any item named via `item_query`), verify they visually match, and attach them AFTER the seller's real cover photo so the real photo stays photo #1. Call this whenever the seller asks to include/add website, official, or reference photos (or pastes a product URL).",
     parameters: {
       type: "object",
       properties: {
+        item_query: {
+          type: "string",
+          description: "Optional item name/keyword (e.g. 'LED mask', 'RF device') if targeting another item from `recentItems`.",
+        },
         count: {
           type: "number",
           description: "How many reference photos to attach (1 to 4, default 3).",
@@ -470,6 +496,41 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
         source_url: {
           type: "string",
           description: "Optional official brand or retailer product page HTTPS URL if the seller pasted one.",
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "configure_autopilot",
+    description:
+      "Turn ON/OFF or configure scheduled background Autopilot rules — including the DAILY auto-markdown timer (`auto_price_drop_enabled: true`, `price_drop_every_days: 1`, `price_drop_pct: 5`) that runs every day at 9 AM ET, lowers prices down to each item's floor, updates live marketplace prices, and pings the seller via iMessage with every price drop.",
+    parameters: {
+      type: "object",
+      properties: {
+        auto_price_drop_enabled: {
+          type: "boolean",
+          description: "Enable or disable automatic scheduled floor-safe price drops.",
+        },
+        price_drop_pct: {
+          type: "number",
+          description: "Percentage to drop each time (1 to 40, default 5).",
+        },
+        price_drop_every_days: {
+          type: "number",
+          description: "How often to drop prices in days (1 = daily, up to 90).",
+        },
+        auto_refresh_enabled: {
+          type: "boolean",
+          description: "Enable or disable automatic listing refreshes.",
+        },
+        auto_offer_likers_enabled: {
+          type: "boolean",
+          description: "Enable or disable automatic floor-safe Offers to Likers.",
+        },
+        offer_discount_pct: {
+          type: "number",
+          description: "Offer-to-Likers discount percentage (5 to 50).",
         },
       },
     },
@@ -494,8 +555,9 @@ export function buildSmsAgentSystemInstruction(state: AgentStateSnapshot): strin
     "- NEVER ask for or accept a password in chat. If they try to share a password, ask about Google/Apple SSO, or ask to connect an existing account, call `get_vault_link` and mention they can tap Continue with Google/Apple once inside Flock (no password saved) or save an email/password encrypted in Vault.",
     "- Always use tools for real actions and live numbers — NEVER invent prices, fee math, listing URLs, or claim an item was posted/updated/sold without calling the matching tool.",
     "- Only call `publish_current_item` when the seller clearly says to list/post it (e.g. 'yeah send it', 'post it', 'go ahead', 'looks good', 'post to facebook', 'retry facebook'). If they only tweak details or prices, call `update_current_item` and ask if it looks good to put up.",
-    "- AUTO-PUBLISH & RETRIES: Both eBay and Facebook Marketplace auto-publish end-to-end — NEVER tell the seller that Facebook requires tapping Publish manually. Whenever the seller asks to post or retry a channel (even if `activeDraft.stage` is already 'listed' or an earlier message mentioned 'Finish in 1 click'), ALWAYS call `publish_current_item` with that channel so Flock re-queues and auto-publishes it.",
+    "- AUTO-PUBLISH & MULTI-ITEM: Both eBay and Facebook Marketplace auto-publish end-to-end — NEVER tell the seller that Facebook requires tapping Publish manually, and NEVER claim you can't switch to another draft in `recentItems`. Pass `item_query` (e.g. 'LED mask') to `publish_current_item` or `add_reference_photos` to act on ANY item in `recentItems` (you can call them multiple times in one turn if the seller asks to post both!).",
     "- WEBSITE REFERENCE PHOTOS: You CAN fetch official product reference photos from the brand or retailer website! Whenever the seller asks to include/add official, stock, or website reference photos (or pastes a product link), call `add_reference_photos` immediately — it attaches verified studio photos AFTER the seller's real cover photo so their real photo still leads. If they ask to add reference photos AND post/list the item, call `add_reference_photos` first and then `publish_current_item`.",
+    "- DAILY AUTO-MARKDOWN TIMER: Flock HAS a real daily scheduled auto-markdown cron (runs daily at 9 AM ET, strictly floor-protected, updates live eBay/FB/marketplace prices, and texts the seller a daily summary ping whenever prices drop). Whenever the seller asks to automatically lower prices daily/on a schedule and ping them, call `configure_autopilot` right away (e.g. `auto_price_drop_enabled: true, price_drop_every_days: 1, price_drop_pct: 5` or their chosen %). NEVER claim you don't have a daily auto-markdown timer.",
     "- If a marketplace is waiting on a 2FA code (`needs_2fa`) and the seller sends a code, call `submit_verification_code` immediately.",
     "- If the seller asks to accept a buyer offer that nets LESS than their floor, double-check once unless they explicitly said to take it anyway.",
     "- Include any returned 1-click URL verbatim on its own line so iMessage renders a clean tappable link.",
@@ -678,6 +740,10 @@ export async function runConversationalSmsAgent(input: {
           case "publish_current_item": {
             const rawChannels = cleanChannelsArg(args.channels)?.filter((c) => !isConsignment(c));
             toolResult = await input.tools.publishCurrentItem({
+              itemQuery:
+                typeof args.item_query === "string" && args.item_query.trim()
+                  ? args.item_query.trim()
+                  : undefined,
               askPrice: cleanNumberArg(args.ask_price),
               floorPrice: cleanNumberArg(args.floor_price),
               channels: rawChannels && rawChannels.length > 0 ? rawChannels : undefined,
@@ -797,6 +863,10 @@ export async function runConversationalSmsAgent(input: {
           case "add_reference_photos": {
             toolResult = input.tools.addReferencePhotos
               ? await input.tools.addReferencePhotos({
+                  itemQuery:
+                    typeof args.item_query === "string" && args.item_query.trim()
+                      ? args.item_query.trim()
+                      : undefined,
                   count: cleanNumberArg(args.count),
                   query: typeof args.query === "string" && args.query.trim() ? args.query.trim() : undefined,
                   sourceUrl:
@@ -805,6 +875,28 @@ export async function runConversationalSmsAgent(input: {
                       : undefined,
                 })
               : { ok: false, error: "Website reference photo search is unavailable." };
+            break;
+          }
+          case "configure_autopilot": {
+            toolResult = input.tools.configureAutopilot
+              ? await input.tools.configureAutopilot({
+                  autoPriceDropEnabled:
+                    typeof args.auto_price_drop_enabled === "boolean"
+                      ? args.auto_price_drop_enabled
+                      : undefined,
+                  priceDropPct: cleanNumberArg(args.price_drop_pct),
+                  priceDropEveryDays: cleanNumberArg(args.price_drop_every_days),
+                  autoRefreshEnabled:
+                    typeof args.auto_refresh_enabled === "boolean"
+                      ? args.auto_refresh_enabled
+                      : undefined,
+                  autoOfferLikersEnabled:
+                    typeof args.auto_offer_likers_enabled === "boolean"
+                      ? args.auto_offer_likers_enabled
+                      : undefined,
+                  offerDiscountPct: cleanNumberArg(args.offer_discount_pct),
+                })
+              : { ok: false, error: "Autopilot schedule configuration is unavailable." };
             break;
           }
           default:

@@ -368,7 +368,8 @@ describe("rule validation, mapping, and due helpers", () => {
     expect(validateAutomationRulesPatch({ shareCadenceHours: 73 }).ok).toBe(false);
     expect(validateAutomationRulesPatch({ offerDiscountPct: 4 }).ok).toBe(false);
     expect(validateAutomationRulesPatch({ priceDropPct: 41 }).ok).toBe(false);
-    expect(validateAutomationRulesPatch({ priceDropEveryDays: 2 }).ok).toBe(false);
+    expect(validateAutomationRulesPatch({ priceDropEveryDays: 0 }).ok).toBe(false);
+    expect(validateAutomationRulesPatch({ priceDropEveryDays: 1 }).ok).toBe(true);
     expect(validateAutomationRulesPatch({ autoAcceptPctOfAsk: 49 }).ok).toBe(false);
     expect(validateAutomationRulesPatch({ offerDiscountPct: 10.5 }).ok).toBe(false);
   });

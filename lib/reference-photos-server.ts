@@ -495,6 +495,7 @@ export async function attachReferencePhotosForItem(input: {
   );
 
   const uploadedIds: string[] = [];
+  let lastDbOrStorageErr: string | null = null;
   for (let i = 0; i < selected.length; i++) {
     const img = selected[i];
     const key = `${input.userId}/${input.itemId}/ref-${randomUUID()}.jpg`;
@@ -502,7 +503,11 @@ export async function attachReferencePhotosForItem(input: {
       contentType: "image/jpeg",
       upsert: false,
     });
-    if (upErr) continue;
+    if (upErr) {
+      lastDbOrStorageErr = upErr.message;
+      console.warn("[flock/reference-photos] storage upload failed:", upErr.message);
+      continue;
+    }
 
     const { data: row, error: insErr } = await admin
       .from("photos")
@@ -513,19 +518,27 @@ export async function attachReferencePhotosForItem(input: {
         role: photos.length === 0 && i === 0 ? "hero" : "detail",
         sort_order: maxSortOrder + 1 + i,
         bytes: img.jpeg.byteLength,
-        width: img.width,
-        height: img.height,
       })
       .select("id")
       .single();
 
-    if (!insErr && row?.id) {
+    if (insErr) {
+      lastDbOrStorageErr = insErr.message;
+      console.warn("[flock/reference-photos] photos insert failed:", insErr.message);
+      continue;
+    }
+    if (row?.id) {
       uploadedIds.push(row.id as string);
     }
   }
 
   if (uploadedIds.length === 0) {
-    return { ok: false, error: "Couldn't save the website reference photos to storage." };
+    return {
+      ok: false,
+      error: lastDbOrStorageErr
+        ? `Couldn't save the website reference photos: ${lastDbOrStorageErr}`
+        : "Couldn't save the website reference photos to storage.",
+    };
   }
 
   return {

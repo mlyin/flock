@@ -1363,20 +1363,43 @@ async function handleNodeTask(context, task) {
 
       const title = typeof task.payload?.title === "string" ? task.payload.title.trim() : "";
       const price = Number(task.payload?.price);
+      const priceDropFrom = Number(task.payload?.priceDropFrom);
+      const isPriceDrop =
+        Number.isFinite(priceDropFrom) &&
+        Number.isFinite(price) &&
+        price > 0 &&
+        price < priceDropFrom;
 
-      const prompt = [
-        `Refresh or bump this active listing on ${task.channel} so it moves back to the top of search feeds, WITHOUT changing its price or photos.`,
-        listingUrl ? `Listing URL: ${listingUrl}` : `Starting from your seller closet (${startUrl}), locate this active listing first.`,
-        title ? `Listing title: ${title}` : null,
-        Number.isFinite(price) && price > 0 ? `Current price (keep unchanged): $${price}` : null,
-        "How to refresh by marketplace: on Poshmark, use Copy Listing/Replace ONLY if the listing is 60+ days old (under 60 days, use Share to Followers so 'Just In' isn't wasted); on Depop, edit+save bump is deprecated so use Copy/Relist if available (or Edit -> Save if no relist button exists) without changing price or photos; on Grailed, click free Bump ONLY if available without a forced price drop (free bumps are 7-day-gated for the first 30 days — if Bump requires a price drop, do NOT drop the price, reply BLOCKED: Grailed bump requires price drop); on Mercari, Edit -> Update without lowering price (never click Promote if it forces a price drop); on eBay / Facebook / Vinted / Vestiaire, Edit -> Save / Renew / Relist.",
-        "NEVER lower the price or remove/alter photos.",
-        "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then refresh the listing.",
-        "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA, SMS/email 2FA, sold/missing listing, or forced price drop blocks you, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
-        "Once the refresh/bump/save succeeds and is confirmed on screen, reply: DONE: listing refreshed",
-      ]
-        .filter(Boolean)
-        .join("\n");
+      const prompt = isPriceDrop
+        ? [
+            `Lower the price on this active listing on ${task.channel} from $${priceDropFrom} to $${price} using visual pixel clicks.`,
+            listingUrl
+              ? `Listing URL: ${listingUrl}`
+              : `Starting from your seller listings (${startUrl}), locate this active listing first.`,
+            title ? `Listing title: ${title}` : null,
+            `Old price: $${priceDropFrom}`,
+            `New target price: $${price}`,
+            "Steps: open the listing's Edit / Revise form (on eBay click Revise your item -> update Buy It Now price -> Revise it; on Facebook Marketplace click the '...' menu or Edit listing -> update Price -> Update; on Depop/Poshmark/Mercari/Grailed/Vinted click Edit -> update Price -> Save).",
+            "Do NOT delete the listing or remove photos — only change the price to $" + price + " and save.",
+            "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then finish updating the price.",
+            "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA, SMS/email 2FA, or a sold/missing listing blocks you, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
+            `Once the new price ($${price}) is saved and confirmed on screen, reply: DONE: price updated to $${price}`,
+          ]
+            .filter(Boolean)
+            .join("\n")
+        : [
+            `Refresh or bump this active listing on ${task.channel} so it moves back to the top of search feeds, WITHOUT changing its price or photos.`,
+            listingUrl ? `Listing URL: ${listingUrl}` : `Starting from your seller closet (${startUrl}), locate this active listing first.`,
+            title ? `Listing title: ${title}` : null,
+            Number.isFinite(price) && price > 0 ? `Current price (keep unchanged): $${price}` : null,
+            "How to refresh by marketplace: on Poshmark, use Copy Listing/Replace ONLY if the listing is 60+ days old (under 60 days, use Share to Followers so 'Just In' isn't wasted); on Depop, edit+save bump is deprecated so use Copy/Relist if available (or Edit -> Save if no relist button exists) without changing price or photos; on Grailed, click free Bump ONLY if available without a forced price drop (free bumps are 7-day-gated for the first 30 days — if Bump requires a price drop, do NOT drop the price, reply BLOCKED: Grailed bump requires price drop); on Mercari, Edit -> Update without lowering price (never click Promote if it forces a price drop); on eBay / Facebook / Vinted / Vestiaire, Edit -> Save / Renew / Relist.",
+            "NEVER lower the price or remove/alter photos.",
+            "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then refresh the listing.",
+            "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA, SMS/email 2FA, sold/missing listing, or forced price drop blocks you, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
+            "Once the refresh/bump/save succeeds and is confirmed on screen, reply: DONE: listing refreshed",
+          ]
+            .filter(Boolean)
+            .join("\n");
 
       const { signal, currentUrl } = await runPixelLoop(page, {
         startUrl,

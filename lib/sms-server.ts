@@ -23,6 +23,11 @@ import {
   buildAutoOnboardSmsSummary,
   DEFAULT_AUTO_ONBOARD_CHANNELS,
 } from "./auto-onboard";
+import {
+  rowToAutomationRules,
+  validateAutomationRulesPatch,
+  type AutomationRulesRow,
+} from "./automation";
 import { autoCreateMarketplaceAccountsForUser } from "./auto-onboard-server";
 import { queueAutoCompsForItems } from "./auto-comps-server";
 import { recommendChannelsForGarment } from "./channel-recommend";
@@ -2592,49 +2597,57 @@ async function runAgentTurn(
 
   try {
     // 1. Load live seller context & recent conversation history in parallel.
-    const [historyRes, vaultRes, profileRes, nodeRes, itemsRes, identityRes, addrRes] = await Promise.all([
-      admin
-        .from("sms_messages")
-        .select("id, direction, body, media_urls")
-        .eq("phone", contact.phone)
-        .eq("user_id", contact.user_id)
-        .order("created_at", { ascending: false })
-        .limit(16),
-      admin
-        .from("vault_credentials")
-        .select("channel, session_status, last_error")
-        .eq("user_id", contact.user_id),
-      admin
-        .from("profiles")
-        .select("display_name, email, preferred_channels, onboarded_at")
-        .eq("id", contact.user_id)
-        .maybeSingle(),
-      admin
-        .from("nodes")
-        .select("id, status, url")
-        .eq("user_id", contact.user_id)
-        .in("status", ["ready", "paused"])
-        .maybeSingle(),
-      admin
-        .from("items")
-        .select("id, title, status, list_price, floor_price, listings (id, channel, status, price, url)")
-        .eq("user_id", contact.user_id)
-        .order("created_at", { ascending: false })
-        .limit(10),
-      admin
-        .from("seller_identities")
-        .select("handle, display_name, forward_email, phone, ship_from_zip, default_floor_pct, shipping_note")
-        .eq("user_id", contact.user_id)
-        .maybeSingle(),
-      admin
-        .from("addresses")
-        .select("id, name, line1, city, state, postcode, phone")
-        .eq("user_id", contact.user_id)
-        .order("is_default", { ascending: false })
-        .order("created_at", { ascending: true })
-        .limit(1)
-        .maybeSingle(),
-    ]);
+    const [historyRes, vaultRes, profileRes, nodeRes, itemsRes, identityRes, addrRes, rulesRes] =
+      await Promise.all([
+        admin
+          .from("sms_messages")
+          .select("id, direction, body, media_urls")
+          .eq("phone", contact.phone)
+          .eq("user_id", contact.user_id)
+          .order("created_at", { ascending: false })
+          .limit(16),
+        admin
+          .from("vault_credentials")
+          .select("channel, session_status, last_error")
+          .eq("user_id", contact.user_id),
+        admin
+          .from("profiles")
+          .select("display_name, email, preferred_channels, onboarded_at")
+          .eq("id", contact.user_id)
+          .maybeSingle(),
+        admin
+          .from("nodes")
+          .select("id, status, url")
+          .eq("user_id", contact.user_id)
+          .in("status", ["ready", "paused"])
+          .maybeSingle(),
+        admin
+          .from("items")
+          .select("id, title, status, list_price, floor_price, listings (id, channel, status, price, url)")
+          .eq("user_id", contact.user_id)
+          .order("created_at", { ascending: false })
+          .limit(10),
+        admin
+          .from("seller_identities")
+          .select("handle, display_name, forward_email, phone, ship_from_zip, default_floor_pct, shipping_note")
+          .eq("user_id", contact.user_id)
+          .maybeSingle(),
+        admin
+          .from("addresses")
+          .select("id, name, line1, city, state, postcode, phone")
+          .eq("user_id", contact.user_id)
+          .order("is_default", { ascending: false })
+          .order("created_at", { ascending: true })
+          .limit(1)
+          .maybeSingle(),
+        admin
+          .from("automation_rules")
+          .select(
+            "auto_refresh_enabled, auto_offer_likers_enabled, auto_price_drop_enabled, price_drop_pct, price_drop_every_days"
+          )
+          .eq("user_id", contact.user_id)
+          .maybeSingle(),
+      ]);
 
     const historyRows = ((historyRes.data ?? []) as Array<{
       id: string;
@@ -2835,16 +2848,48 @@ async function runAgentTurn(
         defaultFloorPct: setupFloorPct,
       },
       recommendedForDraft,
+      automationRules: (() => {
+        const r = rowToAutomationRules(rulesRes.data as AutomationRulesRow | null);
+        return {
+          autoPriceDropEnabled: r.autoPriceDropEnabled,
+          priceDropPct: r.priceDropPct,
+          priceDropEveryDays: r.priceDropEveryDays,
+          autoRefreshEnabled: r.autoRefreshEnabled,
+          autoOfferLikersEnabled: r.autoOfferLikersEnabled,
+        };
+      })(),
     };
 
-    // Helper: match an item by natural query ("jacket", "jeans") or fall back to active draft.
+    // Helper: match an item by natural query ("led mask", "rf device", "jeans") or fall back to active draft.
     const resolveTargetItem = async (query?: string): Promise<ItemRow | null> => {
       if (query && query.trim()) {
         const needle = query.trim().toLowerCase();
-        const hit = recentItemsRaw.find(
+        const exact = recentItemsRaw.find(
           (it) => it.status !== "sold" && it.title.toLowerCase().includes(needle)
         );
-        if (hit) return getItemById(contact.user_id, hit.id);
+        if (exact) return getItemById(contact.user_id, exact.id);
+
+        const tokens = needle.split(/[^a-z0-9]+/i).filter((t) => t.length >= 2);
+        if (tokens.length > 0) {
+          const allTokens = recentItemsRaw.find(
+            (it) =>
+              it.status !== "sold" &&
+              tokens.every((tok) => it.title.toLowerCase().includes(tok))
+          );
+          if (allTokens) return getItemById(contact.user_id, allTokens.id);
+
+          // Partial best-token overlap fallback
+          let best: { id: string; score: number } | null = null;
+          for (const it of recentItemsRaw) {
+            if (it.status === "sold") continue;
+            const hay = it.title.toLowerCase();
+            const score = tokens.filter((tok) => hay.includes(tok)).length;
+            if (score > 0 && (!best || score > best.score)) {
+              best = { id: it.id, score };
+            }
+          }
+          if (best) return getItemById(contact.user_id, best.id);
+        }
       }
       if (activeSession?.item_id) {
         return getItemById(contact.user_id, activeSession.item_id);
@@ -2993,22 +3038,42 @@ async function runAgentTurn(
       },
 
       publishCurrentItem: async (opts) => {
-        if (!activeSession?.item_id) {
-          return { ok: false, error: "No draft item is ready to post yet — ask for a photo first." };
+        const item = await resolveTargetItem(opts.itemQuery);
+        if (!item) {
+          return { ok: false, error: "No matching item is ready to post yet — send a photo first." };
         }
-        const item = await getItemById(contact.user_id, activeSession.item_id);
-        if (!item) return { ok: false, error: "Couldn't find that item." };
 
-        const ask = opts.askPrice ?? num(activeSession.suggested_price) ?? num(item.list_price) ?? 40;
+        const isSessionItem = activeSession?.item_id === item.id;
+        const ask =
+          opts.askPrice ??
+          (isSessionItem ? num(activeSession?.suggested_price) : null) ??
+          num(item.list_price) ??
+          40;
         const floor = Math.min(
           ask,
-          opts.floorPrice ?? num(activeSession.floor_price) ?? num(item.floor_price) ?? Math.round(ask * 0.8)
+          opts.floorPrice ??
+            (isSessionItem ? num(activeSession?.floor_price) : null) ??
+            num(item.floor_price) ??
+            Math.round(ask * 0.8)
         );
-        const channels = opts.channels?.length
+
+        const rec = recommendChannelsForGarment({
+          title: item.title,
+          brand: item.brand,
+          category: item.category,
+          condition: item.condition,
+          department: item.department,
+          material: item.material,
+          estimatedPrice: ask,
+          styleCode: item.style_code,
+        });
+        const channels: Channel[] = opts.channels?.length
           ? opts.channels
-          : activeSession.channels?.length
-            ? activeSession.channels
-            : contact.default_channels;
+          : rec.tier === "general_goods"
+            ? ["ebay", "facebook"]
+            : isSessionItem && activeSession?.channels?.length
+              ? activeSession.channels
+              : contact.default_channels;
 
         await admin
           .from("items")
@@ -3017,39 +3082,60 @@ async function runAgentTurn(
           .eq("user_id", contact.user_id);
 
         const refreshed = (await getItemById(contact.user_id, item.id)) ?? item;
-        const { queued, hasNode } = await draftAndQueueChannels(contact.user_id, refreshed, channels, ask);
+        const { queued, skipped, hasNode } = await draftAndQueueChannels(
+          contact.user_id,
+          refreshed,
+          channels,
+          ask
+        );
 
-        await admin
-          .from("sms_sessions")
-          .update({
-            stage: "queued",
-            suggested_price: ask,
-            floor_price: floor,
-            channels: queued.length ? queued : channels,
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", activeSession.id);
+        const { data: liveNow } = await admin
+          .from("listings")
+          .select("channel, url, price")
+          .eq("item_id", item.id)
+          .eq("user_id", contact.user_id)
+          .eq("status", "live");
+
+        if (activeSession?.id && isSessionItem) {
+          await admin
+            .from("sms_sessions")
+            .update({
+              stage: queued.length > 0 ? "queued" : "listed",
+              suggested_price: ask,
+              floor_price: floor,
+              channels: queued.length ? queued : channels,
+              updated_at: new Date().toISOString(),
+            })
+            .eq("id", activeSession.id);
+        }
 
         return {
           ok: true,
           title: item.title,
           askPrice: ask,
           floorPrice: floor,
-          queuedMarketplaces: formatMarketplaceNames(queued.length ? queued : channels),
+          queuedMarketplaces: queued.length > 0 ? formatMarketplaceNames(queued) : null,
+          alreadyLive: (liveNow ?? []).map((l) => ({
+            channel: CHANNEL_LABEL[l.channel as Channel] ?? l.channel,
+            url: l.url,
+            price: Number(l.price),
+          })),
+          skippedChannels: skipped,
           browserOnline: hasNode,
         };
       },
 
       addReferencePhotos: async (opts) => {
-        if (!activeSession?.item_id) {
+        const item = await resolveTargetItem(opts.itemQuery);
+        if (!item) {
           return {
             ok: false,
-            error: "No active item draft yet — send a photo of the item first.",
+            error: "No matching item found — send a photo of the item first.",
           };
         }
         const res = await attachReferencePhotosForItem({
           userId: contact.user_id,
-          itemId: activeSession.item_id,
+          itemId: item.id,
           count: opts.count ?? 3,
           queryOverride: opts.query ?? null,
           sourceUrl: opts.sourceUrl ?? null,
@@ -3057,6 +3143,7 @@ async function runAgentTurn(
         if (!res.ok) return { ok: false, error: res.error };
         return {
           ok: true,
+          title: item.title,
           added: res.added,
           totalPhotos: res.totalPhotos,
           source: res.sourceName || res.sourceDomain || "the product website",
@@ -3179,6 +3266,35 @@ async function runAgentTurn(
             .eq("item_id", item.id)
             .eq("user_id", contact.user_id)
             .in("status", ["draft", "live"]);
+
+          // Queue live marketplace price updates on the cloud browser whenever price actually dropped.
+          if (nextAsk < currentAsk) {
+            const { data: liveListings } = await admin
+              .from("listings")
+              .select("id, channel, url, title")
+              .eq("item_id", item.id)
+              .eq("user_id", contact.user_id)
+              .eq("status", "live");
+
+            for (const liveRow of liveListings ?? []) {
+              const ch = liveRow.channel as Channel;
+              if (isConsignment(ch)) continue;
+              await admin.from("node_tasks").insert({
+                user_id: contact.user_id,
+                kind: "refresh_listing",
+                channel: ch,
+                item_id: item.id,
+                listing_id: liveRow.id as string,
+                payload: {
+                  url: (liveRow.url as string | null) ?? null,
+                  title: (liveRow.title as string | null) ?? item.title,
+                  price: nextAsk,
+                  priceDropFrom: currentAsk,
+                },
+                status: "queued",
+              });
+            }
+          }
 
           if (activeSession?.item_id === item.id) {
             await admin
@@ -3501,6 +3617,49 @@ async function runAgentTurn(
           skippedFloor,
           discountPct,
           autopilotUrl: link ?? `${siteUrl}/autopilot`,
+        };
+      },
+
+      configureAutopilot: async (input) => {
+        const validated = validateAutomationRulesPatch({
+          autoPriceDropEnabled: input.autoPriceDropEnabled,
+          priceDropPct: input.priceDropPct !== undefined ? Math.round(input.priceDropPct) : undefined,
+          priceDropEveryDays:
+            input.priceDropEveryDays !== undefined ? Math.round(input.priceDropEveryDays) : undefined,
+          autoRefreshEnabled: input.autoRefreshEnabled,
+          autoOfferLikersEnabled: input.autoOfferLikersEnabled,
+          offerDiscountPct:
+            input.offerDiscountPct !== undefined ? Math.round(input.offerDiscountPct) : undefined,
+        });
+        if (!validated.ok) return { ok: false, error: validated.error };
+
+        const now = new Date().toISOString();
+        const { data: saved, error } = await admin
+          .from("automation_rules")
+          .upsert(
+            {
+              user_id: contact.user_id,
+              ...validated.dbPatch,
+              updated_at: now,
+            },
+            { onConflict: "user_id" }
+          )
+          .select(
+            "auto_refresh_enabled, auto_offer_likers_enabled, offer_discount_pct, auto_price_drop_enabled, price_drop_pct, price_drop_every_days"
+          )
+          .single();
+
+        if (error) return { ok: false, error: error.message };
+        const rules = rowToAutomationRules(saved as AutomationRulesRow);
+        return {
+          ok: true,
+          autoPriceDropEnabled: rules.autoPriceDropEnabled,
+          priceDropPct: rules.priceDropPct,
+          priceDropEveryDays: rules.priceDropEveryDays,
+          schedule: "Daily at 9:00 AM ET (floor-protected, updates live marketplace prices, and pings you here via iMessage whenever prices drop)",
+          autoRefreshEnabled: rules.autoRefreshEnabled,
+          autoOfferLikersEnabled: rules.autoOfferLikersEnabled,
+          offerDiscountPct: rules.offerDiscountPct,
         };
       },
 
