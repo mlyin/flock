@@ -613,8 +613,26 @@ async function draftAndQueueChannels(
       listing_id: listingId,
       channel,
     });
-    // Unique partial index rejects duplicate open jobs (23505) — treat as already queued.
-    if (!error || error.code === "23505") {
+    if (!error) {
+      queued.push(channel);
+    } else if (error.code === "23505") {
+      // Unique partial index rejects a second open job. If the existing job is
+      // paused in `needs_seller` or `failed`, re-queue it so texting "retry"
+      // actually runs it again instead of silently sitting paused.
+      await admin
+        .from("fill_jobs")
+        .update({
+          status: "queued",
+          node_id: null,
+          error: null,
+          outcome: null,
+          report_id: null,
+          claimed_at: null,
+          finished_at: null,
+        })
+        .eq("listing_id", listingId)
+        .eq("user_id", userId)
+        .in("status", ["needs_seller", "failed"]);
       queued.push(channel);
     } else {
       skipped.push(channel);
