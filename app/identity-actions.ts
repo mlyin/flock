@@ -992,7 +992,7 @@ export async function getOneTimeSellerSetup(): Promise<OneTimeSellerSetupView> {
       city: "",
       state: "",
       zip: "",
-      defaultFloorPct: 80,
+      defaultFloorPct: 0,
       shippingNote: "",
     };
   }
@@ -1066,10 +1066,10 @@ export async function getOneTimeSellerSetup(): Promise<OneTimeSellerSetupView> {
   const zip = (addr?.postcode ?? idRow?.ship_from_zip ?? "").trim();
   const defaultFloorPct =
     typeof idRow?.default_floor_pct === "number" &&
-    idRow.default_floor_pct >= 40 &&
-    idRow.default_floor_pct <= 99
+    (idRow.default_floor_pct === 0 ||
+      (idRow.default_floor_pct >= 40 && idRow.default_floor_pct <= 99))
       ? idRow.default_floor_pct
-      : 80;
+      : 0;
   const shippingNote = (
     idRow?.shipping_note ??
     (defaultsRes.data as { footer?: string | null } | null)?.footer ??
@@ -1128,7 +1128,14 @@ export async function saveOneTimeSellerSetup(input: {
   const city = (input.city ?? "").trim().slice(0, 80) || null;
   const state = (input.state ?? "").trim().slice(0, 40) || null;
   const zip = (input.zip ?? "").trim().slice(0, 20) || null;
-  const floorPct = Math.min(99, Math.max(40, Math.round(Number(input.defaultFloorPct ?? 80) || 80)));
+  const rawFloor =
+    input.defaultFloorPct !== undefined ? Number(input.defaultFloorPct) : undefined;
+  const floorPct =
+    rawFloor === undefined
+      ? undefined
+      : rawFloor === 0
+        ? 0
+        : Math.min(99, Math.max(40, Math.round(rawFloor || 0)));
   const hasShippingNote = input.shippingNote !== undefined;
   const shippingNote = hasShippingNote
     ? (input.shippingNote ?? "").trim().slice(0, 300) || null
@@ -1147,7 +1154,7 @@ export async function saveOneTimeSellerSetup(input: {
     .from("seller_identities")
     .update({
       phone,
-      default_floor_pct: floorPct,
+      ...(floorPct !== undefined ? { default_floor_pct: floorPct } : {}),
       ...(hasShippingNote ? { shipping_note: shippingNote } : {}),
       ship_from_zip: zip,
       updated_at: now,

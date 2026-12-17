@@ -28,8 +28,16 @@ export default function SellerSetupCard({
   const [city, setCity] = useState(initial.city);
   const [state, setState] = useState(initial.state);
   const [zip, setZip] = useState(initial.zip);
-  const [defaultFloorPct, setDefaultFloorPct] = useState(String(initial.defaultFloorPct));
   const [status, setStatus] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
+
+  const locationSummary = [street, [city, state].filter(Boolean).join(", "), zip]
+    .filter(Boolean)
+    .join(", ");
+  const summaryParts = [
+    fullName || (handle ? `@${handle}` : ""),
+    phone || email,
+    locationSummary,
+  ].filter(Boolean);
 
   function handleSave(e: React.FormEvent) {
     e.preventDefault();
@@ -44,7 +52,6 @@ export default function SellerSetupCard({
         city,
         state,
         zip,
-        defaultFloorPct: Number(defaultFloorPct) || 80,
       });
       if (!res.ok) {
         setStatus({ tone: "bad", text: res.error });
@@ -53,7 +60,7 @@ export default function SellerSetupCard({
       setHandle(res.setup.handle);
       setStatus({
         tone: "ok",
-        text: "Saved — Flock will reuse your profile across new marketplace signups, shipping labels, and auto-negotiation floors.",
+        text: "Saved. Flock will reuse your profile for marketplace signups, shipping labels, and local pickup replies.",
       });
       if (res.setup.complete) setOpen(false);
       router.refresh();
@@ -76,8 +83,8 @@ export default function SellerSetupCard({
           </strong>
           <p className="setup-sub">
             {initial.complete && !open
-              ? `${fullName || `@${handle}`} · ${phone || email} · Ships from ${[city, state, zip].filter(Boolean).join(", ") || zip} · Default floor ${defaultFloorPct}%`
-              : "Fill once — reused for new marketplace signups, prepaid shipping labels, and negotiation floors. Never asks for bank or SSN info."}
+              ? summaryParts.join(" · ")
+              : "Fill once to reuse across marketplace signups, prepaid shipping labels, and local pickup replies. Never asks for bank or SSN info."}
           </p>
         </div>
 
@@ -152,11 +159,11 @@ export default function SellerSetupCard({
             </label>
 
             <label className="setup-field setup-field-wide">
-              <span>Ship-from street address</span>
+              <span>Pickup / ship-from street address</span>
               <input
                 type="text"
                 autoComplete="street-address"
-                placeholder="123 Mercer St, Apt 4B"
+                placeholder="2244 Jackson Ave"
                 value={street}
                 onChange={(e) => setStreet(e.target.value)}
               />
@@ -167,7 +174,7 @@ export default function SellerSetupCard({
               <input
                 type="text"
                 autoComplete="address-level2"
-                placeholder="New York"
+                placeholder="Long Island City"
                 value={city}
                 onChange={(e) => setCity(e.target.value)}
               />
@@ -190,21 +197,9 @@ export default function SellerSetupCard({
                 type="text"
                 autoComplete="postal-code"
                 inputMode="numeric"
-                placeholder="10012"
+                placeholder="11101"
                 value={zip}
                 onChange={(e) => setZip(e.target.value)}
-                required
-              />
-            </label>
-
-            <label className="setup-field">
-              <span>Default negotiation floor (% of ask)</span>
-              <input
-                type="number"
-                min={40}
-                max={99}
-                value={defaultFloorPct}
-                onChange={(e) => setDefaultFloorPct(e.target.value)}
               />
             </label>
           </div>
