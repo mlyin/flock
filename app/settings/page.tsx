@@ -1,7 +1,7 @@
 import Link from "next/link";
 import AddressBook from "@/components/AddressBook";
 import ListingDefaultsForm from "@/components/ListingDefaultsForm";
-import { getCalendarFeeds, getListingDefaults } from "@/app/actions";
+import { getCalendarFeeds, getGoogleCalendarStatus, getListingDefaults } from "@/app/actions";
 import CalendarFeed from "@/components/CalendarFeed";
 import DeleteAccount from "@/components/DeleteAccount";
 import NodeCard from "@/components/NodeCard";
@@ -16,7 +16,12 @@ import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
-export default async function SettingsPage() {
+export default async function SettingsPage({
+  searchParams,
+}: {
+  searchParams?: Promise<{ calendar?: string }>;
+}) {
+  const sp = (await searchParams) ?? {};
   const supabase = await supabaseServer();
   const [{ data }, { data: authData }] = await Promise.all([
     supabase
@@ -29,11 +34,15 @@ export default async function SettingsPage() {
 
   const where = await standing();
   const unverified = unverifiedChannels();
-  const calendarFeeds = await getCalendarFeeds();
-  const listingDefaults = await getListingDefaults();
-  const node = await getNode();
-  const eligibility = await nodeEligibility();
-  const vaultCredentials = await getVaultCredentials();
+  const [calendarFeeds, googleCalState, listingDefaults, node, eligibility, vaultCredentials] =
+    await Promise.all([
+      getCalendarFeeds(),
+      getGoogleCalendarStatus(),
+      getListingDefaults(),
+      getNode(),
+      nodeEligibility(),
+      getVaultCredentials(),
+    ]);
   const hasReadyNode = Boolean(node && node.status === "ready" && !node.tokenRevoked);
 
   return (
@@ -100,10 +109,15 @@ export default async function SettingsPage() {
       <ListingDefaultsForm defaults={listingDefaults} />
 
       <div className="sectionhead">
-        <h2>Calendar</h2>
-        <p>Subscribe your Mac or iPhone to shipping and offer deadlines</p>
+        <h2>Calendar &amp; pickups</h2>
+        <p>Auto-book finalized local pickups to Google Calendar or subscribe to deadlines</p>
       </div>
-      <CalendarFeed feeds={calendarFeeds} />
+      <CalendarFeed
+        feeds={calendarFeeds}
+        googleCalendar={googleCalState.connection}
+        pickups={googleCalState.pickups}
+        calendarNotice={typeof sp.calendar === "string" ? sp.calendar : null}
+      />
 
       <div className="sectionhead">
         <h2>Ship-from addresses</h2>

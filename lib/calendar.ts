@@ -27,6 +27,7 @@ export type CalendarEvent = {
   uid: string;
   title: string;
   description: string;
+  location?: string;
   start: Date;
   end?: Date;
   allDay: boolean;
@@ -267,6 +268,7 @@ export function toIcs(
 
     lines.push(`SUMMARY:${escapeText(event.title)}`);
     if (event.description) lines.push(`DESCRIPTION:${escapeText(event.description)}`);
+    if (event.location) lines.push(`LOCATION:${escapeText(event.location)}`);
     if (event.url) lines.push(`URL:${escapeText(event.url)}`);
 
     if (event.remindMinutesBefore !== null) {
@@ -312,6 +314,17 @@ export type DeadlineInput = {
     channel: Channel;
     title: string;
     sku: string;
+  }>;
+  pickups?: Array<{
+    id: string;
+    scheduledAt: string;
+    durationMinutes?: number;
+    channel: Channel;
+    buyerHandle: string;
+    itemTitle: string;
+    pickupAddress: string;
+    itemId?: string | null;
+    notes?: string | null;
   }>;
 };
 
@@ -379,6 +392,33 @@ export function buildEvents(input: DeadlineInput, origin: string): CalendarEvent
       // on the day, and everything once the date has passed.
       remindMinutesBefore: 60 * 24 * 7,
       url: `${origin}/items/${consignment.itemId}`,
+    });
+  }
+
+  for (const pickup of input.pickups ?? []) {
+    const start = new Date(pickup.scheduledAt);
+    if (Number.isNaN(start.getTime())) continue;
+    const duration = Math.min(240, Math.max(10, Math.round(pickup.durationMinutes ?? 30)));
+    const end = new Date(start.getTime() + duration * 60_000);
+    const chLabel = CHANNEL_LABEL[pickup.channel] ?? pickup.channel;
+
+    events.push({
+      uid: `pickup-${pickup.id}@sellonflock.com`,
+      title: `Pickup: ${pickup.itemTitle} (${pickup.buyerHandle})`,
+      description: [
+        `Buyer: ${pickup.buyerHandle} on ${chLabel}`,
+        `Item: ${pickup.itemTitle}`,
+        `Location: ${pickup.pickupAddress} (building entrance only)`,
+        pickup.notes ? `Notes: ${pickup.notes}` : null,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      location: pickup.pickupAddress,
+      start,
+      end,
+      allDay: false,
+      remindMinutesBefore: 30,
+      url: pickup.itemId ? `${origin}/items/${pickup.itemId}` : `${origin}/inbox`,
     });
   }
 

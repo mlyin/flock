@@ -3033,3 +3033,110 @@ export async function revokeCalendarFeed(id: string): Promise<{ ok: boolean; err
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 }
+
+export type GoogleCalendarStatus = {
+  connected: boolean;
+  email: string | null;
+  connectedAt: string | null;
+  lastError: string | null;
+};
+
+export type PickupEventRow = {
+  id: string;
+  item_id: string | null;
+  channel: Channel;
+  buyer_handle: string;
+  item_title: string;
+  pickup_address: string;
+  scheduled_at: string;
+  duration_minutes: number;
+  status: string;
+  google_event_link: string | null;
+  notes: string | null;
+};
+
+export async function getGoogleCalendarStatus(): Promise<{
+  connection: GoogleCalendarStatus;
+  pickups: PickupEventRow[];
+}> {
+  const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) {
+    return {
+      connection: { connected: false, email: null, connectedAt: null, lastError: null },
+      pickups: [],
+    };
+  }
+
+  const recentCutoff = new Date(Date.now() - 12 * 60 * 60_000).toISOString();
+  const [connRes, pickupsRes] = await Promise.all([
+    supabase
+      .from("google_calendar_connections")
+      .select("email, connected_at, last_error")
+      .eq("user_id", user.id)
+      .maybeSingle(),
+    supabase
+      .from("pickup_events")
+      .select(
+        "id, item_id, channel, buyer_handle, item_title, pickup_address, scheduled_at, duration_minutes, status, google_event_link, notes"
+      )
+      .eq("user_id", user.id)
+      .eq("status", "confirmed")
+      .gte("scheduled_at", recentCutoff)
+      .order("scheduled_at", { ascending: true })
+      .limit(25),
+  ]);
+
+  const conn = connRes.data as {
+    email?: string | null;
+    connected_at?: string | null;
+    last_error?: string | null;
+  } | null;
+
+  return {
+    connection: {
+      connected: Boolean(conn),
+      email: conn?.email ?? null,
+      connectedAt: conn?.connected_at ?? null,
+      lastError: conn?.last_error ?? null,
+    },
+    pickups: (pickupsRes.data ?? []) as PickupEventRow[],
+  };
+}
+
+export async function disconnectGoogleCalendar(): Promise<{ ok: boolean; error?: string }> {
+  const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "You're signed out." };
+
+  const { error } = await supabase
+    .from("google_calendar_connections")
+    .delete()
+    .eq("user_id", user.id);
+
+  if (error) return { ok: false, error: error.message };
+  revalidatePath("/settings");
+  return { ok: true };
+}
+
+export async function cancelPickupEvent(id: string): Promise<{ ok: boolean; error?: string }> {
+  const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "You're signed out." };
+
+  const { error } = await supabase
+    .from("pickup_events")
+    .update({ status: "cancelled", updated_at: new Date().toISOString() })
+    .eq("id", id)
+    .eq("user_id", user.id);
+
+  if (error) return { ok: false, error: error.message };
+  revalidatePath("/settings");
+  return { ok: true };
+}

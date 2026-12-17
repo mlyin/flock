@@ -2,18 +2,45 @@
 
 import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { createCalendarFeed, revokeCalendarFeed, type CalendarFeedRow } from "@/app/actions";
+import {
+  cancelPickupEvent,
+  createCalendarFeed,
+  disconnectGoogleCalendar,
+  revokeCalendarFeed,
+  type CalendarFeedRow,
+  type GoogleCalendarStatus,
+  type PickupEventRow,
+} from "@/app/actions";
+import { CHANNEL_LABEL } from "@/lib/fees";
 import { shortDate } from "@/lib/money";
 
-/**
- * Subscribe a calendar to Flock's deadlines.
- *
- * A feed rather than a write into the seller's own calendar, so Flock never
- * holds a credential that could also delete their dentist appointment. It
- * lands as a separate calendar they can colour, hide or unsubscribe in one
- * action, and the same URL works on the Mac and the phone.
- */
-export default function CalendarFeed({ feeds }: { feeds: CalendarFeedRow[] }) {
+function formatPickupTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  try {
+    return d.toLocaleString("en-US", {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  } catch {
+    return d.toISOString();
+  }
+}
+
+export default function CalendarFeed({
+  feeds,
+  googleCalendar,
+  pickups = [],
+  calendarNotice,
+}: {
+  feeds: CalendarFeedRow[];
+  googleCalendar?: GoogleCalendarStatus;
+  pickups?: PickupEventRow[];
+  calendarNotice?: string | null;
+}) {
   const [url, setUrl] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -29,6 +56,14 @@ export default function CalendarFeed({ feeds }: { feeds: CalendarFeedRow[] }) {
       router.refresh();
     });
 
+  const disconnectGoogle = () =>
+    start(async () => {
+      setError(null);
+      const outcome = await disconnectGoogleCalendar();
+      if (!outcome.ok) setError(outcome.error ?? "Couldn't disconnect Google Calendar.");
+      router.refresh();
+    });
+
   const copy = async () => {
     if (!url) return;
     try {
@@ -37,27 +72,138 @@ export default function CalendarFeed({ feeds }: { feeds: CalendarFeedRow[] }) {
       setTimeout(() => setCopied(false), 2000);
     } catch {
       // Clipboard is blocked in some contexts; the input is selectable anyway.
-      setError("Couldn't copy — select the URL and copy it by hand.");
+      setError("Couldn't copy. Select the URL and copy it by hand.");
     }
   };
 
   return (
     <>
+      {calendarNotice === "connected" && (
+        <div className="notice notice-good">
+          <strong>Google Calendar connected</strong>
+          <p>
+            Whenever a buyer confirms a pickup time, Flock will book it onto your Google Calendar
+            automatically and text you a quick heads-up.
+          </p>
+        </div>
+      )}
+      {calendarNotice === "error" && (
+        <div className="notice notice-bad">
+          <strong>Google Calendar connection failed</strong>
+          <p>Please try connecting Google Calendar again.</p>
+        </div>
+      )}
+      {calendarNotice === "no_refresh_token" && (
+        <div className="notice notice-bad">
+          <strong>Google didn&apos;t grant offline calendar access</strong>
+          <p>
+            Try clicking Connect Google Calendar again and make sure calendar permission is checked.
+          </p>
+        </div>
+      )}
+
+      <div className="imsg-settings-card" style={{ marginBottom: 14 }}>
+        <div>
+          <strong>
+            {googleCalendar?.connected
+              ? `Google Calendar connected${googleCalendar.email ? ` (${googleCalendar.email})` : ""}`
+              : "Auto-book pickups to Google Calendar"}
+          </strong>
+          <p>
+            {googleCalendar?.connected
+              ? "Finalized local pickups from Facebook Marketplace and other buyers are booked directly onto your primary Google Calendar with your street address only."
+              : "Connect once so Flock automatically puts finalized buyer pickups onto your Google Calendar the moment a buyer confirms a time."}
+          </p>
+          {googleCalendar?.lastError && (
+            <p className="muted" style={{ color: "var(--bad)", marginTop: 6 }}>
+              Last sync issue: {googleCalendar.lastError}
+            </p>
+          )}
+        </div>
+        <div className="syncbar-actions">
+          {googleCalendar?.connected ? (
+            <>
+              <a
+                href="/auth/google?calendar=1&next=/settings"
+                className="button button-sm button-quiet"
+              >
+                Reconnect
+              </a>
+              <button
+                type="button"
+                className="button button-sm button-quiet"
+                disabled={pending}
+                onClick={disconnectGoogle}
+              >
+                Disconnect
+              </button>
+            </>
+          ) : (
+            <a href="/auth/google?calendar=1&next=/settings" className="button button-sm">
+              Connect Google Calendar
+            </a>
+          )}
+        </div>
+      </div>
+
+      {pickups.length > 0 && (
+        <div className="qlist" style={{ marginBottom: 14 }}>
+          {pickups.map((p) => (
+            <div key={p.id} className="qrow">
+              <div className="qrow-what">
+                <strong>
+                  Pickup: {p.item_title} ({p.buyer_handle})
+                </strong>
+                <span className="qrow-meta">
+                  {formatPickupTime(p.scheduled_at)} · {p.pickup_address} ·{" "}
+                  {CHANNEL_LABEL[p.channel] ?? p.channel}
+                </span>
+              </div>
+              <div className="qrow-actions">
+                {p.google_event_link && (
+                  <a
+                    href={p.google_event_link}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="pill"
+                  >
+                    Open in Google Calendar
+                  </a>
+                )}
+                <button
+                  type="button"
+                  className="pill"
+                  disabled={pending}
+                  onClick={() =>
+                    start(async () => {
+                      const out = await cancelPickupEvent(p.id);
+                      if (!out.ok) setError(out.error ?? "Couldn't cancel pickup.");
+                      router.refresh();
+                    })
+                  }
+                >
+                  Remove
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="notice">
-        <strong>What this puts in your calendar</strong>
+        <strong>Subscribable ICS feed (Mac, iPhone, or Google)</strong>
         <p>
-          Only things with a date and a consequence: the dispatch deadline after a sale, when an
-          offer lapses, and when a consignment window closes. Not a copy of your inventory —
-          the dashboard is better at that.
+          Includes finalized local pickups, shipping deadlines after a sale, expiring offers, and
+          consignment end dates. Lands as its own separate calendar that refreshes automatically.
         </p>
       </div>
 
       {url && (
         <div className="notice notice-good">
-          <strong>Your feed URL — copy it now</strong>
+          <strong>Your feed URL, copy it now</strong>
           <p>
-            This is shown once. Only a hash is stored, so it can&apos;t be shown again — if you
-            lose it, revoke it and make another.
+            This is shown once. Only a hash is stored, so it can&apos;t be shown again. If you lose
+            it, revoke it and make another.
           </p>
           <label className="field">
             <input

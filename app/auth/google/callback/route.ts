@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextResponse, type NextRequest } from "next/server";
+import { saveGoogleCalendarConnection } from "@/lib/google-calendar";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -11,6 +12,7 @@ type OAuthStateCookie = {
   rawNonce?: string;
   next?: string;
   redirectUri?: string;
+  calendar?: boolean;
 };
 
 function equalStrings(a: string, b: string): boolean {
@@ -96,13 +98,16 @@ export async function GET(request: NextRequest) {
     return fail("Google sign-in couldn't be verified. Please try again.");
   }
 
-  const tokenJson = (await tokenRes.json().catch(() => ({}))) as { id_token?: string };
+  const tokenJson = (await tokenRes.json().catch(() => ({}))) as {
+    id_token?: string;
+    refresh_token?: string;
+  };
   if (!tokenJson.id_token) {
     return fail("Google didn't return an identity token. Please try again.");
   }
 
   const supabase = await supabaseServer();
-  const { error: signInErr } = await supabase.auth.signInWithIdToken({
+  const { data: signedIn, error: signInErr } = await supabase.auth.signInWithIdToken({
     provider: "google",
     token: tokenJson.id_token,
     nonce: parsed.rawNonce,
@@ -112,7 +117,21 @@ export async function GET(request: NextRequest) {
     return fail(signInErr.message);
   }
 
-  const okRes = NextResponse.redirect(new URL(safeNext, url.origin), {
+  const targetUrl = new URL(safeNext, url.origin);
+  if (parsed.calendar && signedIn?.user?.id) {
+    if (tokenJson.refresh_token) {
+      const saved = await saveGoogleCalendarConnection({
+        userId: signedIn.user.id,
+        email: signedIn.user.email ?? null,
+        refreshToken: tokenJson.refresh_token,
+      });
+      targetUrl.searchParams.set("calendar", saved.ok ? "connected" : "error");
+    } else {
+      targetUrl.searchParams.set("calendar", "no_refresh_token");
+    }
+  }
+
+  const okRes = NextResponse.redirect(targetUrl, {
     status: 302,
     headers: { "cache-control": "no-store" },
   });

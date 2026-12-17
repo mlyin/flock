@@ -17,6 +17,7 @@ export async function GET(request: NextRequest) {
   const url = new URL(request.url);
   const requested = url.searchParams.get("next") ?? "/";
   const safeNext = requested.startsWith("/") && !requested.startsWith("//") ? requested : "/";
+  const connectCalendar = url.searchParams.get("calendar") === "1";
 
   const clientId = (process.env.GOOGLE_OAUTH_CLIENT_ID ?? "").trim();
   const clientSecret = (process.env.GOOGLE_OAUTH_CLIENT_SECRET ?? "").trim();
@@ -40,13 +41,24 @@ export async function GET(request: NextRequest) {
   googleUrl.searchParams.set("client_id", clientId);
   googleUrl.searchParams.set("redirect_uri", redirectUri);
   googleUrl.searchParams.set("response_type", "code");
-  googleUrl.searchParams.set("scope", "openid email profile");
+  googleUrl.searchParams.set(
+    "scope",
+    connectCalendar
+      ? "openid email profile https://www.googleapis.com/auth/calendar.events"
+      : "openid email profile"
+  );
+  if (connectCalendar) {
+    googleUrl.searchParams.set("access_type", "offline");
+    googleUrl.searchParams.set("include_granted_scopes", "true");
+    googleUrl.searchParams.set("prompt", "consent select_account");
+  } else {
+    googleUrl.searchParams.set("prompt", "select_account");
+  }
   googleUrl.searchParams.set("state", state);
   googleUrl.searchParams.set("nonce", hashedNonce);
-  googleUrl.searchParams.set("prompt", "select_account");
 
   const cookiePayload = Buffer.from(
-    JSON.stringify({ state, rawNonce, next: safeNext, redirectUri }),
+    JSON.stringify({ state, rawNonce, next: safeNext, redirectUri, calendar: connectCalendar }),
     "utf8"
   ).toString("base64url");
 

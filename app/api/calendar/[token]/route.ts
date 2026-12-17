@@ -64,6 +64,15 @@ export async function GET(
     .not("consigned_at", "is", null)
     .limit(200);
 
+  const { data: pickups } = await admin
+    .from("pickup_events")
+    .select("id, item_id, channel, buyer_handle, item_title, pickup_address, scheduled_at, duration_minutes, notes")
+    .eq("user_id", userId)
+    .eq("status", "confirmed")
+    .gte("scheduled_at", since)
+    .order("scheduled_at", { ascending: true })
+    .limit(200);
+
   const rows = (sales ?? []) as unknown as Array<Record<string, unknown>>;
 
   const input: DeadlineInput = {
@@ -120,11 +129,23 @@ export async function GET(
         ];
       }
     ),
+
+    pickups: ((pickups ?? []) as unknown as Array<Record<string, unknown>>).map((row) => ({
+      id: row.id as string,
+      scheduledAt: row.scheduled_at as string,
+      durationMinutes: Number(row.duration_minutes ?? 30) || 30,
+      channel: row.channel as Channel,
+      buyerHandle: (row.buyer_handle as string) ?? "Buyer",
+      itemTitle: (row.item_title as string) ?? "Item",
+      pickupAddress: (row.pickup_address as string) ?? "",
+      itemId: (row.item_id as string | null) ?? null,
+      notes: (row.notes as string | null) ?? null,
+    })),
   };
 
   const ics = toIcs(buildEvents(input, origin), {
     name: "Flock",
-    description: "Dispatch deadlines, offer expiry and consignment windows.",
+    description: "Local pickups, dispatch deadlines, offer expiry and consignment windows.",
     generatedAt: new Date(),
   });
 

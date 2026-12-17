@@ -67,6 +67,7 @@ export type AgentStateSnapshot = {
   }>;
   hasReadyNode: boolean;
   useHouseNode: boolean;
+  googleCalendarConnected?: boolean;
   sellerSetup?: {
     complete: boolean;
     missing: string[];
@@ -191,6 +192,13 @@ export type AgentToolExecutors = {
     offerDiscountPct?: number;
   }) => Promise<Record<string, unknown>>;
   checkInbox?: (input: { channels?: Channel[] }) => Promise<Record<string, unknown>>;
+  schedulePickup?: (input: {
+    buyerHandle: string;
+    itemQuery?: string;
+    pickupTimeIso: string;
+    channel?: Channel;
+    notes?: string;
+  }) => Promise<Record<string, unknown>>;
 };
 
 const CHANNEL_ENUM = [...VAULT_CHANNELS];
@@ -574,6 +582,39 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
       },
     },
   },
+  {
+    type: "function",
+    name: "schedule_pickup",
+    description:
+      "Save a finalized local pickup appointment and automatically book it onto the seller's connected Google Calendar (or return a 1-click Google Calendar connect link + 1-tap add link). Use whenever the seller confirms a buyer pickup date and time.",
+    parameters: {
+      type: "object",
+      properties: {
+        buyer_handle: {
+          type: "string",
+          description: "Buyer's name or username (e.g. 'Ryan').",
+        },
+        item_query: {
+          type: "string",
+          description: "Optional item name/keyword (e.g. 'LED mask').",
+        },
+        pickup_time_iso: {
+          type: "string",
+          description: "ISO-8601 pickup start timestamp with timezone offset (e.g. '2026-12-17T19:00:00-05:00').",
+        },
+        channel: {
+          type: "string",
+          enum: CHANNEL_ENUM,
+          description: "Marketplace where the pickup was arranged (default 'facebook').",
+        },
+        notes: {
+          type: "string",
+          description: "Optional short pickup notes (never include an apartment number).",
+        },
+      },
+      required: ["buyer_handle", "pickup_time_iso"],
+    },
+  },
 ];
 
 export function buildSmsAgentSystemInstruction(state: AgentStateSnapshot): string {
@@ -583,7 +624,7 @@ export function buildSmsAgentSystemInstruction(state: AgentStateSnapshot): strin
     "",
     "STRICT VOICE & UX RULES:",
     "- NEVER use em dashes ('—') in any reply or drafted buyer message. Use plain commas, periods, or simple hyphens instead.",
-    "- STRICT PICKUP ADDRESS PRIVACY: NEVER include any apartment, unit, suite, or floor number in any buyer message or pickup reply. Only share the building street address (e.g. `sellerSetup.pickupAddress`, like '2244 Jackson Ave') and nothing more specific.",
+    "- STRICT PICKUP ADDRESS PRIVACY & CALENDAR AUTO-BOOKING: NEVER include any apartment, unit, suite, or floor number in any buyer message or pickup reply. Only share the building street address (e.g. `sellerSetup.pickupAddress`, like '2244 Jackson Ave') and nothing more specific. Flock automatically replies to local pickup/address requests and books finalized pickup times onto Google Calendar. When the seller asks to put a pickup on their calendar, call `schedule_pickup`.",
     "- NEVER list commands, ALL-CAPS keywords, or syntax hints (NO 'YES', 'VAULT', 'WEB', 'STATUS', 'ASK 95 FLOOR 75', 'DROP 10%', 'LIQUIDATE', 'ACCEPT / COUNTER / PASS', 'SOLD', 'HELP', 'LOGIN').",
     "- Write short, natural iMessage replies (usually 1–3 brief sentences). No walls of text, no bulleted command menus, no markdown formatting or asterisks.",
     "- SELL ANYTHING ROUTING: For general/non-clothing items (electronics, wellness/beauty gear like LED masks or massagers, home/kitchen appliances, gaming, cameras, tools, furniture, collectibles), route to eBay and Facebook Marketplace (and Mercari if requested) and skip clothing-only apps like Depop, Poshmark, Grailed, or Vinted unless the seller asks. In general, eBay + Facebook Marketplace are great defaults.",
@@ -953,6 +994,32 @@ export async function runConversationalSmsAgent(input: {
               : { ok: false, error: "Live inbox check is unavailable." };
             break;
           }
+          case "schedule_pickup": {
+            const ch =
+              typeof args.channel === "string" && CHANNELS.includes(args.channel as Channel)
+                ? (args.channel as Channel)
+                : undefined;
+            toolResult = input.tools.schedulePickup
+              ? await input.tools.schedulePickup({
+                  buyerHandle:
+                    typeof args.buyer_handle === "string" && args.buyer_handle.trim()
+                      ? args.buyer_handle.trim()
+                      : "Buyer",
+                  itemQuery:
+                    typeof args.item_query === "string" && args.item_query.trim()
+                      ? args.item_query.trim()
+                      : undefined,
+                  pickupTimeIso:
+                    typeof args.pickup_time_iso === "string" ? args.pickup_time_iso.trim() : "",
+                  channel: ch,
+                  notes:
+                    typeof args.notes === "string" && args.notes.trim()
+                      ? args.notes.trim()
+                      : undefined,
+                })
+              : { ok: false, error: "Pickup scheduling is unavailable." };
+            break;
+          }
           default:
             toolResult = { ok: false, error: `Unknown tool: ${call.name}` };
         }
@@ -972,7 +1039,7 @@ export async function runConversationalSmsAgent(input: {
     }
   }
 
-  return "Got it — send me a photo whenever you want to list something, or let me know what you want to adjust.";
+  return "Got it. Send me a photo whenever you want to list something, or let me know what you want to adjust.";
 }
 
 /** Format a natural human net-payout summary for tool return payloads. */

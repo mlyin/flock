@@ -8,6 +8,7 @@ import {
   unverifiedDispatch,
   type CalendarEvent,
 } from "./calendar";
+import { buildGoogleCalendarTemplateUrl, stripAptFromAddress } from "./google-calendar";
 
 const AT = new Date("2026-08-21T12:00:00Z");
 
@@ -269,5 +270,66 @@ describe("dispatch table hygiene", () => {
     for (const channel of unverifiedDispatch()) {
       expect(DISPATCH[channel].days, channel).toBeNull();
     }
+  });
+});
+
+describe("local pickups and Google Calendar helpers", () => {
+  it("emits timed pickup events with LOCATION and a 30-min reminder in ICS", () => {
+    const events = buildEvents(
+      {
+        sales: [],
+        offers: [],
+        consignments: [],
+        pickups: [
+          {
+            id: "p1",
+            scheduledAt: "2026-12-17T19:00:00-05:00",
+            durationMinutes: 30,
+            channel: "facebook",
+            buyerHandle: "Ryan",
+            itemTitle: "CurrentBody LED Mask",
+            pickupAddress: "2244 Jackson Ave",
+            itemId: "item-1",
+          },
+        ],
+      },
+      "https://www.sellonflock.com"
+    );
+
+    expect(events).toHaveLength(1);
+    expect(events[0].uid).toBe("pickup-p1@sellonflock.com");
+    expect(events[0].allDay).toBe(false);
+    expect(events[0].location).toBe("2244 Jackson Ave");
+    expect(events[0].remindMinutesBefore).toBe(30);
+
+    const ics = toIcs(events, { name: "Flock", description: "Pickups", generatedAt: AT });
+    expect(ics).toContain("LOCATION:2244 Jackson Ave");
+    expect(ics).toContain("SUMMARY:Pickup: CurrentBody LED Mask (Ryan)");
+    expect(ics).toContain("TRIGGER:-PT30M");
+  });
+
+  it("strips apartment, unit, suite, floor, and hash numbers from pickup addresses", () => {
+    expect(stripAptFromAddress("2244 Jackson Ave Apt 14B")).toBe("2244 Jackson Ave");
+    expect(stripAptFromAddress("2244 Jackson Ave, Unit 8A")).toBe("2244 Jackson Ave");
+    expect(stripAptFromAddress("2244 Jackson Ave #502")).toBe("2244 Jackson Ave");
+    expect(stripAptFromAddress("Pickup is at 2244 Jackson Ave, Floor 4.")).toBe(
+      "Pickup is at 2244 Jackson Ave."
+    );
+    expect(stripAptFromAddress("2244 Jackson Ave")).toBe("2244 Jackson Ave");
+  });
+
+  it("builds a clean Google Calendar template link with street-only location", () => {
+    const link = buildGoogleCalendarTemplateUrl({
+      title: "Pickup: CurrentBody LED Mask (Ryan)",
+      description: "Buyer: Ryan on Facebook Marketplace",
+      location: "2244 Jackson Ave Apt 9C",
+      start: new Date("2026-12-18T00:00:00Z"),
+      durationMinutes: 30,
+    });
+    const u = new URL(link);
+    expect(u.origin).toBe("https://calendar.google.com");
+    expect(u.searchParams.get("action")).toBe("TEMPLATE");
+    expect(u.searchParams.get("location")).toBe("2244 Jackson Ave");
+    expect(u.searchParams.get("dates")).toBe("20261218T000000Z/20261218T003000Z");
   });
 });

@@ -72,6 +72,7 @@ import {
 } from "./twilio";
 import { normalizeImageUpload } from "./heic";
 import { attachReferencePhotosForItem } from "./reference-photos-server";
+import { recordFinalizedPickup, stripAptFromAddress } from "./google-calendar";
 import { flockContactCardUrl, sendSendblueMessage, sendblueConfigured } from "./sendblue";
 
 /**
@@ -287,14 +288,15 @@ async function sendAndLogSms(
   body: string,
   sessionId?: string | null
 ) {
-  const sent = await sendSms(phone, body);
+  const cleanBody = body.replace(/\s*—\s*/g, " - ");
+  const sent = await sendSms(phone, cleanBody);
   await logSms({
     userId,
     sessionId,
     phone,
     direction: "outbound",
     twilioSid: sent.ok && sent.sid ? sent.sid : null,
-    body,
+    body: cleanBody,
   });
   return sent;
 }
@@ -2322,12 +2324,65 @@ export async function notifySmsCompsReady(
 
 /** Strip apartment, unit, suite, or floor numbers so buyer replies only ever share a street address. */
 function stripApartmentNumber(text: string): string {
-  return text
-    .replace(/(?:,\s*|\s+)(?:apt\.?|apartment|unit|suite|ste\.?|fl\.?|floor)\s*[#-]?\s*[a-z0-9-]+(?=\b|$)/gi, "")
-    .replace(/\s+#\s*[a-z0-9-]+\b/gi, "")
-    .replace(/\s{2,}/g, " ")
-    .replace(/\s+([,.;!?])/g, "$1")
-    .trim();
+  return stripAptFromAddress(text);
+}
+
+function currentEasternContext(now = new Date()): { label: string; offset: string; isoDate: string } {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    weekday: "long",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+    timeZoneName: "shortOffset",
+  }).formatToParts(now);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  const rawOffset = get("timeZoneName");
+  const match = rawOffset.match(/GMT([+-])(\d{1,2})(?::(\d{2}))?/);
+  const offset = match
+    ? `${match[1]}${match[2].padStart(2, "0")}:${(match[3] ?? "00").padStart(2, "0")}`
+    : "-05:00";
+  const isoDate = `${get("year")}-${get("month")}-${get("day")}`;
+  return {
+    label: `${get("weekday")} ${isoDate} ${get("hour")}:${get("minute")} ET (${offset})`,
+    offset,
+    isoDate,
+  };
+}
+
+function formatPickupForSms(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  try {
+    return `${d.toLocaleString("en-US", {
+      timeZone: "America/New_York",
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    })} ET`;
+  } catch {
+    return d.toISOString();
+  }
+}
+
+async function loadSellerPickupAddress(userId: string): Promise<string | null> {
+  const admin = supabaseAdmin();
+  const { data } = await admin
+    .from("addresses")
+    .select("line1")
+    .eq("user_id", userId)
+    .order("is_default", { ascending: false })
+    .order("created_at", { ascending: true })
+    .limit(1)
+    .maybeSingle();
+  const raw = typeof data?.line1 === "string" ? data.line1.trim() : "";
+  const clean = raw ? stripApartmentNumber(raw) : "";
+  return clean || null;
 }
 
 async function queueReplyTask(input: {
@@ -2372,78 +2427,167 @@ async function queueReplyTask(input: {
   });
 }
 
+type BuyerQaResult = {
+  canAnswer: boolean;
+  reply: string | null;
+  pickupConfirmed: boolean;
+  pickupStartIso: string | null;
+  pickupNotes: string | null;
+};
+
 /**
- * Decide whether a non-offer buyer question can be answered strictly from
- * verified item facts. Never invents condition, accessories, or history claims.
+ * Decide whether a non-offer buyer question (or local pickup / address request)
+ * can be answered strictly from verified item facts and the seller's saved
+ * street-only pickup address, and detect when a buyer confirms a specific
+ * pickup date/time so Flock can automatically book it onto Google Calendar.
  */
 async function tryAnswerBuyerQuestion(
-  item: ItemRow,
-  buyerText: string
-): Promise<{ canAnswer: boolean; reply: string | null }> {
-  if (!geminiConfigured() || !buyerText.trim()) {
-    return { canAnswer: false, reply: null };
+  item: ItemRow | null,
+  buyerText: string,
+  opts?: {
+    channel?: Channel;
+    buyerHandle?: string;
+    itemTitleFallback?: string | null;
+    pickupAddress?: string | null;
+    threadHistory?: Array<{ direction: string; body: string; received_at?: string | null }>;
   }
+): Promise<BuyerQaResult> {
+  if (!geminiConfigured() || !buyerText.trim()) {
+    return {
+      canAnswer: false,
+      reply: null,
+      pickupConfirmed: false,
+      pickupStartIso: null,
+      pickupNotes: null,
+    };
+  }
+
+  const pickupAddress = opts?.pickupAddress ? stripApartmentNumber(opts.pickupAddress) : null;
+  const etNow = currentEasternContext();
 
   const schema = {
     type: "object",
     additionalProperties: false,
-    required: ["canAnswer", "reply"],
+    required: ["canAnswer", "reply", "pickupConfirmed", "pickupStartIso", "pickupNotes"],
     properties: {
       canAnswer: {
         type: "boolean",
         description:
-          "True if the buyer's question (e.g. availability, box/accessories included, working status, condition, flaws, color, size, listed price, or shipping) is directly answered by the provided item record. False ONLY for unrecorded facts (measurements not listed, serial/receipt/purchase date not listed, smoke/pet history not listed) or price negotiation below ask.",
+          "True if the buyer's message is a local pickup/address/meetup request (when a Pickup address is provided), a pickup time confirmation, or a factual question directly answered by the provided item record. False for unrecorded item facts (measurements not listed, serial/receipt/purchase date not listed) or price negotiation below ask.",
       },
       reply: {
         type: "string",
-        description: "One or two short, friendly, plain sentences answering the buyer if canAnswer is true, else empty string.",
+        description:
+          "One or two short, friendly, plain sentences answering the buyer if canAnswer is true, else empty string. NEVER include any apartment/unit/suite/floor number and NEVER use em dashes.",
+      },
+      pickupConfirmed: {
+        type: "boolean",
+        description:
+          "True ONLY when the buyer has agreed to or stated a concrete pickup date AND clock time (e.g. 'I will be there tonight at 7pm', 'Tomorrow at 6:30 works', 'See you at 8'). False if they only asked for the address or said 'tonight' without a specific clock time.",
+      },
+      pickupStartIso: {
+        type: "string",
+        description: `Exact ISO-8601 datetime with offset (using ${etNow.offset}) for the confirmed pickup start time when pickupConfirmed is true (e.g. '${etNow.isoDate}T19:00:00${etNow.offset}'), else empty string.`,
+      },
+      pickupNotes: {
+        type: "string",
+        description: "Brief optional pickup note (e.g. 'Cash on pickup', 'Will text when outside'), else empty string.",
       },
     },
   } as const;
 
   const facts = [
-    `Status: ${item.status === "sold" ? "sold" : "available (active listing)"}`,
-    `Title: ${item.title}`,
-    `Brand: ${item.brand ?? "not recorded"}`,
-    `Category: ${item.category ?? "not recorded"}`,
-    `Listed price: ${item.list_price ? `$${item.list_price}` : "not recorded"}`,
-    item.size ? `Size: ${item.size}` : null,
-    item.color ? `Color: ${item.color}` : null,
-    item.material ? `Material: ${item.material}` : null,
-    `Condition: ${item.condition}`,
-    `Flaws: ${(item.flaws ?? []).length ? (item.flaws ?? []).join("; ") : "none noted"}`,
-    item.measurements && Object.keys(item.measurements).length > 0
-      ? `Measurements: ${JSON.stringify(item.measurements)}`
-      : null,
-    `Notes & what's included: ${item.notes ?? "none"}`,
+    `Current local time: ${etNow.label}`,
+    opts?.channel ? `Marketplace: ${CHANNEL_LABEL[opts.channel] ?? opts.channel}` : null,
+    opts?.buyerHandle ? `Buyer: ${opts.buyerHandle}` : null,
+    `Pickup address (building entrance only, NEVER add any apt/unit/floor): ${pickupAddress ?? "not set"}`,
+    item
+      ? [
+          `Status: ${item.status === "sold" ? "sold" : "available (active listing)"}`,
+          `Title: ${item.title}`,
+          `Brand: ${item.brand ?? "not recorded"}`,
+          `Category: ${item.category ?? "not recorded"}`,
+          `Listed price: ${item.list_price ? `$${item.list_price}` : "not recorded"}`,
+          item.size ? `Size: ${item.size}` : null,
+          item.color ? `Color: ${item.color}` : null,
+          item.material ? `Material: ${item.material}` : null,
+          `Condition: ${item.condition}`,
+          `Flaws: ${(item.flaws ?? []).length ? (item.flaws ?? []).join("; ") : "none noted"}`,
+          item.measurements && Object.keys(item.measurements).length > 0
+            ? `Measurements: ${JSON.stringify(item.measurements)}`
+            : null,
+          `Notes & what's included: ${item.notes ?? "none"}`,
+        ]
+          .filter(Boolean)
+          .join("\n")
+      : `Listing title: ${opts?.itemTitleFallback ?? "Marketplace listing"} (no detailed item specs recorded; ONLY answer pickup address/time coordination and availability, set canAnswer=false for item-specific questions)`,
   ]
     .filter(Boolean)
     .join("\n");
 
+  const historyText =
+    opts?.threadHistory && opts.threadHistory.length > 0
+      ? "\n\nRecent thread messages (oldest to newest):\n" +
+        opts.threadHistory
+          .slice(-6)
+          .map((m) => `${m.direction === "outgoing" ? "Seller" : "Buyer"}: ${m.body.slice(0, 220)}`)
+          .join("\n")
+      : "";
+
   try {
-    const out = await generateGeminiJson<{ canAnswer: boolean; reply: string }>({
+    const out = await generateGeminiJson<{
+      canAnswer: boolean;
+      reply: string;
+      pickupConfirmed: boolean;
+      pickupStartIso: string;
+      pickupNotes: string;
+    }>({
       model: GEMINI_FAST_MODEL,
       system:
-        "You automatically answer buyer questions on eBay, Facebook Marketplace, and resale apps using ONLY facts explicitly present in the item record. Be concise, polite, and human (1-2 sentences). NEVER use em dashes ('—'). NEVER include any apartment, unit, suite, or floor number in any reply. You CAN answer availability ('Yes, still available!'), what is/isn't included (like original box, manual, cables, gel, accessories when stated in Notes), condition, working status, flaws, and listed price. Never invent unrecorded facts (like purchase date, receipt, serial number, pickup time availability, or unrecorded measurements) and never negotiate price below ask - set canAnswer to false for those.",
-      parts: [{ text: `${facts}\n\nBuyer message: "${buyerText.slice(0, 400)}"` }],
+        "You automatically answer buyer messages on Facebook Marketplace, eBay, and resale apps using ONLY verified item facts and the seller's saved Pickup address. Be concise, polite, and natural (1-2 sentences). NEVER use em dashes ('—'). NEVER include any apartment, unit, suite, or floor number in any reply.\n" +
+        "LOCAL PICKUP RULES:\n" +
+        "1. If a Pickup address is set and the buyer asks for the address, asks where pickup is, or says they want to come pick it up (e.g. 'send me the address, I can pick it up tonight') WITHOUT naming a specific clock time yet: set canAnswer=true, pickupConfirmed=false, share ONLY the street address (mentioning outside the building entrance), and ask what time works for them.\n" +
+        "2. If the buyer names or confirms a concrete pickup date AND clock time (e.g. 'I can come at 7pm tonight', 'Tomorrow at 6:30 works', 'See you at 8pm'): set canAnswer=true, pickupConfirmed=true, compute exact pickupStartIso in Eastern Time using the provided Current local time and offset, and reply warmly confirming the time and street-only pickup address (and ask them to message when outside).\n" +
+        "3. You CAN answer availability ('Yes, still available!'), what is/isn't included (like original box, cables, accessories when stated in Notes), condition, flaws, and listed price.\n" +
+        "4. Never invent unrecorded facts (receipt, purchase date, serial number, unrecorded measurements) and never negotiate price below ask - set canAnswer=false for those.",
+      parts: [{ text: `${facts}${historyText}\n\nLatest buyer message: "${buyerText.slice(0, 500)}"` }],
       schema: schema as unknown as Record<string, unknown>,
-      maxOutputTokens: 300,
+      maxOutputTokens: 400,
       temperature: 0.1,
     });
     const parsed = out.data;
+    const cleanReply = parsed.reply
+      ? stripApartmentNumber(parsed.reply).replace(/\s*—\s*/g, " - ").trim()
+      : "";
+    const parsedIso =
+      parsed.pickupConfirmed && parsed.pickupStartIso
+        ? (() => {
+            const d = new Date(parsed.pickupStartIso);
+            return Number.isNaN(d.getTime()) ? null : parsed.pickupStartIso.trim();
+          })()
+        : null;
     return {
-      canAnswer: Boolean(parsed.canAnswer && parsed.reply.trim()),
-      reply: parsed.reply.trim() || null,
+      canAnswer: Boolean(parsed.canAnswer && cleanReply),
+      reply: cleanReply || null,
+      pickupConfirmed: Boolean(parsed.pickupConfirmed && parsedIso),
+      pickupStartIso: parsedIso,
+      pickupNotes: parsed.pickupNotes?.trim() ? stripApartmentNumber(parsed.pickupNotes.trim()) : null,
     };
   } catch {
-    return { canAnswer: false, reply: null };
+    return {
+      canAnswer: false,
+      reply: null,
+      pickupConfirmed: false,
+      pickupStartIso: null,
+      pickupNotes: null,
+    };
   }
 }
 
 /**
- * Run Flock's deterministic offer negotiation and factual Q&A on freshly
- * synced marketplace messages, routing auto-counters to the browser node and
- * escalating decisions/unknown questions to the seller over SMS.
+ * Run Flock's deterministic offer negotiation, factual Q&A, autonomous local
+ * pickup address replies, and Google Calendar pickup booking on freshly synced
+ * marketplace messages.
  */
 export async function processIncomingMessagesForSms(
   userId: string,
@@ -2452,28 +2596,93 @@ export async function processIncomingMessagesForSms(
   if (freshMessageIds.length === 0) return 0;
 
   const admin = supabaseAdmin();
-  const { data: rows } = await admin
-    .from("messages")
-    .select(
-      "*, items (id, sku, title, brand, floor_price, list_price, cost_basis, sms_seller_phone, size, sizes, fit, color, material, condition, flaws, measurements, notes, category, department, style_code, comps, status, user_id)"
-    )
-    .eq("user_id", userId)
-    .eq("direction", "incoming")
-    .in("id", freshMessageIds);
+  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://www.sellonflock.com").replace(/\/$/, "");
+  const [{ data: rows }, { data: fallbackContact }, pickupAddress] = await Promise.all([
+    admin
+      .from("messages")
+      .select(
+        "*, items (id, sku, title, brand, floor_price, list_price, cost_basis, sms_seller_phone, size, sizes, fit, color, material, condition, flaws, measurements, notes, category, department, style_code, comps, status, user_id)"
+      )
+      .eq("user_id", userId)
+      .eq("direction", "incoming")
+      .in("id", freshMessageIds),
+    admin
+      .from("sms_contacts")
+      .select("id, phone, auto_negotiate")
+      .eq("user_id", userId)
+      .order("last_inbound_at", { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+    loadSellerPickupAddress(userId),
+  ]);
 
   if (!rows?.length) return 0;
 
-  // Fallback SMS contact when an incoming buyer message arrives on an item
-  // uploaded via the web (no item.sms_seller_phone) or an unmatched listing.
-  const { data: fallbackContact } = await admin
-    .from("sms_contacts")
-    .select("id, phone, auto_negotiate")
-    .eq("user_id", userId)
-    .order("last_inbound_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
   let handled = 0;
+
+  const loadThreadHistory = async (
+    channel: Channel,
+    threadId: string | null,
+    buyerHandle: string,
+    excludeId: string
+  ) => {
+    let q = admin
+      .from("messages")
+      .select("id, direction, body, received_at")
+      .eq("user_id", userId)
+      .eq("channel", channel)
+      .neq("id", excludeId)
+      .order("received_at", { ascending: false })
+      .limit(6);
+    if (threadId) q = q.eq("thread_id", threadId);
+    else q = q.eq("buyer_handle", buyerHandle);
+    const { data } = await q;
+    return ((data ?? []) as Array<{ direction: string; body: string | null; received_at: string | null }>)
+      .filter((m) => Boolean(m.body?.trim()))
+      .map((m) => ({ direction: m.direction, body: m.body!.trim(), received_at: m.received_at }))
+      .reverse();
+  };
+
+  const maybeBookConfirmedPickup = async (opts: {
+    qa: BuyerQaResult;
+    channel: Channel;
+    buyerHandle: string;
+    itemId: string | null;
+    itemTitle: string;
+    messageId: string;
+    phone: string;
+    sessionId: string | null;
+  }) => {
+    if (!opts.qa.pickupConfirmed || !opts.qa.pickupStartIso) return;
+    const booked = await recordFinalizedPickup({
+      userId,
+      channel: opts.channel,
+      buyerHandle: opts.buyerHandle,
+      itemId: opts.itemId,
+      itemTitle: opts.itemTitle,
+      messageId: opts.messageId,
+      pickupAddress: pickupAddress ?? "2244 Jackson Ave",
+      scheduledAtIso: opts.qa.pickupStartIso,
+      notes: opts.qa.pickupNotes,
+    });
+    if (!booked.ok || booked.alreadyBooked) return;
+
+    const when = formatPickupForSms(booked.scheduledAtIso);
+    const connectLink = `${siteUrl}/auth/google?calendar=1&next=/settings`;
+    let notice: string;
+    if (booked.googleSynced) {
+      notice = `Pickup confirmed! ${opts.buyerHandle} is coming ${when} for ${opts.itemTitle} at ${booked.pickupAddress}. Put it on your Google Calendar automatically${booked.googleEventLink ? `: ${booked.googleEventLink}` : "."}`;
+    } else if (!booked.googleConnected) {
+      notice =
+        `Pickup confirmed! ${opts.buyerHandle} is coming ${when} for ${opts.itemTitle} at ${booked.pickupAddress}. ` +
+        `Connect Google Calendar once so Flock auto-books next time:\n${connectLink}\nOr tap to add this pickup now:\n${booked.templateUrl}`;
+    } else {
+      notice =
+        `Pickup confirmed! ${opts.buyerHandle} is coming ${when} for ${opts.itemTitle} at ${booked.pickupAddress}. ` +
+        `Google Calendar hit a sync error (${booked.googleError ?? "check Settings"}). Tap to add it now:\n${booked.templateUrl}`;
+    }
+    await sendAndLogSms(userId, opts.phone, notice, opts.sessionId);
+  };
 
   for (const raw of rows) {
     const item = raw.items as unknown as ItemRow | null;
@@ -2491,6 +2700,7 @@ export async function processIncomingMessagesForSms(
     const autoNegotiate = contact?.auto_negotiate ?? true;
     const channel = raw.channel as Channel;
     const buyerHandle = (raw.buyer_handle as string | null) ?? (raw.sender as string | null) ?? "A buyer";
+    const threadId = (raw.thread_id as string | null) ?? null;
 
     // Skip if already answered or if a reply task for this message is already in flight/done.
     if (raw.responded_at) continue;
@@ -2518,17 +2728,56 @@ export async function processIncomingMessagesForSms(
       : await sessionQuery.maybeSingle();
 
     if (!item) {
+      const rawTitle =
+        typeof (raw.raw as { item_title?: unknown } | null)?.item_title === "string"
+          ? ((raw.raw as { item_title: string }).item_title)
+          : `your ${CHANNEL_LABEL[channel]} listing`;
+      const amount = num(raw.offer_amount as number | string | null);
+
+      if (autoNegotiate && !amount && raw.body && pickupAddress) {
+        const threadHistory = await loadThreadHistory(channel, threadId, buyerHandle, raw.id as string);
+        const qa = await tryAnswerBuyerQuestion(null, String(raw.body), {
+          channel,
+          buyerHandle,
+          itemTitleFallback: rawTitle,
+          pickupAddress,
+          threadHistory,
+        });
+        if (qa.canAnswer && qa.reply) {
+          await queueReplyTask({
+            userId,
+            channel,
+            itemId: null,
+            itemTitle: rawTitle,
+            messageId: raw.id as string,
+            threadId,
+            buyerHandle,
+            replyText: qa.reply,
+            move: "answer",
+            counterAt: null,
+            auto: true,
+          });
+          await maybeBookConfirmedPickup({
+            qa,
+            channel,
+            buyerHandle,
+            itemId: null,
+            itemTitle: rawTitle,
+            messageId: raw.id as string,
+            phone,
+            sessionId: (session?.id as string) ?? null,
+          });
+          handled += 1;
+          continue;
+        }
+      }
+
       if (session?.id) {
         await admin
           .from("sms_sessions")
           .update({ last_offer_message_id: raw.id, updated_at: new Date().toISOString() })
           .eq("id", session.id);
       }
-      const rawTitle =
-        typeof (raw.raw as { item_title?: unknown } | null)?.item_title === "string"
-          ? ((raw.raw as { item_title: string }).item_title)
-          : `your ${CHANNEL_LABEL[channel]} listing`;
-      const amount = num(raw.offer_amount as number | string | null);
       await sendAndLogSms(
         userId,
         phone,
@@ -2569,7 +2818,7 @@ export async function processIncomingMessagesForSms(
           itemId: item.id,
           itemTitle: item.title,
           messageId: raw.id as string,
-          threadId: (raw.thread_id as string | null) ?? null,
+          threadId,
           buyerHandle,
           replyText,
           move: "counter",
@@ -2612,10 +2861,16 @@ export async function processIncomingMessagesForSms(
       continue;
     }
 
-    // Non-offer buyer question
+    // Non-offer buyer question or local pickup coordination
     if (raw.body) {
       if (autoNegotiate) {
-        const qa = await tryAnswerBuyerQuestion(item, String(raw.body));
+        const threadHistory = await loadThreadHistory(channel, threadId, buyerHandle, raw.id as string);
+        const qa = await tryAnswerBuyerQuestion(item, String(raw.body), {
+          channel,
+          buyerHandle,
+          pickupAddress,
+          threadHistory,
+        });
         if (qa.canAnswer && qa.reply) {
           await queueReplyTask({
             userId,
@@ -2623,12 +2878,22 @@ export async function processIncomingMessagesForSms(
             itemId: item.id,
             itemTitle: item.title,
             messageId: raw.id as string,
-            threadId: (raw.thread_id as string | null) ?? null,
+            threadId,
             buyerHandle,
             replyText: qa.reply,
             move: "answer",
             counterAt: null,
             auto: true,
+          });
+          await maybeBookConfirmedPickup({
+            qa,
+            channel,
+            buyerHandle,
+            itemId: item.id,
+            itemTitle: item.title,
+            messageId: raw.id as string,
+            phone,
+            sessionId: (session?.id as string) ?? null,
           });
           handled += 1;
           continue;
@@ -2685,6 +2950,7 @@ async function runAgentTurn(
       rulesRes,
       syncsRes,
       buyerMsgsRes,
+      gcalRes,
     ] = await Promise.all([
         admin
           .from("sms_messages")
@@ -2745,6 +3011,11 @@ async function runAgentTurn(
           .eq("direction", "incoming")
           .order("received_at", { ascending: false })
           .limit(6),
+        admin
+          .from("google_calendar_connections")
+          .select("email, connected_at")
+          .eq("user_id", contact.user_id)
+          .maybeSingle(),
       ]);
 
     const historyRows = ((historyRes.data ?? []) as Array<{
@@ -2936,6 +3207,7 @@ async function runAgentTurn(
       recentItems,
       hasReadyNode: Boolean(nodeRes.data && nodeRes.data.status === "ready"),
       useHouseNode: contact.use_house_node,
+      googleCalendarConnected: Boolean(gcalRes.data),
       sellerSetup: {
         complete: setupMissing.length === 0,
         missing: setupMissing,
@@ -3908,12 +4180,49 @@ async function runAgentTurn(
         };
       },
 
+      schedulePickup: async (input) => {
+        const query = (input.itemQuery ?? "").trim().toLowerCase();
+        const matchedItem = query
+          ? recentItems.find((it) => it.title.toLowerCase().includes(query))
+          : activeDraft
+            ? recentItems.find((it) => it.id === activeDraft.itemId) ?? recentItems[0]
+            : recentItems[0];
+        const ch: Channel = input.channel ?? "facebook";
+        const itemTitle = matchedItem?.title ?? (input.itemQuery?.trim() || "Marketplace item");
+        const booked = await recordFinalizedPickup({
+          userId: contact.user_id,
+          channel: ch,
+          buyerHandle: input.buyerHandle,
+          itemId: matchedItem?.id ?? null,
+          itemTitle,
+          pickupAddress: setupPickupAddress ?? "2244 Jackson Ave",
+          scheduledAtIso: input.pickupTimeIso,
+          notes: input.notes ?? null,
+        });
+        if (!booked.ok) return { ok: false, error: booked.error };
+        return {
+          ok: true,
+          when: formatPickupForSms(booked.scheduledAtIso),
+          pickupAddress: booked.pickupAddress,
+          itemTitle,
+          buyerHandle: input.buyerHandle,
+          googleSynced: booked.googleSynced,
+          googleConnected: booked.googleConnected,
+          googleEventLink: booked.googleEventLink,
+          googleError: booked.googleError,
+          connectGoogleCalendarUrl: booked.googleConnected
+            ? null
+            : `${siteUrl}/auth/google?calendar=1&next=/settings`,
+          addToGoogleCalendarUrl: booked.templateUrl,
+        };
+      },
+
       saveSellerSetup: async (input) => {
         const now = new Date().toISOString();
         const fullName = (input.fullName ?? "").trim().slice(0, 120) || setupFullName;
         const email = (input.email ?? "").trim().toLowerCase().slice(0, 254) || setupEmail;
         const phone = (input.phone ?? "").trim().slice(0, 32) || setupPhone || contact.phone;
-        const street = (input.street ?? "").trim().slice(0, 160);
+        const street = stripApartmentNumber((input.street ?? "").trim()).slice(0, 160);
         const city = (input.city ?? "").trim().slice(0, 80) || addrRow?.city || null;
         const stateCode = (input.state ?? "").trim().slice(0, 40) || addrRow?.state || null;
         const zip = (input.zip ?? "").trim().slice(0, 20) || setupZip;
@@ -4037,7 +4346,7 @@ async function runAgentTurn(
     await sendAndLogSms(
       contact.user_id,
       contact.phone,
-      "Hit a quick snag on my end — mind saying that again?",
+      "Hit a quick snag on my end. Mind saying that again?",
       activeSession?.id ?? null
     );
   }
