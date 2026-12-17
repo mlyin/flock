@@ -8,6 +8,7 @@ import ThemeToggle from "./ThemeToggle";
 const LINKS = [
   { href: "/", label: "Closet", icon: "closet" as const, mobile: true },
   { href: "/add", label: "Upload", icon: "upload" as const, mobile: true },
+  { href: "/import", label: "Import", icon: "import" as const, mobile: false },
   { href: "/autopilot", label: "Autopilot", icon: "autopilot" as const, mobile: true },
   { href: "/inbox", label: "Inbox", icon: "inbox" as const, mobile: true },
   { href: "/vault", label: "Vault", icon: "vault" as const, mobile: true },
@@ -30,6 +31,13 @@ function NavIcon({ kind }: { kind: (typeof LINKS)[number]["icon"] }) {
       return (
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M12 16V4m0 0-4 4m4-4 4 4" />
+          <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+        </svg>
+      );
+    case "import":
+      return (
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M12 4v12m0 0-4-4m4 4 4-4" />
           <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
         </svg>
       );

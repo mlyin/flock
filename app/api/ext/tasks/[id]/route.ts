@@ -7,6 +7,10 @@ import {
   normalizeImportedListings,
   normalizeSyncedMessages,
 } from "@/lib/closet-import";
+import {
+  maybeQueuePostConnectClosetImport,
+  reconcileAndAdoptImportedListings,
+} from "@/lib/closet-sync-server";
 import { matchListingToItem } from "@/lib/reconcile";
 import { notifySmsCompsReady, processIncomingMessagesForSms } from "@/lib/sms-server";
 import { sendSms } from "@/lib/twilio";
@@ -274,9 +278,11 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         .eq("channel", ch);
 
       // Instinct loop: once sign-in succeeds, automatically resume any recent
-      // listings on this channel that paused waiting for login/2FA.
+      // listings on this channel that paused waiting for login/2FA, and pull
+      // existing active listings into Closet in the background.
       let resumedCount = 0;
       if (nextStatus === "done") {
+        await maybeQueuePostConnectClosetImport(admin, who.userId, ch).catch(() => false);
         const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
         const { data: waiting } = await admin
           .from("fill_jobs")
@@ -490,113 +496,25 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       CHANNELS.includes(task.channel as Channel)
     ) {
       const ch = task.channel as Channel;
+      const taskPayload = (task.payload ?? {}) as { autoAdopt?: boolean };
       const normalized = normalizeImportedListings(body.result?.listings, ch);
-      const rows = normalized.map((l) => ({
-        user_id: who.userId,
+      const outcome = await reconcileAndAdoptImportedListings({
+        userId: who.userId,
         channel: ch,
-        external_id: l.external_id,
-        url: l.url,
-        title: l.title,
-        price: l.price,
-        photo_url: l.photo_url,
-        status: l.status,
-        raw: l.raw,
-        last_seen_at: now,
-      }));
-
-      if (rows.length > 0) {
-        const { error: upsertErr } = await admin
-          .from("external_listings")
-          .upsert(rows, { onConflict: "user_id,channel,external_id" });
-
-        if (upsertErr) {
-          await admin.from("channel_syncs").upsert({
-            user_id: who.userId,
-            channel: ch,
-            last_sync_at: now,
-            found: 0,
-            error: upsertErr.message,
-          });
-          throw upsertErr;
-        }
-      }
-
-      // Conservative reconciliation against existing items/listings:
-      // only unambiguous matches, never resurrect sold listings, never write sales.
-      let matched = 0;
-      if (rows.length > 0) {
-        const { data: items } = await admin
-          .from("items")
-          .select("id, title, brand")
-          .eq("user_id", who.userId);
-
-        const matchable = (items ?? []) as Array<{
-          id: string;
-          title: string;
-          brand: string | null;
-        }>;
-
-        if (matchable.length > 0) {
-          for (const row of rows) {
-            let match = matchListingToItem(row.external_id, matchable);
-            if (!match.itemId && !/items match/.test(match.reason) && row.title) {
-              match = matchListingToItem(row.title, matchable);
-            }
-            if (!match.itemId) continue;
-
-            await admin
-              .from("external_listings")
-              .update({ item_id: match.itemId, matched_at: now })
-              .eq("user_id", who.userId)
-              .eq("channel", ch)
-              .eq("external_id", row.external_id);
-
-            matched += 1;
-
-            const { data: listing } = await admin
-              .from("listings")
-              .select("id, url, status")
-              .eq("user_id", who.userId)
-              .eq("item_id", match.itemId)
-              .eq("channel", ch)
-              .maybeSingle();
-
-            if (!listing) continue;
-
-            const patch: Record<string, unknown> = { last_synced_at: now };
-            if (!listing.url && row.url) patch.url = row.url;
-            if (row.price !== null && row.price > 0) {
-              patch.market_price = row.price;
-              patch.market_price_at = now;
-            }
-            if (row.status === "active" && listing.status === "draft") patch.status = "live";
-            if (row.status === "ended" && listing.status === "live") patch.status = "ended";
-
-            await admin
-              .from("listings")
-              .update(patch)
-              .eq("id", listing.id)
-              .eq("user_id", who.userId);
-
-            if (patch.status === "live") {
-              await admin
-                .from("items")
-                .update({ status: "listed" })
-                .eq("id", match.itemId)
-                .eq("user_id", who.userId)
-                .neq("status", "sold");
-            }
-          }
-        }
-      }
+        normalized,
+        autoAdopt: taskPayload.autoAdopt !== false,
+        nowIso: now,
+      });
 
       await admin
         .from("node_tasks")
         .update({
           result: {
             ...(body.result ?? {}),
-            imported: rows.length,
-            matched,
+            imported: outcome.imported,
+            matched: outcome.matched,
+            adopted: outcome.adopted,
+            photosPulled: outcome.photosPulled,
           },
         })
         .eq("id", id)
@@ -606,7 +524,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         user_id: who.userId,
         channel: ch,
         last_sync_at: now,
-        found: rows.length,
+        found: outcome.imported,
         error: null,
       });
     }

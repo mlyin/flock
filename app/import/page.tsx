@@ -19,11 +19,11 @@ export default async function ImportPage() {
   return (
     <>
       <div className="pagehead">
-        <h1>Bring your closet in</h1>
+        <h1>Sync &amp; import your closet</h1>
         <p>
-          Import what you already have live across Depop, eBay, Poshmark, Mercari, Vinted, and
-          Grailed — with listing URLs attached so sale detection and cross-listing work from day
-          one.
+          Pull everything you already have live across eBay, Facebook Marketplace, Depop, Poshmark,
+          Mercari, Vinted, and Grailed — duplicates across platforms merge onto one Closet row with
+          photos attached, ready to cross-list.
         </p>
       </div>
 

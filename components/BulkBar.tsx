@@ -4,12 +4,13 @@ import { useEffect, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  bulkDeleteItems,
   bulkDropPrices,
   categorizeAndListItems,
   mergeAndListItems,
 } from "@/app/actions";
 
-type BusyAction = "merge-list" | "merge-only" | "list-all" | "drop" | null;
+type BusyAction = "merge-list" | "merge-only" | "list-all" | "drop" | "delete" | null;
 
 /**
  * Contextual bulk bar when 1+ garments are checked in the closet table.
@@ -31,6 +32,8 @@ export default function BulkBar({
 }) {
   const [percent, setPercent] = useState("10");
   const [confirmingDrop, setConfirmingDrop] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState<"normal" | "force" | null>(null);
+  const [liveBlockedIds, setLiveBlockedIds] = useState<string[]>([]);
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [note, setNote] = useState<{ tone: "ok" | "bad"; text: string; itemId?: string } | null>(
     null
@@ -41,6 +44,8 @@ export default function BulkBar({
   // Reset pending confirmation whenever selection or percent changes.
   useEffect(() => {
     setConfirmingDrop(false);
+    setConfirmingDelete(null);
+    setLiveBlockedIds([]);
   }, [selected.length, percent]);
 
   if (selected.length === 0 && !note) return null;
@@ -156,15 +161,61 @@ export default function BulkBar({
     });
   };
 
+  const executeDelete = (force = false) => {
+    const targetIds = force && liveBlockedIds.length > 0 ? liveBlockedIds : selected;
+    if (targetIds.length === 0) return;
+    setNote(null);
+    setConfirmingDrop(false);
+    setBusyAction("delete");
+    start(async () => {
+      const outcome = await bulkDeleteItems(targetIds, { force });
+      setBusyAction(null);
+      if (!outcome.ok) {
+        if (!force && outcome.error.includes("Still live on")) {
+          setLiveBlockedIds(targetIds);
+          setConfirmingDelete("force");
+        } else {
+          setConfirmingDelete(null);
+        }
+        setNote({ tone: "bad", text: outcome.error });
+        return;
+      }
+
+      if (outcome.skippedLive.length > 0) {
+        const skippedChannels = Array.from(
+          new Set(outcome.skippedLive.flatMap((s) => s.channels))
+        ).join(", ");
+        setLiveBlockedIds(outcome.skippedLive.map((s) => s.id));
+        setConfirmingDelete("force");
+        setNote({
+          tone: "bad",
+          text: `Deleted ${outcome.deleted} ${outcome.deleted === 1 ? "item" : "items"} · Skipped ${outcome.skippedLive.length} still live on ${skippedChannels} (deleting from Flock won't take down marketplace listings).`,
+        });
+        router.refresh();
+        return;
+      }
+
+      setConfirmingDelete(null);
+      setLiveBlockedIds([]);
+      setNote({
+        tone: "ok",
+        text: `Deleted ${outcome.deleted} ${outcome.deleted === 1 ? "item" : "items"} and removed stored photos.`,
+      });
+      onClear();
+      router.refresh();
+    });
+  };
+
   return (
     <div
       className="bulkbar"
       role="region"
       aria-label="Bulk actions"
       onKeyDown={(e) => {
-        if (e.key === "Escape" && confirmingDrop) {
+        if (e.key === "Escape" && (confirmingDrop || confirmingDelete)) {
           e.preventDefault();
           setConfirmingDrop(false);
+          setConfirmingDelete(null);
         }
       }}
     >
@@ -185,6 +236,63 @@ export default function BulkBar({
             className="button button-sm button-quiet"
             disabled={pending}
             onClick={() => setConfirmingDrop(false)}
+          >
+            Cancel
+          </button>
+        </div>
+      ) : confirmingDelete ? (
+        <div
+          className="bulkbar-confirm bulkbar-confirm-danger"
+          role="group"
+          aria-label="Confirm bulk delete"
+        >
+          {confirmingDelete === "force" ? (
+            <>
+              <span>
+                <strong>
+                  {liveBlockedIds.length || selected.length}{" "}
+                  {(liveBlockedIds.length || selected.length) === 1 ? "item is" : "items are"} still
+                  marked live.
+                </strong>{" "}
+                Remove from Flock anyway? (Marketplace listings will stay up until ended.)
+              </span>
+              <button
+                type="button"
+                className="button button-sm button-danger"
+                disabled={pending}
+                onClick={() => executeDelete(true)}
+              >
+                {busyAction === "delete"
+                  ? "Removing…"
+                  : `Remove ${liveBlockedIds.length || selected.length} anyway`}
+              </button>
+            </>
+          ) : (
+            <>
+              <span>
+                Permanently delete <strong>{selected.length}</strong>{" "}
+                {selected.length === 1 ? "item" : "items"} and their photos? This cannot be undone.
+              </span>
+              <button
+                type="button"
+                className="button button-sm button-danger"
+                disabled={pending}
+                onClick={() => executeDelete(false)}
+              >
+                {busyAction === "delete"
+                  ? "Deleting…"
+                  : `Delete ${selected.length} ${selected.length === 1 ? "item" : "items"}`}
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            className="button button-sm button-quiet"
+            disabled={pending}
+            onClick={() => {
+              setConfirmingDelete(null);
+              setLiveBlockedIds([]);
+            }}
           >
             Cancel
           </button>
@@ -256,9 +364,25 @@ export default function BulkBar({
             type="button"
             className="pill"
             disabled={pending || !pctValid}
-            onClick={() => setConfirmingDrop(true)}
+            onClick={() => {
+              setConfirmingDelete(null);
+              setConfirmingDrop(true);
+            }}
           >
             {busyAction === "drop" ? "Dropping…" : "Drop price…"}
+          </button>
+
+          <button
+            type="button"
+            className="pill bulkbar-delete-btn"
+            disabled={pending}
+            onClick={() => {
+              setNote(null);
+              setConfirmingDrop(false);
+              setConfirmingDelete("normal");
+            }}
+          >
+            {busyAction === "delete" ? "Deleting…" : "Delete…"}
           </button>
         </>
       )}

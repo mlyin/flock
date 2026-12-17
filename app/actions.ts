@@ -895,6 +895,90 @@ export async function deleteItem(itemId: string): Promise<{ ok: true } | { ok: f
 }
 
 /**
+ * Bulk-delete Closet items and their Storage photos.
+ *
+ * By default refuses items with `status = 'live'` listings so a seller never
+ * accidentally forgets about something still up for sale. Pass `{ force: true }`
+ * only after an explicit second confirmation when the seller has already ended
+ * those listings externally.
+ */
+export async function bulkDeleteItems(
+  itemIdsRaw: string[],
+  opts?: { force?: boolean }
+): Promise<
+  | {
+      ok: true;
+      deleted: number;
+      skippedLive: Array<{ id: string; channels: string[] }>;
+    }
+  | { ok: false; error: string }
+> {
+  const itemIds = Array.from(new Set(itemIdsRaw.filter((id) => typeof id === "string" && id.trim())));
+  if (itemIds.length === 0) return { ok: false, error: "Select at least one item to delete." };
+  if (itemIds.length > 100) return { ok: false, error: "Delete at most 100 items at a time." };
+
+  const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "You're signed out. Sign in and try again." };
+
+  const force = opts?.force === true;
+  const skippedLive: Array<{ id: string; channels: string[] }> = [];
+  let deletableIds = itemIds;
+
+  if (!force) {
+    const { data: liveRows, error: liveErr } = await supabase
+      .from("listings")
+      .select("item_id, channel")
+      .in("item_id", itemIds)
+      .eq("status", "live");
+
+    if (liveErr) return { ok: false, error: liveErr.message };
+
+    const liveByItem = new Map<string, string[]>();
+    for (const row of liveRows ?? []) {
+      const id = row.item_id as string;
+      const ch = String(row.channel);
+      const list = liveByItem.get(id) ?? [];
+      if (!list.includes(ch)) list.push(ch);
+      liveByItem.set(id, list);
+    }
+
+    deletableIds = itemIds.filter((id) => !liveByItem.has(id));
+    for (const [id, channels] of liveByItem.entries()) {
+      skippedLive.push({ id, channels });
+    }
+  }
+
+  if (deletableIds.length === 0) {
+    const channelsList = Array.from(new Set(skippedLive.flatMap((s) => s.channels))).join(", ");
+    return {
+      ok: false,
+      error: `Still live on ${channelsList || "marketplaces"}. Deleting here won't take those listings down — end them first, or remove anyway if already taken down.`,
+    };
+  }
+
+  const { data: photos } = await supabase
+    .from("photos")
+    .select("storage_path")
+    .in("item_id", deletableIds);
+
+  const paths = (photos ?? []).map((p) => p.storage_path).filter(Boolean);
+  if (paths.length > 0) {
+    await supabase.storage.from(BUCKET).remove(paths);
+  }
+
+  const { error } = await supabase.from("items").delete().in("id", deletableIds);
+  if (error) return { ok: false, error: error.message };
+
+  revalidatePath("/");
+  revalidatePath("/add");
+  revalidatePath("/import");
+  return { ok: true, deleted: deletableIds.length, skippedLive };
+}
+
+/**
  * Start a Stripe Checkout session for a paid plan.
  *
  * `client_reference_id` and the subscription metadata both carry the Supabase
@@ -1724,6 +1808,16 @@ export async function adoptExternalListing(
     .from("external_listings")
     .update({ item_id: item.id, matched_at: new Date().toISOString() })
     .eq("id", ext.id);
+
+  if (ext.photo_url || ext.url) {
+    const { pullListingCoverPhoto } = await import("@/lib/closet-sync-server");
+    await pullListingCoverPhoto({
+      userId: user.id,
+      itemId: item.id,
+      photoUrl: (ext.photo_url as string | null) ?? null,
+      listingUrl: (ext.url as string | null) ?? null,
+    }).catch(() => false);
+  }
 
   revalidatePath("/import");
   revalidatePath("/");

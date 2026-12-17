@@ -7,7 +7,7 @@ import {
   startBrowserSessionSignIn,
   verifyBrowserSessionSignIn,
 } from "@/app/vault-actions";
-import type { Channel } from "@/lib/fees";
+import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
 import type { ChannelHealth } from "@/lib/heartbeat";
 import type { SessionAlert } from "@/lib/session-health";
 import ChannelIcon from "./ChannelIcon";
@@ -179,11 +179,22 @@ export default function SyncHealth({
           router.refresh();
         }}
         onActivateChannel={async (ch) => {
-          await startBrowserSessionSignIn(ch);
+          const res = await startBrowserSessionSignIn(ch);
+          if (!res.ok) return { ok: false, error: res.error };
+          if (!res.hasReadyNode) {
+            return {
+              ok: false,
+              error: `Cloud browser is offline — start it in Settings, then try ${CHANNEL_LABEL[ch]} again.`,
+              hasReadyNode: false,
+            };
+          }
+          return { ok: true, hasReadyNode: true };
         }}
         onVerifyChannel={async (ch) => {
-          await verifyBrowserSessionSignIn(ch);
+          const res = await verifyBrowserSessionSignIn(ch);
           router.refresh();
+          if (!res.ok) return { ok: false, error: res.error };
+          return { ok: true, hasReadyNode: res.hasReadyNode };
         }}
       />
     </>

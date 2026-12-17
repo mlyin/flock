@@ -10,6 +10,12 @@ import "./cloud-browser-modal.css";
 
 export type CloudBrowserModalMode = "sso" | "create_account" | "watch";
 
+export type ActivateChannelResult = {
+  ok: boolean;
+  error?: string;
+  hasReadyNode?: boolean;
+};
+
 export type CloudBrowserModalProps = {
   open: boolean;
   channels: Channel[];
@@ -18,9 +24,9 @@ export type CloudBrowserModalProps = {
   mode: CloudBrowserModalMode;
   onClose: () => void;
   /** Opens the given marketplace login/signup page inside the live cloud browser. */
-  onActivateChannel?: (channel: Channel) => Promise<void> | void;
+  onActivateChannel?: (channel: Channel) => Promise<ActivateChannelResult | void> | void;
   /** Triggers session verification once the seller finishes signing in on this channel. */
-  onVerifyChannel?: (channel: Channel) => Promise<void> | void;
+  onVerifyChannel?: (channel: Channel) => Promise<ActivateChannelResult | void> | void;
 };
 
 /**
@@ -47,6 +53,7 @@ export default function CloudBrowserModal({
   const [connectedSet, setConnectedSet] = useState<Set<Channel>>(new Set());
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const channelKey = channels.join(",");
   const wasOpenRef = useRef(false);
@@ -63,6 +70,7 @@ export default function CloudBrowserModal({
     setConnectedSet(new Set());
     setLoaded(false);
     setBusy(false);
+    setActionError(null);
   }, [open, channelKey, initialChannel, mode, channels]);
 
   // Poll vault_credentials every 2.5s while the modal is open so the instant
@@ -149,6 +157,21 @@ export default function CloudBrowserModal({
           : "Sign in below — Flock detects login automatically and keeps your session alive with zero passwords saved."
         : "Your Google session stays active in this browser — sign in below and Flock will detect it automatically.";
 
+  async function activateAndCheck(target: Channel) {
+    if (!onActivateChannel) return;
+    setActionError(null);
+    const res = await onActivateChannel(target);
+    if (res && typeof res === "object") {
+      if (!res.ok) {
+        setActionError(res.error || `Couldn't open ${CHANNEL_LABEL[target]} in your cloud browser.`);
+      } else if (res.hasReadyNode === false) {
+        setActionError(
+          `Your cloud browser is offline — start it in Settings, then click ${CHANNEL_LABEL[target]} again.`
+        );
+      }
+    }
+  }
+
   async function handleJumpTo(idx: number) {
     const target = channels[idx];
     if (!target || busy) return;
@@ -156,7 +179,7 @@ export default function CloudBrowserModal({
     if (onActivateChannel) {
       setBusy(true);
       try {
-        await onActivateChannel(target);
+        await activateAndCheck(target);
       } finally {
         setBusy(false);
       }
@@ -184,21 +207,22 @@ export default function CloudBrowserModal({
       return;
     }
     setBusy(true);
+    setActionError(null);
     try {
       if (onVerifyChannel) {
-        await onVerifyChannel(current);
+        const res = await onVerifyChannel(current);
+        if (res && typeof res === "object" && !res.ok) {
+          setActionError(res.error || `Couldn't verify ${CHANNEL_LABEL[current]} right now.`);
+          return;
+        }
       }
       setCompleted((prev) => (prev.includes(current) ? prev : [...prev, current]));
       if (nextUnconnectedIdx >= 0) {
         setStepIdx(nextUnconnectedIdx);
-        if (onActivateChannel) {
-          await onActivateChannel(channels[nextUnconnectedIdx]);
-        }
+        await activateAndCheck(channels[nextUnconnectedIdx]);
       } else if (nextChannel) {
         setStepIdx((i) => i + 1);
-        if (onActivateChannel) {
-          await onActivateChannel(nextChannel);
-        }
+        await activateAndCheck(nextChannel);
       } else {
         router.refresh();
         onClose();
@@ -303,6 +327,24 @@ export default function CloudBrowserModal({
               );
             })}
           </nav>
+        )}
+
+        {actionError && (
+          <div className="cbm-live-bar cbm-live-bar-bad" role="alert">
+            <span>
+              <strong>✕ {actionError}</strong>
+            </span>
+            {current && onActivateChannel && (
+              <button
+                type="button"
+                className="button button-sm button-quiet"
+                disabled={busy}
+                onClick={() => handleJumpTo(stepIdx)}
+              >
+                Retry {VAULT_CHANNEL_SHORT[current]}
+              </button>
+            )}
+          </div>
         )}
 
         {current && (

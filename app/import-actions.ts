@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
 import {
+  IMPORTABLE_CHANNELS,
   buildSellerClosetUrl,
   cleanShopHandle,
   isImportableChannel,
@@ -26,6 +27,7 @@ export type ImportTaskView = {
   url: string | null;
   importedCount: number | null;
   matchedCount: number | null;
+  adoptedCount: number | null;
   error: string | null;
   requestedAt: string;
   claimedAt: string | null;
@@ -47,10 +49,19 @@ export type ChannelSyncSummary = {
 export type ClosetImportState = {
   hasReadyNode: boolean;
   nodeStatus: string | null;
+  connectedChannels: ImportableChannel[];
   tasks: ImportTaskView[];
   countsByChannel: Partial<Record<Channel, ChannelImportCounts>>;
   lastSyncByChannel: Partial<Record<Channel, ChannelSyncSummary>>;
 };
+
+export type QueueSyncAllOutcome =
+  | {
+      ok: true;
+      queued: ImportableChannel[];
+      alreadyQueued: ImportableChannel[];
+    }
+  | { ok: false; error: string };
 
 export type QueueClosetImportOutcome =
   | {
@@ -148,6 +159,7 @@ export async function queueCloudClosetImport(
       payload: {
         url,
         handle: cleanHandle || null,
+        autoAdopt: true,
         source: "import_page",
       },
       status: "queued",
@@ -163,6 +175,7 @@ export async function queueCloudClosetImport(
   }
 
   revalidatePath("/import");
+  revalidatePath("/");
   return {
     ok: true,
     taskId: inserted.id as string,
@@ -170,6 +183,115 @@ export async function queueCloudClosetImport(
     url,
     alreadyQueued: false,
   };
+}
+
+/**
+ * One-click sync across every connected marketplace (eBay, Facebook Marketplace,
+ * Depop, Poshmark, Mercari, Vinted, Grailed). Pulls active listings, merges
+ * cross-platform duplicates onto the same Closet row, fetches photos, and
+ * auto-adopts everything into the main Closet table.
+ */
+export async function queueSyncAllConnectedPlatforms(): Promise<QueueSyncAllOutcome> {
+  const { user } = await currentAuthedUser();
+  if (!user) {
+    return { ok: false, error: "You're signed out. Sign in and try again." };
+  }
+
+  const admin = supabaseAdmin();
+  const [{ data: nodeRaw }, { data: vaultRows }, { data: liveRows }, { data: openTasks }] =
+    await Promise.all([
+      admin
+        .from("nodes")
+        .select("id, status, token_id, extension_tokens ( revoked_at )")
+        .eq("user_id", user.id)
+        .eq("status", "ready")
+        .not("token_id", "is", null)
+        .maybeSingle(),
+      admin
+        .from("vault_credentials")
+        .select("channel, session_status")
+        .eq("user_id", user.id)
+        .eq("session_status", "connected"),
+      admin
+        .from("listings")
+        .select("channel")
+        .eq("user_id", user.id)
+        .eq("status", "live"),
+      admin
+        .from("node_tasks")
+        .select("channel")
+        .eq("user_id", user.id)
+        .eq("kind", "import_closet")
+        .in("status", ["queued", "running"]),
+    ]);
+
+  const node = nodeRaw as unknown as {
+    id: string;
+    status: string;
+    token_id: string | null;
+    extension_tokens: { revoked_at: string | null } | null;
+  } | null;
+
+  if (!node || !node.token_id || node.extension_tokens?.revoked_at) {
+    return {
+      ok: false,
+      error:
+        "Your cloud browser is offline. Start it in Settings and connect your marketplaces in Vault first.",
+    };
+  }
+
+  const connectedSet = new Set<ImportableChannel>();
+  for (const row of (vaultRows ?? []) as Array<{ channel: string }>) {
+    if (isImportableChannel(row.channel)) connectedSet.add(row.channel);
+  }
+  for (const row of (liveRows ?? []) as Array<{ channel: string }>) {
+    if (isImportableChannel(row.channel)) connectedSet.add(row.channel);
+  }
+
+  const targets = IMPORTABLE_CHANNELS.filter((ch) => connectedSet.has(ch));
+  if (targets.length === 0) {
+    return {
+      ok: false,
+      error: "No connected marketplaces found yet. Connect at least one platform in Vault first.",
+    };
+  }
+
+  const openSet = new Set<string>(
+    ((openTasks ?? []) as Array<{ channel: string | null }>)
+      .map((t) => t.channel)
+      .filter((c): c is string => Boolean(c))
+  );
+
+  const queued: ImportableChannel[] = [];
+  const alreadyQueued: ImportableChannel[] = [];
+
+  for (const ch of targets) {
+    if (openSet.has(ch)) {
+      alreadyQueued.push(ch);
+      continue;
+    }
+    const { error } = await admin.from("node_tasks").insert({
+      user_id: user.id,
+      kind: "import_closet",
+      channel: ch,
+      payload: {
+        url: buildSellerClosetUrl(ch),
+        handle: null,
+        autoAdopt: true,
+        source: "sync_all",
+      },
+      status: "queued",
+    });
+    if (!error) queued.push(ch);
+  }
+
+  if (queued.length === 0 && alreadyQueued.length === 0) {
+    return { ok: false, error: "Couldn't queue closet sync right now. Try again in a moment." };
+  }
+
+  revalidatePath("/import");
+  revalidatePath("/");
+  return { ok: true, queued, alreadyQueued };
 }
 
 /**
@@ -182,13 +304,14 @@ export async function getClosetImportState(): Promise<ClosetImportState> {
     return {
       hasReadyNode: false,
       nodeStatus: null,
+      connectedChannels: [],
       tasks: [],
       countsByChannel: {},
       lastSyncByChannel: {},
     };
   }
 
-  const [nodeRes, tasksRes, extRes, syncsRes] = await Promise.all([
+  const [nodeRes, tasksRes, extRes, syncsRes, vaultRes, liveRes] = await Promise.all([
     supabase
       .from("nodes")
       .select("id, status, token_id, extension_tokens ( revoked_at )")
@@ -200,7 +323,7 @@ export async function getClosetImportState(): Promise<ClosetImportState> {
       .eq("user_id", user.id)
       .eq("kind", "import_closet")
       .order("requested_at", { ascending: false })
-      .limit(10),
+      .limit(12),
     supabase
       .from("external_listings")
       .select("channel, item_id, status")
@@ -209,7 +332,26 @@ export async function getClosetImportState(): Promise<ClosetImportState> {
       .from("channel_syncs")
       .select("channel, last_sync_at, found, error")
       .eq("user_id", user.id),
+    supabase
+      .from("vault_credentials")
+      .select("channel, session_status")
+      .eq("user_id", user.id)
+      .eq("session_status", "connected"),
+    supabase
+      .from("listings")
+      .select("channel")
+      .eq("user_id", user.id)
+      .eq("status", "live"),
   ]);
+
+  const connectedSet = new Set<ImportableChannel>();
+  for (const row of (vaultRes.data ?? []) as Array<{ channel: string }>) {
+    if (isImportableChannel(row.channel)) connectedSet.add(row.channel);
+  }
+  for (const row of (liveRes.data ?? []) as Array<{ channel: string }>) {
+    if (isImportableChannel(row.channel)) connectedSet.add(row.channel);
+  }
+  const connectedChannels = IMPORTABLE_CHANNELS.filter((ch) => connectedSet.has(ch));
 
   const node = nodeRes.data as unknown as {
     id: string;
@@ -227,7 +369,7 @@ export async function getClosetImportState(): Promise<ClosetImportState> {
     channel: Channel | null;
     status: ImportTaskStatus;
     payload: { handle?: string | null; url?: string | null } | null;
-    result: { imported?: number; matched?: number; listings?: unknown[] } | null;
+    result: { imported?: number; matched?: number; adopted?: number; listings?: unknown[] } | null;
     error: string | null;
     requested_at: string;
     claimed_at: string | null;
@@ -244,6 +386,7 @@ export async function getClosetImportState(): Promise<ClosetImportState> {
             ? t.result.listings.length
             : null;
       const matchedCount = typeof t.result?.matched === "number" ? t.result.matched : null;
+      const adoptedCount = typeof t.result?.adopted === "number" ? t.result.adopted : null;
       return {
         id: t.id,
         channel: t.channel,
@@ -252,6 +395,7 @@ export async function getClosetImportState(): Promise<ClosetImportState> {
         url: typeof t.payload?.url === "string" ? t.payload.url : null,
         importedCount,
         matchedCount,
+        adoptedCount,
         error: t.error ?? null,
         requestedAt: t.requested_at,
         claimedAt: t.claimed_at ?? null,
@@ -292,6 +436,7 @@ export async function getClosetImportState(): Promise<ClosetImportState> {
   return {
     hasReadyNode,
     nodeStatus: node?.status ?? null,
+    connectedChannels,
     tasks,
     countsByChannel,
     lastSyncByChannel,

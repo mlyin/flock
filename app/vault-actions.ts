@@ -173,6 +173,16 @@ async function queueOneTimeSignIn(
     hasReadyNode = ensuredNode.ready;
   }
 
+  // Stamp `last_opened_at` immediately on interactive browser sign-in actions so
+  // background inbox sync pauses right away before the iframe even loads.
+  if (opts.mode === "open_login" || opts.mode === "verify_session") {
+    await admin
+      .from("nodes")
+      .update({ last_opened_at: new Date().toISOString() })
+      .eq("user_id", userId)
+      .in("status", ["ready", "paused"]);
+  }
+
   // Clear any stale queued/running sign_in task for this channel before enqueueing fresh work.
   await admin
     .from("node_tasks")

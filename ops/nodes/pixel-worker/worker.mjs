@@ -725,6 +725,7 @@ async function runPixelLoop(
     }
   };
   page.on("filechooser", onFileChooser);
+  activeMainPage = page;
 
   try {
     if (!skipNavigate && startUrl) {
@@ -841,6 +842,7 @@ async function runPixelLoop(
       photosAttached,
     };
   } finally {
+    if (activeMainPage === page) activeMainPage = null;
     page.off("filechooser", onFileChooser);
   }
 }
@@ -1127,43 +1129,7 @@ async function handleNodeTask(context, task) {
       // non-blocking auto-detect watcher so the modal advances automatically
       // once the human finishes signing in.
       if (mode === "open_login") {
-        cancelLoginWatch();
-        // Tidy up leftover blank tabs and stale Google OAuth popups to keep RAM low.
-        for (const p of context.pages()) {
-          if (p === page || p.isClosed()) continue;
-          const u = p.url();
-          if (u === "about:blank" || u.startsWith("https://accounts.google.com/v3/signin/")) {
-            await p.close().catch(() => {});
-          }
-        }
-        const matchingTabs = findMatchingChannelTabs(context, page, task.channel);
-        const existingTab = matchingTabs[0] || null;
-        let targetPage = page;
-        if (existingTab) {
-          await page.close().catch(() => {});
-          targetPage = existingTab;
-          // Close extra duplicate tabs for this channel so Chrome stays lean.
-          for (const extra of matchingTabs.slice(1)) {
-            await extra.close().catch(() => {});
-          }
-        }
-        // Bring the tab to front IMMEDIATELY so the user sees the switch in ~1-3s
-        // instead of staring at the previous marketplace while the new page loads.
-        await targetPage.bringToFront().catch(() => {});
-        // Navigate straight to loginUrl using `commit` so slow sites never stall
-        // task completion or login watching while images/scripts finish loading.
-        await targetPage.goto(loginUrl, { waitUntil: "commit", timeout: 15_000 }).catch(() => {});
-        await targetPage.bringToFront().catch(() => {});
-        startLoginWatcher(task.channel);
-        await api(`/api/ext/tasks/${task.id}`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            ok: true,
-            status: "done",
-            result: { opened: true, url: targetPage.url() },
-          }),
-        });
+        await handleOpenLoginTask(context, task, page);
         return;
       }
 
@@ -1632,12 +1598,20 @@ async function handleNodeTask(context, task) {
       }
 
       const handle = typeof task.payload?.handle === "string" ? task.payload.handle.trim() : "";
+      const channelImportHint =
+        task.channel === "facebook"
+          ? "On Facebook Marketplace (facebook.com/marketplace/you/selling), read every active/available listing under Your Listings (scroll down to load all). Skip Drafts and Deleted listings; include active listings with their exact title, numeric price, status='active', and listing URL if visible."
+          : task.channel === "ebay"
+            ? "On eBay Seller Hub Active Listings (ebay.com/sh/lst/active), read every active listing row — capture the exact listing title, Buy It Now price, item ID (12-digit eBay item number -> external_id and url https://www.ebay.com/itm/<itemId>), and status='active'."
+            : `Read every active listing shown on your ${task.channel} selling/closet page, capturing the exact title, price, listing URL/external_id if visible, photo_url if visible, and status='active'.`;
+
       const prompt = [
         `Read the seller's active listings on ${task.channel} from this shop/selling page (${startUrl}).`,
         handle ? `Seller handle: ${handle}` : null,
         "STRICT READ-ONLY RULE: NEVER edit, delete, relist, bump, share, mark sold, change prices, or mutate any listing. Only view and scroll.",
-        "If redirected to home or a dashboard instead of active listings, navigate to your Profile / Closet / Active Listings view first.",
-        "Scroll down up to 5 times if needed to collect the seller's active listings (up to 50 listings).",
+        channelImportHint,
+        "If redirected to home or a dashboard instead of active listings, navigate to your Profile / Closet / Active Listings / Your Listings view first.",
+        "Scroll down up to 6 times if needed to collect all active listings (up to 50 listings).",
         "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then navigate to the active listings page and read them.",
         "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA, SMS/email 2FA, or missing Vault login blocks you, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
         'Finish by replying strictly with: DONE: {"listings":[{"external_id":"optional-id","url":"https://...","title":"Exact listing title","price":45,"photo_url":"https://...","status":"active"}]}',
@@ -1789,6 +1763,101 @@ async function isCdpReady() {
   }
 }
 
+const FAST_SIGNIN_POLL_MS = Number(process.env.FLOCK_FAST_SIGNIN_POLL_MS || 1500);
+let activeMainPage = null;
+
+async function handleOpenLoginTask(context, task, existingPage = null) {
+  const loginUrl = LOGIN_URL[task.channel];
+  if (!loginUrl) {
+    if (existingPage && existingPage !== activeMainPage) await existingPage.close().catch(() => {});
+    await api(`/api/ext/tasks/${task.id}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ok: false, status: "failed", error: `Unknown login URL for ${task.channel}` }),
+    });
+    return;
+  }
+
+  console.log(`[pixel-worker] fast open_login ${task.id} (${task.channel} -> ${loginUrl})`);
+  cancelLoginWatch();
+
+  // Tidy up leftover blank tabs and stale Google OAuth popups without touching any active task tab.
+  for (const p of context.pages()) {
+    if (p === existingPage || p === activeMainPage || p.isClosed()) continue;
+    const u = p.url();
+    if (u === "about:blank" || u.startsWith("https://accounts.google.com/v3/signin/")) {
+      await p.close().catch(() => {});
+    }
+  }
+
+  const matchingTabs = findMatchingChannelTabs(context, existingPage, task.channel).filter(
+    (p) => p !== activeMainPage
+  );
+  const reusedTab = matchingTabs[0] || null;
+  let targetPage = existingPage;
+
+  if (reusedTab) {
+    if (existingPage && existingPage !== activeMainPage) {
+      await existingPage.close().catch(() => {});
+    }
+    targetPage = reusedTab;
+    for (const extra of matchingTabs.slice(1)) {
+      await extra.close().catch(() => {});
+    }
+  } else if (!targetPage) {
+    targetPage = await context.newPage();
+  }
+
+  // Bring the tab to front IMMEDIATELY so the user sees the switch in ~1-2s
+  // instead of staring at the previous marketplace while the new page loads.
+  await targetPage.bringToFront().catch(() => {});
+  await targetPage.goto(loginUrl, { waitUntil: "commit", timeout: 15_000 }).catch(() => {});
+  await targetPage.bringToFront().catch(() => {});
+  startLoginWatcher(task.channel);
+
+  await api(`/api/ext/tasks/${task.id}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      ok: true,
+      status: "done",
+      result: { opened: true, url: targetPage.url() },
+    }),
+  });
+}
+
+let fastSignInBusy = false;
+async function pollFastSignInOnce() {
+  if (fastSignInBusy) return;
+  fastSignInBusy = true;
+  let browser;
+  try {
+    if (!(await isCdpReady())) return;
+    const { tasks = [] } = await api("/api/ext/tasks?fast=1");
+    if (tasks.length === 0) return;
+
+    browser = await chromium.connectOverCDP(CDP_URL, { timeout: 10_000 });
+    const context = browser.contexts()[0] || (await browser.newContext({ viewport: VIEWPORT }));
+
+    for (const task of tasks) {
+      try {
+        await handleOpenLoginTask(context, task, null);
+      } catch (err) {
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ok: false, status: "failed", error: err.message }),
+        }).catch(() => {});
+      }
+    }
+  } catch (err) {
+    console.warn("[pixel-worker] fast sign_in poll error:", err.message);
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    fastSignInBusy = false;
+  }
+}
+
 async function pollOnce() {
   let browser;
   try {
@@ -1825,11 +1894,18 @@ async function pollOnce() {
   } catch (err) {
     console.warn("[pixel-worker] poll error:", err.message);
   } finally {
+    activeMainPage = null;
     if (browser) await browser.close().catch(() => {});
   }
 }
 
-console.log(`[pixel-worker] polling ${API_BASE} using Gemini model ${MODEL} over CDP ${CDP_URL}`);
+console.log(
+  `[pixel-worker] polling ${API_BASE} using Gemini model ${MODEL} over CDP ${CDP_URL} (fast sign_in every ${FAST_SIGNIN_POLL_MS}ms)`
+);
+setInterval(() => {
+  void pollFastSignInOnce();
+}, FAST_SIGNIN_POLL_MS);
+
 for (;;) {
   await pollOnce();
   await new Promise((r) => setTimeout(r, POLL_MS));

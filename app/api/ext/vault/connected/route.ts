@@ -1,6 +1,7 @@
 import { supabaseAdmin } from "@/lib/supabase/server";
 import { CORS, json, unauthorized, verifyTokenDetailed } from "@/lib/exttoken";
 import { CHANNEL_LABEL, CHANNELS, type Channel } from "@/lib/fees";
+import { maybeQueuePostConnectClosetImport } from "@/lib/closet-sync-server";
 import { sendSms } from "@/lib/twilio";
 
 export const dynamic = "force-dynamic";
@@ -103,6 +104,9 @@ export async function POST(request: Request) {
     .eq("channel", channel)
     .in("kind", ["sign_in", "create_account"])
     .in("status", ["queued", "running"]);
+
+  // Auto-sync active listings from this freshly connected marketplace into Closet.
+  await maybeQueuePostConnectClosetImport(admin, who.userId, channel).catch(() => false);
 
   // Instinct auto-resume: re-queue waiting listings from the last 24h for this channel.
   let resumedCount = 0;

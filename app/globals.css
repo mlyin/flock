@@ -4780,6 +4780,19 @@ th input[data-bulk-all] { cursor: pointer; accent-color: var(--sage); }
   color: var(--ink);
   font-size: 13.5px;
 }
+.bulkbar-confirm-danger {
+  border-color: var(--brick);
+  background: var(--brick-soft);
+}
+.bulkbar-delete-btn {
+  color: var(--brick);
+  border-color: color-mix(in srgb, var(--brick) 35%, var(--rule));
+}
+.bulkbar-delete-btn:hover:not(:disabled) {
+  background: var(--brick-soft);
+  border-color: var(--brick);
+  color: var(--brick);
+}
 .bulkbar-note-bad {
   color: var(--brick);
   font-weight: 600;

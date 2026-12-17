@@ -108,6 +108,14 @@ export default function VaultPanel({
         setBanner({ tone: "bad", text: res.error });
         return;
       }
+      if (!res.hasReadyNode) {
+        setModalChannels([]);
+        setBanner({
+          tone: "bad",
+          text: `Couldn't open ${CHANNEL_LABEL[first]} — your cloud browser is offline. Start it in Settings and try again.`,
+        });
+        return;
+      }
       router.refresh();
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -186,6 +194,14 @@ export default function VaultPanel({
       if (!res.ok) {
         setModalChannels([]);
         setBanner({ tone: "bad", text: res.error });
+        return;
+      }
+      if (!res.hasReadyNode) {
+        setModalChannels([]);
+        setBanner({
+          tone: "bad",
+          text: `Couldn't open ${CHANNEL_LABEL[first]} — your cloud browser is offline. Start it in Settings and try again.`,
+        });
         return;
       }
       router.refresh();
@@ -704,7 +720,18 @@ export default function VaultPanel({
           router.refresh();
         }}
         onActivateChannel={async (ch) => {
-          await startBrowserSessionSignIn(ch);
+          const res = await startBrowserSessionSignIn(ch);
+          if (!res.ok) {
+            setBanner({ tone: "bad", text: res.error });
+            return { ok: false, error: res.error };
+          }
+          if (!res.hasReadyNode) {
+            const msg = `${CHANNEL_LABEL[ch]} couldn't open because your cloud browser is offline. Start it in Settings and try again.`;
+            setBanner({ tone: "bad", text: msg });
+            return { ok: false, error: msg, hasReadyNode: false };
+          }
+          setBanner(null);
+          return { ok: true, hasReadyNode: true };
         }}
         onVerifyChannel={async (ch) => {
           const res = await verifyBrowserSessionSignIn(ch);
@@ -712,12 +739,23 @@ export default function VaultPanel({
             setConnectQueue((prev) => prev.filter((q) => q !== ch));
             setBanner({
               tone: "ok",
-              text: `Checking your ${CHANNEL_LABEL[ch]} session in the cloud browser now…`,
+              text: res.hasReadyNode
+                ? `Checking your ${CHANNEL_LABEL[ch]} session in the cloud browser now…`
+                : `Your cloud browser is offline — bring it online in Settings to finish verifying ${CHANNEL_LABEL[ch]}.`,
             });
+            router.refresh();
+            return res.hasReadyNode
+              ? { ok: true, hasReadyNode: true }
+              : {
+                  ok: false,
+                  error: `Cloud browser is offline — start it in Settings to verify ${CHANNEL_LABEL[ch]}.`,
+                  hasReadyNode: false,
+                };
           } else {
             setBanner({ tone: "bad", text: res.error });
+            router.refresh();
+            return { ok: false, error: res.error };
           }
-          router.refresh();
         }}
       />
     </section>

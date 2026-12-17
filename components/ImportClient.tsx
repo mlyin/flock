@@ -6,6 +6,7 @@ import Link from "next/link";
 import { adoptAllUnmatched, adoptExternalListing, type ExternalListingRow } from "@/app/actions";
 import {
   queueCloudClosetImport,
+  queueSyncAllConnectedPlatforms,
   type ClosetImportState,
   type ImportTaskStatus,
 } from "@/app/import-actions";
@@ -21,6 +22,7 @@ import ChannelIcon from "./ChannelIcon";
 const EMPTY_IMPORT_STATE: ClosetImportState = {
   hasReadyNode: false,
   nodeStatus: null,
+  connectedChannels: [],
   tasks: [],
   countsByChannel: {},
   lastSyncByChannel: {},
@@ -169,8 +171,27 @@ export default function ImportClient({
       }
       setStatus(
         res.alreadyQueued
-          ? `Already reading your ${CHANNEL_LABEL[res.channel]} closet in your cloud browser — results will appear automatically.`
-          : `Queued ${CHANNEL_LABEL[res.channel]} closet import in your cloud browser. This page refreshes automatically as listings arrive.`
+          ? `Already syncing your ${CHANNEL_LABEL[res.channel]} closet in your cloud browser — listings auto-merge into Closet as they arrive.`
+          : `Queued ${CHANNEL_LABEL[res.channel]} closet sync. Active listings will merge onto existing Closet items and auto-adopt with photos.`
+      );
+      router.refresh();
+    });
+  };
+
+  const startSyncAllConnected = () => {
+    setError(null);
+    setStatus(null);
+    startTransition(async () => {
+      const res = await queueSyncAllConnectedPlatforms();
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      const names = [...res.queued, ...res.alreadyQueued].map((c) => CHANNEL_LABEL[c]).join(", ");
+      setStatus(
+        res.queued.length > 0
+          ? `Syncing all connected platforms (${names}). Duplicates across platforms will merge onto one Closet row and new listings will appear automatically in your Closet.`
+          : `Already syncing ${names} in your cloud browser — refreshing automatically as listings arrive.`
       );
       router.refresh();
     });
@@ -219,21 +240,74 @@ export default function ImportClient({
   return (
     <>
       <section aria-labelledby="cloud-import-heading" className="uploader" style={{ display: "block" }}>
-        <div style={{ marginBottom: 14 }}>
-          <strong id="cloud-import-heading">Import via Cloud Browser</strong>
-          <p style={{ maxWidth: "66ch" }}>
-            Reads active listings directly from your signed-in cloud browser across all six
-            marketplaces. Read-only — nothing is edited, bumped, or deleted on the marketplace.
-          </p>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "flex-start",
+            justifyContent: "space-between",
+            gap: 14,
+            flexWrap: "wrap",
+            marginBottom: 16,
+          }}
+        >
+          <div>
+            <strong id="cloud-import-heading">Sync all connected platforms</strong>
+            <p style={{ maxWidth: "66ch", marginBottom: 0 }}>
+              Reads active listings directly from your signed-in cloud browser across eBay,
+              Facebook Marketplace, Depop, Poshmark, Mercari, Vinted, and Grailed. Matching items
+              across platforms merge onto one Closet row with photos pulled automatically —
+              read-only, nothing is edited or deleted on any marketplace.
+            </p>
+          </div>
+          {importState.hasReadyNode && (
+            <button
+              type="button"
+              className="button"
+              onClick={startSyncAllConnected}
+              disabled={pending || importState.connectedChannels.length === 0}
+            >
+              {pending
+                ? "Queueing sync…"
+                : importState.connectedChannels.length > 0
+                  ? `Sync all connected (${importState.connectedChannels.length})`
+                  : "Connect a platform in Vault first"}
+            </button>
+          )}
         </div>
+
+        {importState.connectedChannels.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              flexWrap: "wrap",
+              marginBottom: 16,
+              fontSize: 12.5,
+              color: "var(--ink-2)",
+            }}
+          >
+            <span>Ready to sync:</span>
+            {importState.connectedChannels.map((ch) => (
+              <span
+                key={ch}
+                className="pill"
+                style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "default" }}
+              >
+                <ChannelIcon channel={ch} size={13} />
+                <span>{CHANNEL_LABEL[ch]}</span>
+              </span>
+            ))}
+          </div>
+        )}
 
         <div
           className="filtergroup"
           role="group"
-          aria-label="Choose marketplace to import from"
+          aria-label="Choose single marketplace to sync"
           style={{ marginBottom: 16 }}
         >
-          <span>Marketplace</span>
+          <span>Single marketplace</span>
           {IMPORTABLE_CHANNELS.map((ch) => {
             const count = importState.countsByChannel[ch]?.total ?? 0;
             const active = selectedChannel === ch;
@@ -260,28 +334,30 @@ export default function ImportClient({
         {importState.hasReadyNode ? (
           <div>
             <div className="qrow-actions" style={{ alignItems: "flex-end", gap: 12 }}>
-              <label className="field" htmlFor="cloud-import-handle" style={{ minWidth: 240 }}>
-                <span className="field-label">{selectedMeta.handleLabel}</span>
-                <input
-                  id="cloud-import-handle"
-                  value={cloudHandle}
-                  onChange={(e) => setCloudHandle(e.target.value)}
-                  placeholder={selectedMeta.handlePlaceholder}
-                  spellCheck={false}
-                  autoComplete="off"
-                />
-              </label>
+              {selectedMeta.usesHandle && (
+                <label className="field" htmlFor="cloud-import-handle" style={{ minWidth: 240 }}>
+                  <span className="field-label">{selectedMeta.handleLabel}</span>
+                  <input
+                    id="cloud-import-handle"
+                    value={cloudHandle}
+                    onChange={(e) => setCloudHandle(e.target.value)}
+                    placeholder={selectedMeta.handlePlaceholder}
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                </label>
+              )}
               <button
                 type="button"
-                className="button"
+                className="button button-quiet"
                 onClick={startCloudImport}
                 disabled={pending || selectedChannelActive}
               >
                 {selectedChannelActive
-                  ? `Importing ${selectedMeta.label}…`
+                  ? `Syncing ${selectedMeta.label}…`
                   : pending
                     ? "Queueing…"
-                    : "Import via Cloud Browser"}
+                    : `Sync ${selectedMeta.label} only`}
               </button>
             </div>
             <p className="muted" style={{ margin: "8px 0 0", fontSize: 12.5 }}>
@@ -396,6 +472,9 @@ export default function ImportClient({
                         : ""}
                       {task.status === "done" && task.matchedCount
                         ? ` · ${task.matchedCount} matched`
+                        : ""}
+                      {task.status === "done" && task.adoptedCount
+                        ? ` · ${task.adoptedCount} added to Closet`
                         : ""}
                       {task.error ? ` · ${task.error}` : ""}
                     </span>

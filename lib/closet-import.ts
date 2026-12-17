@@ -6,11 +6,12 @@
  */
 
 import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
-import { slugify } from "@/lib/reconcile";
+import { matchListingToItem, slugify } from "@/lib/reconcile";
 
 export const IMPORTABLE_CHANNELS = [
   "depop",
   "ebay",
+  "facebook",
   "poshmark",
   "mercari",
   "vinted",
@@ -44,6 +45,14 @@ export const IMPORT_CHANNEL_META: Record<ImportableChannel, ImportChannelMeta> =
     handleLabel: "eBay username (optional)",
     handlePlaceholder: "vintage_archive",
     handleHint: "Leave blank to read your signed-in Seller Hub Active Listings.",
+  },
+  facebook: {
+    channel: "facebook",
+    label: CHANNEL_LABEL.facebook,
+    usesHandle: false,
+    handleLabel: "Facebook Marketplace (signed-in)",
+    handlePlaceholder: "optional",
+    handleHint: "Reads your signed-in Facebook Marketplace Your Listings page automatically.",
   },
   poshmark: {
     channel: "poshmark",
@@ -140,6 +149,8 @@ export function buildSellerClosetUrl(
       return clean
         ? `https://www.ebay.com/sch/i.html?_ssn=${enc}`
         : "https://www.ebay.com/sh/lst/active";
+    case "facebook":
+      return "https://www.facebook.com/marketplace/you/selling";
     case "poshmark":
       return clean
         ? `https://poshmark.com/closet/${enc}`
@@ -161,7 +172,7 @@ export function buildSellerClosetUrl(
 
 const MARKETPLACE_INBOX_URLS: Partial<Record<Channel, string>> = {
   depop: "https://www.depop.com/messages/",
-  ebay: "https://www.ebay.com/mesg/list",
+  ebay: "https://www.ebay.com/cnt/ViewMessage",
   poshmark: "https://poshmark.com/news",
   mercari: "https://www.mercari.com/mypage/messages/",
   vinted: "https://www.vinted.com/inbox",
@@ -562,4 +573,208 @@ export function normalizeSyncedMessages(
   }
 
   return [...byId.values()];
+}
+
+const MATCH_STOP_WORDS = new Set([
+  "a",
+  "an",
+  "and",
+  "the",
+  "for",
+  "with",
+  "w",
+  "in",
+  "of",
+  "on",
+  "to",
+  "by",
+  "or",
+  "at",
+  "good",
+  "great",
+  "excellent",
+  "mint",
+  "fair",
+  "condition",
+  "used",
+  "preowned",
+  "pre",
+  "owned",
+  "new",
+  "bnwt",
+  "nwt",
+  "nwot",
+  "nib",
+  "brand",
+  "authentic",
+  "genuine",
+  "original",
+  "rare",
+  "vintage",
+  "free",
+  "ship",
+  "shipping",
+  "fast",
+  "size",
+  "sz",
+  "men",
+  "mens",
+  "women",
+  "womens",
+  "unisex",
+  "item",
+  "listing",
+]);
+
+function normalizeTitleTokens(text: string): string[] {
+  const parts = slugify(text).split("-").filter(Boolean);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const p of parts) {
+    if (p.length < 2 && !/^\d$/.test(p)) continue;
+    if (MATCH_STOP_WORDS.has(p)) continue;
+    if (!seen.has(p)) {
+      seen.add(p);
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+export type CrossPlatformCandidateItem = {
+  id: string;
+  title: string;
+  brand: string | null;
+  listPrice?: number | null;
+  /** Live/draft marketplace listing titles already attached to this item. */
+  listingTitles?: string[];
+};
+
+/**
+ * High-precision cross-platform duplicate matcher for multi-marketplace closet sync.
+ *
+ * Merges the same real-world item listed with slightly different marketplace titles
+ * (e.g. eBay `"CurrentBody Skin Radio Frequency Device Chrome Silver w/ Gel Good"`
+ * vs Facebook `"CurrentBody Skin Radio Frequency Device - Chrome Silver"`) onto a
+ * single Closet row, while refusing to merge distinct items from the same brand
+ * (e.g. RF Device vs LED Face Mask).
+ */
+export function findCrossPlatformMatch(
+  candidate: {
+    external_id?: string | null;
+    title?: string | null;
+    price?: number | null;
+  },
+  items: CrossPlatformCandidateItem[]
+): { itemId: string | null; reason: string } {
+  if (items.length === 0) return { itemId: null, reason: "No existing items." };
+
+  const matchable = items.map((it) => ({ id: it.id, title: it.title, brand: it.brand }));
+
+  // 1. Strict slug/title match first (checks item titles and existing listing titles).
+  if (candidate.external_id) {
+    const byId = matchListingToItem(candidate.external_id, matchable);
+    if (byId.itemId) return { itemId: byId.itemId, reason: byId.reason };
+  }
+
+  const rawTitle = (candidate.title ?? "").trim();
+  if (!rawTitle) return { itemId: null, reason: "No title to match." };
+
+  const strict = matchListingToItem(rawTitle, matchable);
+  if (strict.itemId) return { itemId: strict.itemId, reason: strict.reason };
+
+  // Also check exact slugified equality against any attached marketplace listing title.
+  const candSlug = slugify(rawTitle);
+  if (candSlug.length >= 6) {
+    const exactListingHits = items.filter((it) =>
+      (it.listingTitles ?? []).some((lt) => {
+        const s = slugify(lt);
+        return s.length >= 6 && (s === candSlug || s.includes(candSlug) || candSlug.includes(s));
+      })
+    );
+    if (exactListingHits.length === 1) {
+      return {
+        itemId: exactListingHits[0].id,
+        reason: "Matches an attached listing title on another marketplace.",
+      };
+    }
+  }
+
+  // 2. High-precision token overlap across item title + attached listing titles.
+  const candTokens = normalizeTitleTokens(rawTitle);
+  if (candTokens.length < 3) {
+    return { itemId: null, reason: "Too few distinctive title tokens for cross-platform merge." };
+  }
+  const candSet = new Set(candTokens);
+
+  const scored: Array<{ itemId: string; score: number; overlap: number; jaccard: number }> = [];
+
+  for (const it of items) {
+    // Reject obvious price mismatches (e.g. $15 accessory vs $150 device).
+    if (
+      candidate.price &&
+      candidate.price > 0 &&
+      it.listPrice &&
+      it.listPrice > 0
+    ) {
+      const ratio = Math.max(candidate.price, it.listPrice) / Math.min(candidate.price, it.listPrice);
+      if (ratio > 2.5) continue;
+    }
+
+    const titlesToCheck = [it.title, ...(it.listingTitles ?? [])].filter(Boolean);
+    let bestItemScore = 0;
+    let bestOverlap = 0;
+    let bestJaccard = 0;
+
+    for (const t of titlesToCheck) {
+      const targetTokens = normalizeTitleTokens(t);
+      if (targetTokens.length < 3) continue;
+
+      let shared = 0;
+      for (const tok of targetTokens) {
+        if (candSet.has(tok)) shared += 1;
+      }
+      if (shared < 3) continue;
+
+      const minLen = Math.min(candTokens.length, targetTokens.length);
+      const unionLen = candTokens.length + targetTokens.length - shared;
+      const overlap = shared / minLen;
+      const jaccard = shared / unionLen;
+
+      if (overlap >= 0.72 || jaccard >= 0.58) {
+        const score = overlap * 0.6 + jaccard * 0.4;
+        if (score > bestItemScore) {
+          bestItemScore = score;
+          bestOverlap = overlap;
+          bestJaccard = jaccard;
+        }
+      }
+    }
+
+    if (bestItemScore > 0) {
+      scored.push({
+        itemId: it.id,
+        score: bestItemScore,
+        overlap: bestOverlap,
+        jaccard: bestJaccard,
+      });
+    }
+  }
+
+  if (scored.length === 0) {
+    return { itemId: null, reason: "No cross-platform title match." };
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  if (scored.length > 1 && scored[0].score - scored[1].score < 0.15) {
+    return {
+      itemId: null,
+      reason: "Multiple Closet items look similarly close — keeping separate rather than guessing.",
+    };
+  }
+
+  return {
+    itemId: scored[0].itemId,
+    reason: `Cross-platform title match (${Math.round(scored[0].overlap * 100)}% overlap).`,
+  };
 }

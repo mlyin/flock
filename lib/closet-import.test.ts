@@ -5,6 +5,7 @@ import {
   buildSellerClosetUrl,
   cleanShopHandle,
   deriveExternalIdFromUrl,
+  findCrossPlatformMatch,
   getMarketplaceInboxUrl,
   isImportableChannel,
   normalizeImportedListings,
@@ -14,10 +15,11 @@ import {
 } from "./closet-import";
 
 describe("channel metadata & URL builders", () => {
-  it("exposes all 6 importable channels with labels and handle metadata", () => {
+  it("exposes all 7 importable channels including Facebook Marketplace with labels and handle metadata", () => {
     expect(IMPORTABLE_CHANNELS).toEqual([
       "depop",
       "ebay",
+      "facebook",
       "poshmark",
       "mercari",
       "vinted",
@@ -49,6 +51,7 @@ describe("channel metadata & URL builders", () => {
   it("builds signed-in active-listings URLs when handle is omitted", () => {
     expect(buildSellerClosetUrl("depop")).toBe("https://www.depop.com/sellinghub/selling/");
     expect(buildSellerClosetUrl("ebay")).toBe("https://www.ebay.com/sh/lst/active");
+    expect(buildSellerClosetUrl("facebook")).toBe("https://www.facebook.com/marketplace/you/selling");
     expect(buildSellerClosetUrl("poshmark")).toBe("https://poshmark.com/closet");
     expect(buildSellerClosetUrl("mercari")).toBe("https://www.mercari.com/mypage/listings/listing/");
     expect(buildSellerClosetUrl("vinted")).toBe("https://www.vinted.com/member/general/items");
@@ -70,14 +73,88 @@ describe("channel metadata & URL builders", () => {
     );
   });
 
-  it("returns marketplace inbox URLs for all 6 importable channels", () => {
+  it("returns marketplace inbox URLs for all 7 importable channels", () => {
     expect(getMarketplaceInboxUrl("depop")).toBe("https://www.depop.com/messages/");
-    expect(getMarketplaceInboxUrl("ebay")).toBe("https://www.ebay.com/mesg/list");
+    expect(getMarketplaceInboxUrl("ebay")).toBe("https://www.ebay.com/cnt/ViewMessage");
+    expect(getMarketplaceInboxUrl("facebook")).toBe("https://www.facebook.com/messages/t/");
     expect(getMarketplaceInboxUrl("poshmark")).toBe("https://poshmark.com/news");
     expect(getMarketplaceInboxUrl("mercari")).toBe("https://www.mercari.com/mypage/messages/");
     expect(getMarketplaceInboxUrl("vinted")).toBe("https://www.vinted.com/inbox");
     expect(getMarketplaceInboxUrl("grailed")).toBe("https://www.grailed.com/users/messages");
     expect(getMarketplaceInboxUrl("stockx")).toBeNull();
+  });
+
+  it("merges duplicate listings across platforms without false-merging distinct same-brand items", () => {
+    const closet = [
+      {
+        id: "rf-device",
+        title: "CurrentBody Skin Radio Frequency Device - Chrome Silver",
+        brand: "CurrentBody",
+        listPrice: 135,
+        listingTitles: [
+          "CurrentBody Skin Radio Frequency Device Chrome Silver w/ Gel & Eye Patches Good",
+        ],
+      },
+      {
+        id: "led-mask",
+        title: "CurrentBody Skin LED Light Therapy Face Mask",
+        brand: "CurrentBody",
+        listPrice: 110,
+        listingTitles: [
+          "CurrentBody Skin LED Light Therapy Face Mask White Silicone Good Condition",
+        ],
+      },
+      {
+        id: "trek-bike",
+        title: "Trek FX 1 Men's Step-Through Hybrid Bike + Panniers - Black",
+        brand: "Trek",
+        listPrice: 350,
+      },
+    ];
+
+    // Facebook Marketplace / Poshmark variant of RF device merges onto rf-device
+    expect(
+      findCrossPlatformMatch(
+        {
+          title: "CurrentBody Skin Radio Frequency Device Chrome Silver",
+          price: 130,
+        },
+        closet
+      ).itemId
+    ).toBe("rf-device");
+
+    // Cross-listed Trek Bike with slightly different phrasing merges onto trek-bike
+    expect(
+      findCrossPlatformMatch(
+        {
+          title: "Trek FX 1 Hybrid Bike Black with Panniers",
+          price: 340,
+        },
+        closet
+      ).itemId
+    ).toBe("trek-bike");
+
+    // A brand-new CurrentBody neck device does NOT false-merge onto RF device or LED mask
+    expect(
+      findCrossPlatformMatch(
+        {
+          title: "CurrentBody Skin LED Neck and Dec Perfector",
+          price: 160,
+        },
+        closet
+      ).itemId
+    ).toBeNull();
+
+    // Huge price mismatch ($15 gel refill vs $135 device) does NOT merge
+    expect(
+      findCrossPlatformMatch(
+        {
+          title: "CurrentBody Skin Radio Frequency Conductive Gel Refill",
+          price: 18,
+        },
+        closet
+      ).itemId
+    ).toBeNull();
   });
 });
 

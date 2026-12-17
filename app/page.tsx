@@ -33,7 +33,9 @@ import { getOnboardingPreferences, getVaultCredentials } from "@/app/vault-actio
 import BulkController from "@/components/BulkController";
 import OnboardingPicker from "@/components/OnboardingPicker";
 import PendingFills from "@/components/PendingFills";
+import SyncAllPlatformsButton from "@/components/SyncAllPlatformsButton";
 import VaultPanel from "@/components/VaultPanel";
+import { isImportableChannel } from "@/lib/closet-import";
 
 export const dynamic = "force-dynamic";
 
@@ -87,6 +89,16 @@ export default async function Inventory({
   );
   const hasReadyNode = Boolean(node && node.status === "ready" && !node.tokenRevoked);
   const connectedVault = vaultCreds.filter((c) => c.sessionStatus === "connected").length;
+  const connectedSyncCount = new Set([
+    ...vaultCreds
+      .filter((c) => c.sessionStatus === "connected" && isImportableChannel(c.channel))
+      .map((c) => c.channel),
+    ...all.flatMap((it) =>
+      it.listings
+        .filter((l) => l.status === "live" && isImportableChannel(l.channel))
+        .map((l) => l.channel)
+    ),
+  ]).size;
   const needs2faVault = vaultCreds.filter((c) => c.sessionStatus === "needs_2fa").length;
   // Derived strictly from non-secret vault_credentials metadata (never secret columns).
   const sessionAlerts = filterReauthAlerts(
@@ -209,6 +221,13 @@ export default async function Inventory({
           <Link href="/vault" className="button button-sm">
             {vaultCreds.length === 0 ? "Connect accounts (Vault)" : "Manage Vault"}
           </Link>
+          {hasReadyNode ? (
+            <SyncAllPlatformsButton connectedCount={connectedSyncCount} compact />
+          ) : (
+            <Link href="/import" className="button button-sm button-quiet">
+              Sync platforms
+            </Link>
+          )}
           {node?.url ? (
             <a
               href="/api/nodes/launch"
