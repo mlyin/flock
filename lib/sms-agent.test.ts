@@ -51,6 +51,8 @@ describe("sms-agent conversation builder & tools", () => {
         "save_marketplaces",
         "create_marketplace_accounts",
         "save_seller_setup",
+        "save_seller_preferences",
+        "mark_listing_pending",
         "get_vault_link",
         "get_web_closet_link",
         "submit_verification_code",
@@ -65,6 +67,36 @@ describe("sms-agent conversation builder & tools", () => {
         "mark_item_sold",
       ])
     );
+
+    const updateTool = SMS_AGENT_TOOLS.find((t) => "name" in t && t.name === "update_current_item");
+    const updateProps =
+      updateTool && "parameters" in updateTool && updateTool.parameters && typeof updateTool.parameters === "object"
+        ? (updateTool.parameters as { properties?: Record<string, unknown> }).properties
+        : undefined;
+    expect(updateProps).toHaveProperty("item_query");
+  });
+
+  it("injects saved seller rules verbatim into buildSmsAgentSystemInstruction without em dashes", () => {
+    const prompt = buildSmsAgentSystemInstruction({
+      ...EMPTY_STATE,
+      sellerPreferences: {
+        notifyMode: "deals_only",
+        notifyOnReplies: false,
+        savedRules: [
+          "Only ping me when a deal and pickup time are set",
+          "Never use em dashes",
+          "Always mark Facebook Marketplace listings pending once a buyer commits",
+        ],
+      },
+    });
+
+    expect(prompt).toContain("SAVED SELLER RULES (ALWAYS FOLLOW)");
+    expect(prompt).toContain("- Only ping me when a deal and pickup time are set");
+    expect(prompt).toContain("- Never use em dashes");
+    expect(prompt).toContain("- Always mark Facebook Marketplace listings pending once a buyer commits");
+    expect(prompt).toContain("save_seller_preferences");
+    expect(prompt).toContain("mark_listing_pending");
+    expect(prompt).not.toContain("—");
   });
 
   it("computes deterministic best net payout across marketplaces", () => {

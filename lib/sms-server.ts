@@ -75,6 +75,7 @@ import { normalizeImageUpload } from "./heic";
 import { attachReferencePhotosForItem } from "./reference-photos-server";
 import { recordFinalizedPickup, stripAptFromAddress } from "./google-calendar";
 import { flockContactCardUrl, sendSendblueMessage, sendblueConfigured } from "./sendblue";
+import { sanitizeOutboundText, type SellerNotifyMode } from "./seller-notify";
 
 /**
  * Server-side Rid.me-style SMS/MMS orchestrator.
@@ -93,7 +94,55 @@ type ContactRow = {
   default_channels: Channel[];
   auto_negotiate: boolean;
   onboarding_stage?: "ask_channels" | "done" | null;
+  notify_mode?: SellerNotifyMode | null;
+  notify_on_replies?: boolean | null;
+  saved_rules?: string[] | null;
 };
+
+const CONTACT_SELECT_BASE =
+  "id, phone, user_id, display_name, use_house_node, default_channels, auto_negotiate, onboarding_stage";
+const CONTACT_SELECT_FULL = `${CONTACT_SELECT_BASE}, notify_mode, notify_on_replies, saved_rules`;
+
+function isMissingColumnError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  return err.code === "42703" || /column .* does not exist/i.test(err.message ?? "");
+}
+
+function normalizeSellerPreferences(row: {
+  notify_mode?: unknown;
+  notify_on_replies?: unknown;
+  saved_rules?: unknown;
+} | null | undefined): {
+  notifyMode: SellerNotifyMode;
+  notifyOnReplies: boolean;
+  savedRules: string[];
+} {
+  const notifyMode: SellerNotifyMode = row?.notify_mode === "deals_only" ? "deals_only" : "all";
+  const notifyOnReplies =
+    typeof row?.notify_on_replies === "boolean" ? row.notify_on_replies : true;
+  const savedRules = Array.isArray(row?.saved_rules)
+    ? row.saved_rules
+        .filter((r): r is string => typeof r === "string")
+        .map((r) => r.trim())
+        .filter(Boolean)
+        .slice(0, 25)
+    : [];
+  return { notifyMode, notifyOnReplies, savedRules };
+}
+
+function normalizeContactRow(raw: Record<string, unknown>): ContactRow {
+  const prefs = normalizeSellerPreferences(raw);
+  const rawChannels = Array.isArray(raw.default_channels)
+    ? (raw.default_channels as Channel[])
+    : [];
+  return {
+    ...(raw as unknown as ContactRow),
+    default_channels: rawChannels.length > 0 ? rawChannels : DEFAULT_SMS_CHANNELS,
+    notify_mode: prefs.notifyMode,
+    notify_on_replies: prefs.notifyOnReplies,
+    saved_rules: prefs.savedRules,
+  };
+}
 
 type SessionRow = {
   id: string;
@@ -158,24 +207,33 @@ export async function resolveSmsContact(phone: string): Promise<ContactRow | nul
   if (!normalized) return null;
 
   const admin = supabaseAdmin();
-  const { data: existing } = await admin
+  let existingRes = await admin
     .from("sms_contacts")
-    .select("id, phone, user_id, display_name, use_house_node, default_channels, auto_negotiate, onboarding_stage")
+    .select(CONTACT_SELECT_FULL)
     .eq("phone", normalized)
     .maybeSingle();
 
+  if (existingRes.error && isMissingColumnError(existingRes.error)) {
+    existingRes = await admin
+      .from("sms_contacts")
+      .select(CONTACT_SELECT_BASE)
+      .eq("phone", normalized)
+      .maybeSingle();
+  }
+
+  const existing = existingRes.data as Record<string, unknown> | null;
   if (existing) {
     await admin
       .from("sms_contacts")
       .update({ last_inbound_at: new Date().toISOString() })
-      .eq("id", existing.id);
-    return existing as unknown as ContactRow;
+      .eq("id", existing.id as string);
+    return normalizeContactRow(existing);
   }
 
   const houseUserId = await resolveHouseUserId();
   if (!houseUserId) return null;
 
-  const { data: created, error } = await admin
+  let createdRes = await admin
     .from("sms_contacts")
     .insert({
       phone: normalized,
@@ -186,11 +244,19 @@ export async function resolveSmsContact(phone: string): Promise<ContactRow | nul
       onboarding_stage: "ask_channels",
       last_inbound_at: new Date().toISOString(),
     })
-    .select("id, phone, user_id, display_name, use_house_node, default_channels, auto_negotiate, onboarding_stage")
+    .select(CONTACT_SELECT_FULL)
     .single();
 
-  if (error || !created) return null;
-  return created as unknown as ContactRow;
+  if (createdRes.error && isMissingColumnError(createdRes.error)) {
+    createdRes = await admin
+      .from("sms_contacts")
+      .select(CONTACT_SELECT_BASE)
+      .eq("phone", normalized)
+      .single();
+  }
+
+  if (createdRes.error || !createdRes.data) return null;
+  return normalizeContactRow(createdRes.data as unknown as Record<string, unknown>);
 }
 
 async function logSms(input: {
@@ -283,6 +349,94 @@ async function checkRecentPhotoBurst(
   return { exactDuplicateMedia, recentBurst };
 }
 
+export type InboundBurstRow = {
+  id: string;
+  body: string | null;
+  created_at: string;
+  direction?: "inbound" | "outbound";
+};
+
+const DEFAULT_INBOUND_COALESCE_MS = 2500;
+const DEFAULT_INBOUND_COALESCE_WINDOW_MS = 15_000;
+
+function getInboundCoalesceMs(): number {
+  const raw = process.env.FLOCK_SMS_COALESCE_MS;
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.min(15_000, Math.round(parsed));
+    }
+  }
+  return DEFAULT_INBOUND_COALESCE_MS;
+}
+
+/**
+ * Pure helper to debounce rapid multi-text inbound SMS/iMessage bursts.
+ *
+ * Given recent rows for a phone (optionally including outbound boundaries)
+ * around `currentId` within `windowMs` (default 15_000ms):
+ *   - If ANY inbound row exists after `currentId` (later `created_at`, or same
+ *     `created_at` with lexicographically larger `id`) within `windowMs` before
+ *     an outbound message, returns `{ shouldYield: true, combinedBody: "" }` so
+ *     the earlier webhook yields silently.
+ *   - Otherwise combines all consecutive inbound rows in the burst (since the
+ *     last outbound message, within `windowMs`) joined by "\n".
+ */
+export function coalesceInboundBurst(
+  rows: Array<InboundBurstRow>,
+  currentId: string,
+  windowMs = DEFAULT_INBOUND_COALESCE_WINDOW_MS
+): { shouldYield: boolean; combinedBody: string } {
+  if (!rows.length || !currentId) {
+    return { shouldYield: false, combinedBody: "" };
+  }
+
+  const parseTs = (iso: string): number => {
+    const t = Date.parse(iso);
+    return Number.isFinite(t) ? t : 0;
+  };
+
+  const sorted = [...rows].sort((a, b) => {
+    const diff = parseTs(a.created_at) - parseTs(b.created_at);
+    if (diff !== 0) return diff;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+
+  const currentIdx = sorted.findIndex((r) => r.id === currentId);
+  if (currentIdx === -1) {
+    return { shouldYield: false, combinedBody: "" };
+  }
+
+  const currentRow = sorted[currentIdx];
+  const currentTs = parseTs(currentRow.created_at);
+
+  for (let i = currentIdx + 1; i < sorted.length; i++) {
+    const next = sorted[i];
+    if (next.direction === "outbound") break;
+    const nextTs = parseTs(next.created_at);
+    if (nextTs - currentTs > windowMs) break;
+    if ((next.body ?? "").trim().length > 0) {
+      return { shouldYield: true, combinedBody: "" };
+    }
+  }
+
+  const burst: InboundBurstRow[] = [currentRow];
+  for (let i = currentIdx - 1; i >= 0; i--) {
+    const prev = sorted[i];
+    if (prev.direction === "outbound") break;
+    const prevTs = parseTs(prev.created_at);
+    if (currentTs - prevTs > windowMs) break;
+    burst.unshift(prev);
+  }
+
+  const combinedBody = burst
+    .map((r) => (r.body ?? "").trim())
+    .filter(Boolean)
+    .join("\n");
+
+  return { shouldYield: false, combinedBody };
+}
+
 const webChatDeliveryCtx = new AsyncLocalStorage<{ skipSmsPush: boolean }>();
 
 async function sendAndLogSms(
@@ -291,7 +445,7 @@ async function sendAndLogSms(
   body: string,
   sessionId?: string | null
 ) {
-  const cleanBody = body.replace(/\s*—\s*/g, " - ");
+  const cleanBody = sanitizeOutboundText(body);
   const skipPush =
     Boolean(webChatDeliveryCtx.getStore()?.skipSmsPush) || phone.startsWith("web:");
   const sent = skipPush
@@ -482,7 +636,7 @@ function buildFacebookCopy(item: ItemRow): { title: string; description: string 
   const title = titleParts.join(" ").replace(/\s+/g, " ").trim().slice(0, 95) || item.title;
   const flaws = (item.flaws ?? []).filter(Boolean);
   const lines = [
-    `${title} — ${item.condition} condition.`,
+    `${title} - ${item.condition} condition.`,
     item.color ? `Color: ${item.color}` : null,
     item.material ? `Material: ${item.material}` : null,
     flaws.length ? `Flaws: ${flaws.join("; ")}.` : null,
@@ -722,8 +876,8 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
     const ackText = burst.recentBurst
       ? null
       : imageMedia.length === 1
-        ? "Got your photo — identifying the item and checking prices now..."
-        : `Got your ${imageMedia.length} photos — identifying the item and checking prices now...`;
+        ? "Got your photo - identifying the item and checking prices now..."
+        : `Got your ${imageMedia.length} photos - identifying the item and checking prices now...`;
 
     if (ackText) {
       await logSms({
@@ -773,13 +927,81 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
   }
 
   // Primary Instinct-style conversational agent: understands natural human texts
-  // with full multi-turn memory and deterministic server tools — zero command
+  // with full multi-turn memory and deterministic server tools - zero command
   // syntax required. Falls back cleanly if GEMINI_API_KEY is unset.
   if (geminiConfigured()) {
+    const isWebChat = Boolean(webChatDeliveryCtx.getStore());
     return {
       immediateReply: null,
       asyncWork: async () => {
-        await runAgentTurn(contact, activeSession, inbound.body, claim.id);
+        let messageText = inbound.body;
+        let excludeIds: string[] = claim.id ? [claim.id] : [];
+
+        // Coalesce rapid multi-text iMessage/SMS bursts (2.5s debounce per phone),
+        // skipped during synchronous Web Chat turns.
+        const coalesceMs = getInboundCoalesceMs();
+        if (!isWebChat && !webChatDeliveryCtx.getStore() && claim.id && coalesceMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, coalesceMs));
+          try {
+            const { data: recentMsgs } = await admin
+              .from("sms_messages")
+              .select("id, direction, body, media_urls, created_at")
+              .eq("phone", contact.phone)
+              .eq("user_id", contact.user_id)
+              .order("created_at", { ascending: false })
+              .limit(20);
+
+            const ordered = (
+              (recentMsgs ?? []) as Array<{
+                id: string;
+                direction: "inbound" | "outbound";
+                body: string | null;
+                media_urls: unknown;
+                created_at: string;
+              }>
+            )
+              .filter((r) => {
+                if (r.direction === "outbound") return true;
+                if (r.id === claim.id) return true;
+                const hasMedia = Array.isArray(r.media_urls) && r.media_urls.length > 0;
+                return !hasMedia;
+              })
+              .reverse();
+
+            const burst = coalesceInboundBurst(ordered, claim.id);
+            if (burst.shouldYield) {
+              return;
+            }
+            if (burst.combinedBody) {
+              messageText = burst.combinedBody;
+              const curIdx = ordered.findIndex((r) => r.id === claim.id);
+              if (curIdx >= 0) {
+                const curTs = Date.parse(ordered[curIdx].created_at);
+                const ids = [claim.id];
+                for (let j = curIdx - 1; j >= 0; j--) {
+                  const prev = ordered[j];
+                  if (prev.direction === "outbound") break;
+                  const prevTs = Date.parse(prev.created_at);
+                  if (
+                    Number.isFinite(curTs) &&
+                    Number.isFinite(prevTs) &&
+                    curTs - prevTs > DEFAULT_INBOUND_COALESCE_WINDOW_MS
+                  ) {
+                    break;
+                  }
+                  ids.push(prev.id);
+                }
+                excludeIds = ids;
+              }
+            }
+          } catch (err) {
+            console.warn("[flock/sms] inbound coalesce check failed, continuing normally:", err);
+          }
+        }
+
+        const freshSession =
+          (await getLatestActiveSession(contact.phone, contact.user_id)) ?? activeSession;
+        await runAgentTurn(contact, freshSession, messageText, excludeIds);
       },
     };
   }
@@ -871,7 +1093,7 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
 
   if (cmd.kind === "connect_own") {
     return {
-      immediateReply: "Setting up your private Flock Vault & cloud browser now — I'll text you a 1-click link shortly...",
+      immediateReply: "Setting up your private Flock Vault & cloud browser now - I'll text you a 1-click link shortly...",
       asyncWork: async () => {
         await provisionPersonalNodeForSms(contact);
       },
@@ -978,14 +1200,14 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
     }
 
     const reply =
-      "Text a photo of what you want to sell to get started — or reply with marketplaces (like Depop, Mercari, Vinted, The RealReal) to connect or auto-create accounts.";
+      "Text a photo of what you want to sell to get started, or reply with marketplaces (like Depop, Mercari, Vinted, The RealReal) to connect or auto-create accounts.";
     await logSms({ userId: contact.user_id, phone: contact.phone, direction: "outbound", body: reply });
     return { immediateReply: reply };
   }
 
   const item = await getItemById(contact.user_id, activeSession.item_id);
   if (!item) {
-    const reply = "Couldn't find that item anymore — text a fresh photo to start a new one.";
+    const reply = "Couldn't find that item anymore - text a fresh photo to start a new one.";
     await logSms({ userId: contact.user_id, sessionId: activeSession.id, phone: contact.phone, direction: "outbound", body: reply });
     return { immediateReply: reply };
   }
@@ -1089,7 +1311,7 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
     const channels = activeSession.channels?.length ? activeSession.channels : contact.default_channels;
 
     return {
-      immediateReply: `On it — writing listings for ${item.title} at $${ask} (floor $${floor}) and queueing ${formatChannelList(channels)}...`,
+      immediateReply: `On it - writing listings for ${item.title} at $${ask} (floor $${floor}) and queueing ${formatChannelList(channels)}...`,
       asyncWork: async () => {
         await admin
           .from("items")
@@ -1151,17 +1373,23 @@ export async function prepareInboundSms(inbound: InboundTwilioSms): Promise<{
   if (activeSession.last_offer_message_id) {
     const { data: pendingMsg } = await admin
       .from("messages")
-      .select("id, kind, channel, item_id, thread_id, buyer_handle, sender")
+      .select("id, kind, channel, item_id, thread_id, buyer_handle, sender, raw, items (title)")
       .eq("id", activeSession.last_offer_message_id)
       .eq("user_id", contact.user_id)
       .maybeSingle();
 
     if (pendingMsg && pendingMsg.kind !== "offer") {
       const channel = pendingMsg.channel as Channel;
+      const joinedItem = pendingMsg.items as unknown as { title?: string | null } | null;
+      const rawItemTitle =
+        typeof (pendingMsg.raw as { item_title?: unknown } | null)?.item_title === "string"
+          ? ((pendingMsg.raw as { item_title: string }).item_title).trim()
+          : null;
       await queueReplyTask({
         userId: contact.user_id,
         channel,
-        itemId: (pendingMsg.item_id as string | null) ?? item.id,
+        itemId: (pendingMsg.item_id as string | null) ?? null,
+        itemTitle: joinedItem?.title?.trim() || rawItemTitle || null,
         messageId: pendingMsg.id as string,
         threadId: (pendingMsg.thread_id as string | null) ?? null,
         buyerHandle: (pendingMsg.buyer_handle as string | null) ?? (pendingMsg.sender as string | null) ?? "buyer",
@@ -1775,7 +2003,7 @@ async function handleVerifyCode(
     status: "queued",
   });
 
-  return `Got your ${CHANNEL_LABEL[targetChannel]} code — entering it in your cloud browser now. I'll text you as soon as the session is saved.`;
+  return `Got your ${CHANNEL_LABEL[targetChannel]} code - entering it in your cloud browser now. I'll text you as soon as the session is saved.`;
 }
 
 async function handleOfferResponse(
@@ -1814,7 +2042,7 @@ async function handleOfferResponse(
 
   let replyText =
     move === "accept"
-      ? "Works for me — go ahead and grab it!"
+      ? "Works for me - go ahead and grab it!"
       : move === "counter" && counterAt != null
         ? `I could do $${counterAt.toFixed(0)} if that works for you.`
         : "Thanks for the offer, going to pass at that price.";
@@ -2411,7 +2639,7 @@ async function queueReplyTask(input: {
   auto?: boolean;
 }) {
   const admin = supabaseAdmin();
-  const safeReplyText = stripApartmentNumber(input.replyText).replace(/\s*—\s*/g, " - ");
+  const safeReplyText = sanitizeOutboundText(input.replyText);
   const threadUrl =
     input.channel === "depop" && input.threadId
       ? `https://www.depop.com/messages/${input.threadId}/`
@@ -2439,19 +2667,197 @@ async function queueReplyTask(input: {
   });
 }
 
+async function queueMarkPendingTask(input: {
+  userId: string;
+  channel?: Channel;
+  itemId: string | null;
+  itemTitle?: string | null;
+  listingId?: string | null;
+  listingUrl?: string | null;
+  threadId?: string | null;
+  buyerHandle?: string | null;
+}): Promise<{
+  queued: boolean;
+  alreadyQueued?: boolean;
+  taskId?: string;
+  channel: Channel;
+  itemTitle: string | null;
+  listingUrl: string | null;
+  threadId: string | null;
+  threadUrl: string | null;
+  buyerHandle: string | null;
+  error?: string;
+}> {
+  const admin = supabaseAdmin();
+  const channel: Channel = input.channel ?? "facebook";
+  let listingId = input.listingId ?? null;
+  let listingUrl = input.listingUrl ?? null;
+  let itemTitle = input.itemTitle?.trim() || null;
+  let threadId = input.threadId?.trim() || null;
+  let buyerHandle = input.buyerHandle?.trim() || null;
+
+  if (input.itemId && (!listingUrl || !listingId || !itemTitle)) {
+    const { data: listings } = await admin
+      .from("listings")
+      .select("id, status, url, title")
+      .eq("user_id", input.userId)
+      .eq("item_id", input.itemId)
+      .eq("channel", channel)
+      .order("created_at", { ascending: false })
+      .limit(5);
+    const rows = (listings ?? []) as Array<{
+      id: string;
+      status: string;
+      url: string | null;
+      title: string | null;
+    }>;
+    const preferred = rows.find((l) => l.status === "live") ?? rows[0];
+    if (preferred) {
+      if (!listingId) listingId = preferred.id;
+      if (!listingUrl && preferred.url) listingUrl = preferred.url;
+      if (!itemTitle && preferred.title) itemTitle = preferred.title.trim();
+    }
+  }
+
+  if (!threadId) {
+    let msgQuery = admin
+      .from("messages")
+      .select("thread_id, buyer_handle, sender, item_id, raw")
+      .eq("user_id", input.userId)
+      .eq("channel", channel)
+      .eq("direction", "incoming")
+      .order("received_at", { ascending: false })
+      .limit(15);
+    if (input.itemId) {
+      msgQuery = msgQuery.eq("item_id", input.itemId);
+    }
+    const { data: recentMsgs } = await msgQuery;
+    const msgRows = (recentMsgs ?? []) as Array<{
+      thread_id: string | null;
+      buyer_handle: string | null;
+      sender: string | null;
+      item_id: string | null;
+      raw: { item_title?: unknown } | null;
+    }>;
+
+    const handleNeedle = buyerHandle?.toLowerCase() ?? "";
+    const matchedMsg =
+      (handleNeedle
+        ? msgRows.find((m) => {
+            const h = String(m.buyer_handle ?? m.sender ?? "").toLowerCase();
+            return h && (h.includes(handleNeedle) || handleNeedle.includes(h));
+          })
+        : null) ?? msgRows.find((m) => Boolean(m.thread_id));
+
+    if (matchedMsg) {
+      if (!threadId && matchedMsg.thread_id) threadId = matchedMsg.thread_id;
+      if (!buyerHandle) buyerHandle = matchedMsg.buyer_handle ?? matchedMsg.sender ?? null;
+      if (!itemTitle && typeof matchedMsg.raw?.item_title === "string") {
+        itemTitle = matchedMsg.raw.item_title.trim() || null;
+      }
+    }
+  }
+
+  const threadUrl =
+    channel === "facebook" && threadId && /^\d+$/.test(threadId)
+      ? `https://www.facebook.com/messages/t/${threadId}`
+      : null;
+
+  const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const { data: existingTasks } = await admin
+    .from("node_tasks")
+    .select("id, status, item_id, payload, requested_at")
+    .eq("user_id", input.userId)
+    .eq("kind", "mark_pending")
+    .eq("channel", channel)
+    .in("status", ["queued", "running", "done"])
+    .gte("requested_at", since24h)
+    .limit(20);
+
+  const duplicate = (existingTasks ?? []).find((t) => {
+    if (input.itemId && t.item_id === input.itemId) return true;
+    const p = (t.payload ?? null) as { threadId?: string | null; itemTitle?: string | null } | null;
+    if (threadId && p?.threadId && p.threadId === threadId) return true;
+    if (!input.itemId && !threadId && itemTitle && p?.itemTitle && p.itemTitle.toLowerCase() === itemTitle.toLowerCase()) {
+      return true;
+    }
+    return false;
+  });
+
+  if (duplicate) {
+    return {
+      queued: false,
+      alreadyQueued: true,
+      taskId: duplicate.id as string,
+      channel,
+      itemTitle,
+      listingUrl,
+      threadId,
+      threadUrl,
+      buyerHandle,
+    };
+  }
+
+  const { data: inserted, error } = await admin
+    .from("node_tasks")
+    .insert({
+      user_id: input.userId,
+      kind: "mark_pending",
+      channel,
+      item_id: input.itemId,
+      listing_id: listingId,
+      payload: {
+        itemTitle,
+        listingUrl,
+        threadId,
+        threadUrl,
+        buyerHandle,
+      },
+      status: "queued",
+    })
+    .select("id")
+    .single();
+
+  if (error) {
+    return {
+      queued: false,
+      channel,
+      itemTitle,
+      listingUrl,
+      threadId,
+      threadUrl,
+      buyerHandle,
+      error: error.message,
+    };
+  }
+
+  return {
+    queued: true,
+    taskId: (inserted?.id as string) ?? undefined,
+    channel,
+    itemTitle,
+    listingUrl,
+    threadId,
+    threadUrl,
+    buyerHandle,
+  };
+}
+
 type BuyerQaResult = {
   canAnswer: boolean;
   reply: string | null;
   pickupConfirmed: boolean;
   pickupStartIso: string | null;
   pickupNotes: string | null;
+  wantsPending: boolean;
 };
 
 /**
  * Autonomously compose a buyer reply for marketplace messages (availability,
  * sizing/fit/product questions, condition, shipping, local pickup address,
  * and pickup time confirmations) so the seller never has to draft replies manually.
- * Also detects confirmed pickup date/time to auto-book Google Calendar.
+ * Also detects confirmed pickup date/time to auto-book Google Calendar and
+ * detects buyer purchase/hold commitment to mark Facebook listings pending.
  */
 async function tryAnswerBuyerQuestion(
   item: ItemRow | null,
@@ -2463,6 +2869,7 @@ async function tryAnswerBuyerQuestion(
     pickupAddress?: string | null;
     listingDescriptions?: string[];
     threadHistory?: Array<{ direction: string; body: string; received_at?: string | null }>;
+    savedRules?: string[];
   }
 ): Promise<BuyerQaResult> {
   if (!geminiConfigured() || !buyerText.trim()) {
@@ -2472,16 +2879,22 @@ async function tryAnswerBuyerQuestion(
       pickupConfirmed: false,
       pickupStartIso: null,
       pickupNotes: null,
+      wantsPending: false,
     };
   }
 
   const pickupAddress = opts?.pickupAddress ? stripApartmentNumber(opts.pickupAddress) : null;
   const etNow = currentEasternContext();
+  const cleanedRules = (opts?.savedRules ?? []).map((r) => r.trim()).filter(Boolean);
+  const savedRulesBlock =
+    cleanedRules.length > 0
+      ? `\nSAVED SELLER RULES (ALWAYS FOLLOW):\n${cleanedRules.map((r) => `- ${r}`).join("\n")}`
+      : "";
 
   const schema = {
     type: "object",
     additionalProperties: false,
-    required: ["canAnswer", "reply", "pickupConfirmed", "pickupStartIso", "pickupNotes"],
+    required: ["canAnswer", "reply", "pickupConfirmed", "pickupStartIso", "pickupNotes", "wantsPending"],
     properties: {
       canAnswer: {
         type: "boolean",
@@ -2505,6 +2918,11 @@ async function tryAnswerBuyerQuestion(
       pickupNotes: {
         type: "string",
         description: "Brief optional pickup note (e.g. 'Cash on pickup', 'Will text when outside'), else empty string.",
+      },
+      wantsPending: {
+        type: "boolean",
+        description:
+          "True when the buyer asks to mark the item pending, asks to hold/reserve it, or explicitly commits to buying or picking it up (e.g. 'I will take it', 'Can you mark it pending?', 'Hold it for me, I am coming tonight'). False for casual inquiries.",
       },
     },
   } as const;
@@ -2560,26 +2978,27 @@ async function tryAnswerBuyerQuestion(
       pickupConfirmed: boolean;
       pickupStartIso: string;
       pickupNotes: string;
+      wantsPending: boolean;
     }>({
       model: GEMINI_FAST_MODEL,
       system:
-        "You are an autonomous resale assistant replying directly to buyers on Facebook Marketplace, eBay, Depop, Vinted, Poshmark, and Mercari on the seller's behalf so the seller NEVER has to manually write responses. Be concise, warm, and natural (1-2 plain sentences). NEVER use em dashes ('—'). NEVER include any apartment, unit, suite, or floor number in any reply.\n" +
+        "You are an autonomous resale assistant replying directly to buyers on Facebook Marketplace, eBay, Depop, Vinted, Poshmark, and Mercari on the seller's behalf so the seller NEVER has to manually write responses. Be concise, warm, and natural (1-2 plain sentences). NEVER use em dashes. NEVER include any apartment, unit, suite, or floor number in any reply.\n" +
         "AUTONOMOUS REPLY RULES:\n" +
         "1. ALWAYS answer buyer questions directly (`canAnswer=true`). Only set `canAnswer=false` if the buyer sent a pure closing remark that needs no response (like 'Thanks!', 'Ok see you then' after a confirmed pickup).\n" +
         "2. PRODUCT, SIZING & FIT QUESTIONS (e.g. 'Will this fit 5'3?', 'How does it run?', 'What specs does it have?'): Answer using the recorded item facts, listing details, AND real manufacturer/product knowledge (e.g. step-through bike standover & adjustable seatpost, standard sizing/specs). NEVER invent fake unit-specific claims (never make up a receipt, purchase date, fake original box/accessories not listed, or fake unrecorded size tag). If a unit-specific measurement or size sticker is not recorded in the listing, still reply right away warmly and honestly: share what IS true about the model/fit, and for local pickup invite them to come test/try it at the street-only Pickup address (or for shipped items, share what's listed and offer to grab an extra measurement if they'd like).\n" +
         "3. LOCAL PICKUP RULES:\n" +
         "   - If Pickup address is set and the buyer asks for pickup location/address or wants to come grab it WITHOUT a specific clock time yet: share ONLY the street address (outside the building entrance) and ask what time works for them (`pickupConfirmed=false`).\n" +
         "   - If the buyer states or confirms a concrete pickup date AND clock time (e.g. '7pm tonight', 'Tomorrow at 6:30'): set `pickupConfirmed=true`, compute exact `pickupStartIso` in Eastern Time using Current local time and offset, and reply warmly confirming the time and street-only address.\n" +
-        "4. PRICE QUESTIONS WITHOUT AN OFFER: If a buyer asks 'lowest price?' or 'is price negotiable?', reply warmly inviting them to make an offer or quoting a light friendly nudge close to the listed price.",
+        "4. PRICE QUESTIONS WITHOUT AN OFFER: If a buyer asks 'lowest price?' or 'is price negotiable?', reply warmly inviting them to make an offer or quoting a light friendly nudge close to the listed price.\n" +
+        "5. PENDING / RESERVE INTENT: Set `wantsPending=true` whenever the buyer asks to mark the listing pending, asks to hold/reserve it, or explicitly commits to buying or picking it up." +
+        savedRulesBlock,
       parts: [{ text: `${facts}${historyText}\n\nLatest buyer message: "${buyerText.slice(0, 500)}"` }],
       schema: schema as unknown as Record<string, unknown>,
       maxOutputTokens: 450,
       temperature: 0.2,
     });
     const parsed = out.data;
-    const cleanReply = parsed.reply
-      ? stripApartmentNumber(parsed.reply).replace(/\s*—\s*/g, " - ").trim()
-      : "";
+    const cleanReply = parsed.reply ? sanitizeOutboundText(parsed.reply).trim() : "";
     const parsedIso =
       parsed.pickupConfirmed && parsed.pickupStartIso
         ? (() => {
@@ -2593,6 +3012,7 @@ async function tryAnswerBuyerQuestion(
       pickupConfirmed: Boolean(parsed.pickupConfirmed && parsedIso),
       pickupStartIso: parsedIso,
       pickupNotes: parsed.pickupNotes?.trim() ? stripApartmentNumber(parsed.pickupNotes.trim()) : null,
+      wantsPending: Boolean(parsed.wantsPending),
     };
   } catch {
     return {
@@ -2601,6 +3021,7 @@ async function tryAnswerBuyerQuestion(
       pickupConfirmed: false,
       pickupStartIso: null,
       pickupNotes: null,
+      wantsPending: false,
     };
   }
 }
@@ -2618,7 +3039,28 @@ export async function processIncomingMessagesForSms(
 
   const admin = supabaseAdmin();
   const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://www.sellonflock.com").replace(/\/$/, "");
-  const [{ data: rows }, { data: fallbackContact }, pickupAddress] = await Promise.all([
+  const loadContactSummary = async (phoneFilter?: string) => {
+    const buildQuery = (cols: string) => {
+      const q = admin.from("sms_contacts").select(cols);
+      return phoneFilter
+        ? q.eq("phone", phoneFilter).maybeSingle()
+        : q.eq("user_id", userId).order("last_inbound_at", { ascending: false }).limit(1).maybeSingle();
+    };
+    let res = await buildQuery("id, phone, auto_negotiate, notify_mode, notify_on_replies, saved_rules");
+    if (res.error && isMissingColumnError(res.error)) {
+      res = await buildQuery("id, phone, auto_negotiate");
+    }
+    return (res.data ?? null) as {
+      id: string;
+      phone: string;
+      auto_negotiate: boolean;
+      notify_mode?: SellerNotifyMode | null;
+      notify_on_replies?: boolean | null;
+      saved_rules?: string[] | null;
+    } | null;
+  };
+
+  const [{ data: rows }, fallbackContact, pickupAddress] = await Promise.all([
     admin
       .from("messages")
       .select(
@@ -2627,13 +3069,7 @@ export async function processIncomingMessagesForSms(
       .eq("user_id", userId)
       .eq("direction", "incoming")
       .in("id", freshMessageIds),
-    admin
-      .from("sms_contacts")
-      .select("id, phone, auto_negotiate")
-      .eq("user_id", userId)
-      .order("last_inbound_at", { ascending: false })
-      .limit(1)
-      .maybeSingle(),
+    loadContactSummary(),
     loadSellerPickupAddress(userId),
   ]);
 
@@ -2744,15 +3180,12 @@ export async function processIncomingMessagesForSms(
     const phone = item?.sms_seller_phone ?? (fallbackContact?.phone as string | null) ?? null;
     if (!phone) continue;
 
-    const { data: contact } = item?.sms_seller_phone
-      ? await admin
-          .from("sms_contacts")
-          .select("id, phone, auto_negotiate")
-          .eq("phone", item.sms_seller_phone)
-          .maybeSingle()
-      : { data: fallbackContact };
+    const contact = item?.sms_seller_phone
+      ? await loadContactSummary(item.sms_seller_phone)
+      : fallbackContact;
 
     const autoNegotiate = contact?.auto_negotiate ?? true;
+    const savedRules = normalizeSellerPreferences(contact).savedRules;
     const channel = raw.channel as Channel;
     const buyerHandle = (raw.buyer_handle as string | null) ?? (raw.sender as string | null) ?? "A buyer";
     const threadId = (raw.thread_id as string | null) ?? null;
@@ -2810,7 +3243,9 @@ export async function processIncomingMessagesForSms(
           itemTitleFallback: rawTitle,
           pickupAddress,
           threadHistory,
+          savedRules,
         });
+        let didAction = false;
         if (qa.canAnswer && qa.reply) {
           await queueReplyTask({
             userId,
@@ -2825,6 +3260,9 @@ export async function processIncomingMessagesForSms(
             counterAt: null,
             auto: true,
           });
+          didAction = true;
+        }
+        if (qa.pickupConfirmed && qa.pickupStartIso) {
           await maybeBookConfirmedPickup({
             qa,
             channel,
@@ -2835,8 +3273,21 @@ export async function processIncomingMessagesForSms(
             phone,
             sessionId: (session?.id as string) ?? null,
           });
+          didAction = true;
+        }
+        if (channel === "facebook" && (qa.wantsPending || qa.pickupConfirmed)) {
+          await queueMarkPendingTask({
+            userId,
+            channel: "facebook",
+            itemId: null,
+            itemTitle: rawTitle,
+            threadId,
+            buyerHandle,
+          });
+          didAction = true;
+        }
+        if (didAction) {
           handled += 1;
-          continue;
         }
         // Pure closing remark (e.g. "Thanks!") needs no reply and shouldn't nag the seller.
         continue;
@@ -2900,7 +3351,7 @@ export async function processIncomingMessagesForSms(
           if (geminiConfigured() && verdict.move === "counter") {
             try {
               const drafted = await draftReply(scored, verdict);
-              replyText = drafted.reply.replace(/\s*—\s*/g, " - ");
+              replyText = sanitizeOutboundText(drafted.reply);
             } catch {
               // keep fallback
             }
@@ -2996,7 +3447,9 @@ export async function processIncomingMessagesForSms(
           pickupAddress,
           listingDescriptions: listingDetailsByItemId.get(item.id) ?? [],
           threadHistory,
+          savedRules,
         });
+        let didAction = false;
         if (qa.canAnswer && qa.reply) {
           await queueReplyTask({
             userId,
@@ -3011,6 +3464,9 @@ export async function processIncomingMessagesForSms(
             counterAt: null,
             auto: true,
           });
+          didAction = true;
+        }
+        if (qa.pickupConfirmed && qa.pickupStartIso) {
           await maybeBookConfirmedPickup({
             qa,
             channel,
@@ -3021,8 +3477,21 @@ export async function processIncomingMessagesForSms(
             phone,
             sessionId: (session?.id as string) ?? null,
           });
+          didAction = true;
+        }
+        if (channel === "facebook" && (qa.wantsPending || qa.pickupConfirmed)) {
+          await queueMarkPendingTask({
+            userId,
+            channel: "facebook",
+            itemId: item.id,
+            itemTitle: item.title,
+            threadId,
+            buyerHandle,
+          });
+          didAction = true;
+        }
+        if (didAction) {
           handled += 1;
-          continue;
         }
         // Pure closing remark (e.g. "Thanks!") needs no reply and shouldn't nag the seller.
         continue;
@@ -3060,10 +3529,17 @@ async function runAgentTurn(
   contact: ContactRow,
   activeSession: SessionRow | null,
   latestMessage: string,
-  currentInboundLogId: string | null
+  currentInboundLogId: string | string[] | null
 ): Promise<void> {
   const admin = supabaseAdmin();
   const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL ?? "https://www.sellonflock.com").replace(/\/$/, "");
+  const excludedLogIds = new Set<string>(
+    Array.isArray(currentInboundLogId)
+      ? currentInboundLogId.filter(Boolean)
+      : currentInboundLogId
+        ? [currentInboundLogId]
+        : []
+  );
 
   try {
     // 1. Load live seller context & recent conversation history in parallel.
@@ -3152,7 +3628,7 @@ async function runAgentTurn(
       body: string | null;
       media_urls: unknown;
     }>)
-      .filter((r) => r.id !== currentInboundLogId)
+      .filter((r) => !excludedLogIds.has(r.id))
       .reverse();
 
     const history: AgentHistoryMessage[] = historyRows.map((r) => ({
@@ -3236,10 +3712,14 @@ async function runAgentTurn(
         const scored = scoreOffer(msg as unknown as MessageRow);
         const verdict = scored ? judgeOffer(scored) : null;
         const msgItem = msg.items as unknown as { title?: string } | null;
+        const rawMsgTitle =
+          typeof (msg.raw as { item_title?: unknown } | null)?.item_title === "string"
+            ? ((msg.raw as { item_title: string }).item_title).trim()
+            : null;
         pendingBuyerMessage = {
           messageId: msg.id as string,
           channel: msg.channel as Channel,
-          itemTitle: msgItem?.title ?? activeDraft?.title ?? "your item",
+          itemTitle: msgItem?.title ?? rawMsgTitle ?? "your listing",
           buyerHandle:
             (msg.buyer_handle as string | null) ?? (msg.sender as string | null) ?? "a buyer",
           kind: (msg.kind as string) ?? "message",
@@ -3326,6 +3806,8 @@ async function runAgentTurn(
     if (!setupFullName) setupMissing.push("full name");
     if (!setupZip && !addrRow?.line1) setupMissing.push("ship-from address");
 
+    const livePrefs = normalizeSellerPreferences(contact);
+
     const state: AgentStateSnapshot = {
       onboardingDone,
       preferredChannels,
@@ -3336,6 +3818,11 @@ async function runAgentTurn(
       hasReadyNode: Boolean(nodeRes.data && nodeRes.data.status === "ready"),
       useHouseNode: contact.use_house_node,
       googleCalendarConnected: Boolean(gcalRes.data),
+      sellerPreferences: {
+        notifyMode: livePrefs.notifyMode,
+        notifyOnReplies: livePrefs.notifyOnReplies,
+        savedRules: [...livePrefs.savedRules],
+      },
       sellerSetup: {
         complete: setupMissing.length === 0,
         missing: setupMissing,
@@ -3394,36 +3881,60 @@ async function runAgentTurn(
       })),
     };
 
+    // Helper: match an item strictly by natural query ("trek", "led mask", "rf device", "jeans").
+    const findItemByQuery = async (query: string): Promise<ItemRow | null> => {
+      const needle = query.trim().toLowerCase();
+      if (!needle) return null;
+
+      const exact = recentItemsRaw.find(
+        (it) => it.status !== "sold" && it.title.toLowerCase().includes(needle)
+      );
+      if (exact) return getItemById(contact.user_id, exact.id);
+
+      const tokens = needle.split(/[^a-z0-9]+/i).filter((t) => t.length >= 2);
+      if (tokens.length > 0) {
+        const allTokens = recentItemsRaw.find(
+          (it) =>
+            it.status !== "sold" &&
+            tokens.every((tok) => it.title.toLowerCase().includes(tok))
+        );
+        if (allTokens) return getItemById(contact.user_id, allTokens.id);
+
+        let best: { id: string; score: number } | null = null;
+        for (const it of recentItemsRaw) {
+          if (it.status === "sold") continue;
+          const hay = it.title.toLowerCase();
+          const score = tokens.filter((tok) => hay.includes(tok)).length;
+          if (score > 0 && (!best || score > best.score)) {
+            best = { id: it.id, score };
+          }
+        }
+        if (best) return getItemById(contact.user_id, best.id);
+      }
+
+      // Fallback search across older non-sold items beyond the top 10.
+      const escapedNeedle = needle.replace(/[%_\\]/g, "");
+      if (escapedNeedle.length >= 2) {
+        const { data: dbMatch } = await admin
+          .from("items")
+          .select("id")
+          .eq("user_id", contact.user_id)
+          .neq("status", "sold")
+          .ilike("title", `%${escapedNeedle}%`)
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (dbMatch?.id) return getItemById(contact.user_id, dbMatch.id as string);
+      }
+
+      return null;
+    };
+
     // Helper: match an item by natural query ("led mask", "rf device", "jeans") or fall back to active draft.
     const resolveTargetItem = async (query?: string): Promise<ItemRow | null> => {
       if (query && query.trim()) {
-        const needle = query.trim().toLowerCase();
-        const exact = recentItemsRaw.find(
-          (it) => it.status !== "sold" && it.title.toLowerCase().includes(needle)
-        );
-        if (exact) return getItemById(contact.user_id, exact.id);
-
-        const tokens = needle.split(/[^a-z0-9]+/i).filter((t) => t.length >= 2);
-        if (tokens.length > 0) {
-          const allTokens = recentItemsRaw.find(
-            (it) =>
-              it.status !== "sold" &&
-              tokens.every((tok) => it.title.toLowerCase().includes(tok))
-          );
-          if (allTokens) return getItemById(contact.user_id, allTokens.id);
-
-          // Partial best-token overlap fallback
-          let best: { id: string; score: number } | null = null;
-          for (const it of recentItemsRaw) {
-            if (it.status === "sold") continue;
-            const hay = it.title.toLowerCase();
-            const score = tokens.filter((tok) => hay.includes(tok)).length;
-            if (score > 0 && (!best || score > best.score)) {
-              best = { id: it.id, score };
-            }
-          }
-          if (best) return getItemById(contact.user_id, best.id);
-        }
+        const matched = await findItemByQuery(query);
+        if (matched) return matched;
       }
       if (activeSession?.item_id) {
         return getItemById(contact.user_id, activeSession.item_id);
@@ -3502,12 +4013,27 @@ async function runAgentTurn(
       },
 
       updateCurrentItem: async (patch) => {
-        if (!activeSession?.item_id) {
-          return { ok: false, error: "No draft item is currently open." };
+        let item: ItemRow | null = null;
+        if (patch.itemQuery && patch.itemQuery.trim()) {
+          item = await findItemByQuery(patch.itemQuery);
         }
-        const item = await getItemById(contact.user_id, activeSession.item_id);
-        if (!item) return { ok: false, error: "Couldn't find that item." };
+        if (!item && activeSession?.last_offer_message_id) {
+          const { data: offerMsg } = await admin
+            .from("messages")
+            .select("item_id")
+            .eq("id", activeSession.last_offer_message_id)
+            .eq("user_id", contact.user_id)
+            .maybeSingle();
+          if (offerMsg?.item_id) {
+            item = await getItemById(contact.user_id, offerMsg.item_id as string);
+          }
+        }
+        if (!item) {
+          item = await resolveTargetItem(patch.itemQuery);
+        }
+        if (!item) return { ok: false, error: "No matching item found to update." };
 
+        const isSessionItem = Boolean(activeSession?.id && activeSession.item_id === item.id);
         const updates: Record<string, unknown> = {};
         if (patch.title) updates.title = patch.title;
         if (patch.brand) updates.brand = patch.brand;
@@ -3520,35 +4046,56 @@ async function runAgentTurn(
         } else if (patch.addFlaws?.length) {
           updates.flaws = [...new Set([...(item.flaws ?? []), ...patch.addFlaws])];
         }
-        if (patch.notes) {
-          updates.notes = [item.notes, patch.notes].filter(Boolean).join("\n");
+        if (patch.notes && patch.notes.trim()) {
+          const cleanNote = patch.notes.trim();
+          const existingNotes = (item.notes ?? "").trim();
+          if (!existingNotes.toLowerCase().includes(cleanNote.toLowerCase())) {
+            updates.notes = [existingNotes, cleanNote].filter(Boolean).join("\n");
+          }
         }
 
         const nextChannels = patch.channels?.length
           ? patch.channels
-          : activeSession.channels?.length
+          : isSessionItem && activeSession?.channels?.length
             ? activeSession.channels
             : contact.default_channels;
-        const nextAsk = patch.askPrice ?? num(activeSession.suggested_price) ?? num(item.list_price) ?? 40;
-        const nextFloor = Math.min(
-          nextAsk,
-          patch.floorPrice ?? num(activeSession.floor_price) ?? num(item.floor_price) ?? Math.round(nextAsk * 0.8)
-        );
-        updates.list_price = nextAsk;
-        updates.floor_price = nextFloor;
+        const nextAsk =
+          patch.askPrice ??
+          (isSessionItem ? num(activeSession?.suggested_price) : null) ??
+          num(item.list_price) ??
+          40;
+        const rawFloor =
+          patch.floorPrice ??
+          (isSessionItem ? num(activeSession?.floor_price) : null) ??
+          num(item.floor_price);
+        const nextFloor =
+          rawFloor === 0
+            ? 0
+            : Math.min(nextAsk, rawFloor ?? (setupFloorPct === 0 ? 0 : Math.round(nextAsk * 0.8)));
 
-        await admin.from("items").update(updates).eq("id", item.id).eq("user_id", contact.user_id);
-        await admin
-          .from("sms_sessions")
-          .update({
-            stage: "confirming",
-            pending_questions: [],
-            suggested_price: nextAsk,
-            floor_price: nextFloor,
-            channels: nextChannels,
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", activeSession.id);
+        if (patch.askPrice !== undefined || isSessionItem) {
+          updates.list_price = nextAsk;
+        }
+        if (patch.floorPrice !== undefined || patch.askPrice !== undefined || isSessionItem) {
+          updates.floor_price = nextFloor;
+        }
+
+        if (Object.keys(updates).length > 0) {
+          await admin.from("items").update(updates).eq("id", item.id).eq("user_id", contact.user_id);
+        }
+        if (isSessionItem && activeSession?.id) {
+          await admin
+            .from("sms_sessions")
+            .update({
+              stage: "confirming",
+              pending_questions: [],
+              suggested_price: nextAsk,
+              floor_price: nextFloor,
+              channels: nextChannels,
+              updated_at: new Date().toISOString(),
+            })
+            .eq("id", activeSession.id);
+        }
 
         const refreshed = (await getItemById(contact.user_id, item.id)) ?? item;
         if ((patch.brand || patch.title) && !refreshed.comps) {
@@ -3560,9 +4107,11 @@ async function runAgentTurn(
         const net = summarizeNetForChannels(nextAsk, nextChannels);
         return {
           ok: true,
+          itemId: refreshed.id,
           title: refreshed.title,
           size: refreshed.size,
           condition: refreshed.condition,
+          notes: refreshed.notes,
           askPrice: nextAsk,
           floorPrice: nextFloor,
           channels: net.marketplaceList,
@@ -3902,7 +4451,7 @@ async function runAgentTurn(
 
           const { data: pendingMsg } = await admin
             .from("messages")
-            .select("id, channel, item_id, thread_id, buyer_handle, sender")
+            .select("id, channel, item_id, thread_id, buyer_handle, sender, raw, items (title)")
             .eq("id", targetMsgId)
             .eq("user_id", contact.user_id)
             .maybeSingle();
@@ -3910,10 +4459,19 @@ async function runAgentTurn(
           if (!pendingMsg) return { ok: false, error: "Couldn't find that buyer message." };
 
           const channel = pendingMsg.channel as Channel;
+          const matchedItemId = (pendingMsg.item_id as string | null) ?? null;
+          const joinedItem = pendingMsg.items as unknown as { title?: string | null } | null;
+          const rawItemTitle =
+            typeof (pendingMsg.raw as { item_title?: unknown } | null)?.item_title === "string"
+              ? ((pendingMsg.raw as { item_title: string }).item_title).trim()
+              : null;
+          const resolvedItemTitle = joinedItem?.title?.trim() || rawItemTitle || null;
+
           await queueReplyTask({
             userId: contact.user_id,
             channel,
-            itemId: (pendingMsg.item_id as string | null) ?? activeSession?.item_id ?? null,
+            itemId: matchedItemId,
+            itemTitle: resolvedItemTitle,
             messageId: pendingMsg.id as string,
             threadId: (pendingMsg.thread_id as string | null) ?? null,
             buyerHandle:
@@ -3935,6 +4493,7 @@ async function runAgentTurn(
           return {
             ok: true,
             channel: CHANNEL_LABEL[channel],
+            itemTitle: resolvedItemTitle,
             buyerHandle: (pendingMsg.buyer_handle as string | null) ?? (pendingMsg.sender as string | null),
             queuedReply: text,
           };
@@ -4470,6 +5029,130 @@ async function runAgentTurn(
           },
         };
       },
+
+      saveSellerPreferences: async (input) => {
+        if (input.notifyMode === "deals_only" || input.notifyMode === "all") {
+          livePrefs.notifyMode = input.notifyMode;
+          if (input.notifyOnReplies === undefined) {
+            livePrefs.notifyOnReplies = input.notifyMode === "all";
+          }
+        }
+        if (typeof input.notifyOnReplies === "boolean") {
+          livePrefs.notifyOnReplies = input.notifyOnReplies;
+        }
+        if (input.addRule && input.addRule.trim()) {
+          const cleaned = sanitizeOutboundText(input.addRule).trim().slice(0, 220);
+          if (cleaned) {
+            const lower = cleaned.toLowerCase();
+            if (!livePrefs.savedRules.some((r) => r.trim().toLowerCase() === lower)) {
+              livePrefs.savedRules.push(cleaned);
+              if (livePrefs.savedRules.length > 25) {
+                livePrefs.savedRules = livePrefs.savedRules.slice(-25);
+              }
+            }
+          }
+        }
+        if (input.removeRule && input.removeRule.trim()) {
+          const needle = input.removeRule.trim().toLowerCase();
+          livePrefs.savedRules = livePrefs.savedRules.filter((r) => {
+            const rl = r.trim().toLowerCase();
+            if (rl === needle) return false;
+            if (needle.length >= 3 && rl.includes(needle)) return false;
+            return true;
+          });
+        }
+
+        const { error } = await admin
+          .from("sms_contacts")
+          .update({
+            notify_mode: livePrefs.notifyMode,
+            notify_on_replies: livePrefs.notifyOnReplies,
+            saved_rules: livePrefs.savedRules,
+          })
+          .eq("id", contact.id);
+
+        if (error) {
+          return { ok: false, error: `Could not save seller preferences: ${error.message}` };
+        }
+
+        return {
+          ok: true,
+          notifyMode: livePrefs.notifyMode,
+          notifyOnReplies: livePrefs.notifyOnReplies,
+          savedRules: [...livePrefs.savedRules],
+        };
+      },
+
+      markListingPending: async (opts) => {
+        const channel: Channel = opts.channel ?? "facebook";
+        let targetItem: ItemRow | null = opts.itemQuery?.trim()
+          ? await findItemByQuery(opts.itemQuery)
+          : null;
+        let matchedThreadId: string | null = null;
+        let matchedBuyerHandle: string | null = opts.buyerHandle?.trim() || null;
+        let fallbackTitle: string | null = opts.itemQuery?.trim() || null;
+
+        if (!targetItem && matchedBuyerHandle) {
+          const needle = matchedBuyerHandle.toLowerCase();
+          const { data: recentMsgs } = await admin
+            .from("messages")
+            .select("item_id, thread_id, buyer_handle, sender, raw")
+            .eq("user_id", contact.user_id)
+            .eq("channel", channel)
+            .eq("direction", "incoming")
+            .order("received_at", { ascending: false })
+            .limit(15);
+          const hit = (recentMsgs ?? []).find((m) => {
+            const h = String(m.buyer_handle ?? m.sender ?? "").toLowerCase();
+            return h && (h.includes(needle) || needle.includes(h));
+          });
+          if (hit) {
+            matchedThreadId = (hit.thread_id as string | null) ?? null;
+            matchedBuyerHandle =
+              (hit.buyer_handle as string | null) ?? (hit.sender as string | null) ?? matchedBuyerHandle;
+            if (hit.item_id) {
+              targetItem = await getItemById(contact.user_id, hit.item_id as string);
+            }
+            const rt = (hit.raw as { item_title?: unknown } | null)?.item_title;
+            if (typeof rt === "string" && rt.trim()) fallbackTitle = rt.trim();
+          }
+        }
+
+        if (!targetItem && !matchedThreadId) {
+          targetItem = await resolveTargetItem(opts.itemQuery);
+        }
+
+        if (!targetItem && !matchedThreadId) {
+          return {
+            ok: false,
+            error: "No matching item or Messenger thread found to mark pending.",
+          };
+        }
+
+        const res = await queueMarkPendingTask({
+          userId: contact.user_id,
+          channel,
+          itemId: targetItem?.id ?? null,
+          itemTitle: targetItem?.title ?? fallbackTitle,
+          threadId: matchedThreadId,
+          buyerHandle: matchedBuyerHandle,
+        });
+
+        if (res.error) {
+          return { ok: false, error: res.error };
+        }
+
+        return {
+          ok: true,
+          queued: res.queued,
+          alreadyQueued: Boolean(res.alreadyQueued),
+          channel: CHANNEL_LABEL[res.channel] ?? res.channel,
+          itemTitle: res.itemTitle,
+          listingUrl: res.listingUrl,
+          threadId: res.threadId,
+          buyerHandle: res.buyerHandle,
+        };
+      },
     };
 
     const rawReply = await runConversationalSmsAgent({
@@ -4478,7 +5161,7 @@ async function runAgentTurn(
       state,
       tools,
     });
-    const reply = rawReply.replace(/\s*—\s*/g, " - ");
+    const reply = sanitizeOutboundText(rawReply);
 
     await sendAndLogSms(contact.user_id, contact.phone, reply, activeSession?.id ?? null);
   } catch (err) {
@@ -4512,22 +5195,26 @@ export type WebChatMessage = {
  */
 export async function resolveWebChatContact(userId: string): Promise<ContactRow> {
   const admin = supabaseAdmin();
-  const { data: existing } = await admin
+  let existingRes = await admin
     .from("sms_contacts")
-    .select("id, phone, user_id, display_name, use_house_node, default_channels, auto_negotiate, onboarding_stage")
+    .select(CONTACT_SELECT_FULL)
     .eq("user_id", userId)
     .order("last_inbound_at", { ascending: false, nullsFirst: false })
     .limit(1)
     .maybeSingle();
 
-  if (existing) {
-    return {
-      ...(existing as unknown as ContactRow),
-      default_channels:
-        Array.isArray(existing.default_channels) && existing.default_channels.length > 0
-          ? (existing.default_channels as Channel[])
-          : DEFAULT_SMS_CHANNELS,
-    };
+  if (existingRes.error && isMissingColumnError(existingRes.error)) {
+    existingRes = await admin
+      .from("sms_contacts")
+      .select(CONTACT_SELECT_BASE)
+      .eq("user_id", userId)
+      .order("last_inbound_at", { ascending: false, nullsFirst: false })
+      .limit(1)
+      .maybeSingle();
+  }
+
+  if (existingRes.data) {
+    return normalizeContactRow(existingRes.data as unknown as Record<string, unknown>);
   }
 
   const { data: profile } = await admin
@@ -4542,7 +5229,7 @@ export async function resolveWebChatContact(userId: string): Promise<ContactRow>
       ? (profile.preferred_channels as Channel[])
       : DEFAULT_SMS_CHANNELS;
 
-  const { data: created, error } = await admin
+  let createdRes = await admin
     .from("sms_contacts")
     .upsert(
       {
@@ -4557,13 +5244,21 @@ export async function resolveWebChatContact(userId: string): Promise<ContactRow>
       },
       { onConflict: "phone" }
     )
-    .select("id, phone, user_id, display_name, use_house_node, default_channels, auto_negotiate, onboarding_stage")
+    .select(CONTACT_SELECT_FULL)
     .single();
 
-  if (error || !created) {
-    throw new Error(error?.message ?? "Could not initialize web chat contact.");
+  if (createdRes.error && isMissingColumnError(createdRes.error)) {
+    createdRes = await admin
+      .from("sms_contacts")
+      .select(CONTACT_SELECT_BASE)
+      .eq("phone", virtualPhone)
+      .single();
   }
-  return created as unknown as ContactRow;
+
+  if (createdRes.error || !createdRes.data) {
+    throw new Error(createdRes.error?.message ?? "Could not initialize web chat contact.");
+  }
+  return normalizeContactRow(createdRes.data as unknown as Record<string, unknown>);
 }
 
 export async function getWebChatHistory(

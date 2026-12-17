@@ -259,6 +259,15 @@ describe("/api/cron/automation", () => {
 
   it("runs Pass A & Pass B even when zero sellers have automation_rules enabled", async () => {
     state.readyNodes = [{ user_id: "user-1", token_id: "tok-1" }];
+    state.listings = [
+      {
+        id: "lst-mercari-live",
+        user_id: "user-1",
+        item_id: "item-1",
+        channel: "mercari",
+        status: "live",
+      },
+    ];
     state.vaultCredentials = [
       // 3 stale connected channels -> capped at 2 oldest (poshmark 15d, depop 10d)
       {
@@ -373,14 +382,32 @@ describe("/api/cron/automation", () => {
       body: "Sold 6h ago: Vintage Carhartt Jacket is still live on Poshmark & Mercari — take them down so it doesn't double-sell.",
     });
 
-    // 1 re-auth SMS + 1 stale delist SMS.
+    // 1 re-auth SMS + 1 stale delist SMS (both sanitized with zero em dashes).
     expect(state.sentSms).toHaveLength(2);
     expect(state.sentSms[0].body).toContain("/api/nodes/launch");
+    expect(state.sentSms[0].body).not.toContain("—");
     expect(state.sentSms[1].body).toContain("Vintage Carhartt Jacket");
+    expect(state.sentSms[1].body).not.toContain("—");
   });
 
-  it("respects open sign_in tasks, 24h probe cooldown, unique-index collisions, and 12h reauth cooldown", async () => {
+  it("respects open sign_in tasks, 24h probe cooldown, unique-index collisions, and 24h reauth cooldown", async () => {
     state.readyNodes = [{ user_id: "user-1", token_id: "tok-1" }];
+    state.listings = [
+      {
+        id: "lst-grailed-live",
+        user_id: "user-1",
+        item_id: "item-g",
+        channel: "grailed",
+        status: "live",
+      },
+      {
+        id: "lst-vinted-live",
+        user_id: "user-1",
+        item_id: "item-v",
+        channel: "vinted",
+        status: "live",
+      },
+    ];
     state.vaultCredentials = [
       {
         user_id: "user-1",
@@ -563,6 +590,15 @@ describe("/api/cron/automation", () => {
 
   it("does not crash the cron when Pass B throws an unexpected DB error", async () => {
     state.readyNodes = [{ user_id: "user-1", token_id: "tok-1" }];
+    state.listings = [
+      {
+        id: "lst-depop-live",
+        user_id: "user-1",
+        item_id: "item-depop",
+        channel: "depop",
+        status: "live",
+      },
+    ];
     state.vaultCredentials = [
       {
         user_id: "user-1",
@@ -589,6 +625,22 @@ describe("/api/cron/automation", () => {
     state.readyNodes = [
       { user_id: "user-push", token_id: "tok-a" },
       { user_id: "user-sms", token_id: "tok-b" },
+    ];
+    state.listings = [
+      {
+        id: "lst-push-depop",
+        user_id: "user-push",
+        item_id: "item-p",
+        channel: "depop",
+        status: "live",
+      },
+      {
+        id: "lst-sms-ebay",
+        user_id: "user-sms",
+        item_id: "item-s",
+        channel: "ebay",
+        status: "live",
+      },
     ];
     state.pushDeliveredPerUser = { "user-push": 2, "user-sms": 0 };
     state.smsContacts = [{ user_id: "user-sms", phone: "+12125550144" }];
@@ -662,6 +714,184 @@ describe("/api/cron/automation", () => {
     expect(json2.totals.sessionChecksQueued).toBe(0);
     expect(json2.totals.reauthAlertsSent).toBe(0);
     expect(state.insertedNodeTasks).toHaveLength(0);
+    expect(state.sentSms).toHaveLength(0);
+  });
+
+  it("skips dead channels with 0 live listings and batches multiple expired live channels into ONE SMS per 24h", async () => {
+    state.readyNodes = [{ user_id: "user-1", token_id: "tok-1" }];
+    state.smsContacts = [{ user_id: "user-1", phone: "+14155550199" }];
+    state.listings = [
+      {
+        id: "lst-fb-live",
+        user_id: "user-1",
+        item_id: "item-1",
+        channel: "facebook",
+        status: "live",
+      },
+      {
+        id: "lst-ebay-live",
+        user_id: "user-1",
+        item_id: "item-2",
+        channel: "ebay",
+        status: "live",
+      },
+      // Ended listing on Mercari -> 0 live listings -> MUST NOT alert.
+      {
+        id: "lst-mercari-ended",
+        user_id: "user-1",
+        item_id: "item-3",
+        channel: "mercari",
+        status: "ended",
+      },
+    ];
+    state.vaultCredentials = [
+      {
+        user_id: "user-1",
+        channel: "facebook",
+        session_status: "failed",
+        last_login_at: daysAgo(3),
+        last_error: "Session expired",
+        updated_at: hoursAgo(2),
+      },
+      {
+        user_id: "user-1",
+        channel: "ebay",
+        session_status: "failed",
+        last_login_at: daysAgo(2),
+        last_error: "Cookie invalid",
+        updated_at: hoursAgo(1),
+      },
+      {
+        user_id: "user-1",
+        channel: "mercari",
+        session_status: "failed",
+        last_login_at: daysAgo(4),
+        last_error: "Expired",
+        updated_at: hoursAgo(3),
+      },
+      {
+        user_id: "user-1",
+        channel: "grailed",
+        session_status: "needs_2fa",
+        last_login_at: daysAgo(1),
+        last_error: "2FA required",
+        updated_at: hoursAgo(1),
+      },
+    ];
+
+    const res1 = await GET(makeReq(`Bearer ${TEST_CRON_SECRET}`));
+    expect(res1.status).toBe(200);
+    const json1 = (await res1.json()) as { ok: boolean; totals: Record<string, number> };
+
+    expect(json1.ok).toBe(true);
+    expect(json1.totals.reauthAlertsSent).toBe(1);
+
+    // Only live broken channels (facebook + ebay) get pushes; dead channels (mercari + grailed) skipped.
+    expect(state.sentPushes.map((p) => p.notification.tag)).toEqual([
+      "reauth-facebook",
+      "reauth-ebay",
+    ]);
+
+    // Multiple expired live channels are batched into ONE SMS with zero em dashes.
+    expect(state.sentSms).toHaveLength(1);
+    expect(state.sentSms[0]).toEqual({
+      to: "+14155550199",
+      body: "Quick heads up: reconnect Facebook Marketplace and eBay so Flock keeps syncing your live listings:\nhttps://www.sellonflock.com/api/nodes/launch",
+    });
+    expect(state.sentSms[0].body).not.toContain("Mercari");
+    expect(state.sentSms[0].body).not.toContain("Grailed");
+    expect(state.sentSms[0].body).not.toContain("—");
+
+    // 14 hours later: still inside the 24h cooldown -> NO duplicate SMS even if a 3rd live channel fails.
+    const batchedBody = state.sentSms[0].body;
+    state.sentPushes = [];
+    state.sentSms = [];
+    state.outboundSmsMessages = [
+      {
+        user_id: "user-1",
+        body: batchedBody,
+        created_at: hoursAgo(14),
+      },
+    ];
+    state.listings.push({
+      id: "lst-depop-live",
+      user_id: "user-1",
+      item_id: "item-4",
+      channel: "depop",
+      status: "live",
+    });
+    state.vaultCredentials.push({
+      user_id: "user-1",
+      channel: "depop",
+      session_status: "failed",
+      last_login_at: daysAgo(2),
+      last_error: "Logged out",
+      updated_at: hoursAgo(1),
+    });
+
+    const res2 = await GET(makeReq(`Bearer ${TEST_CRON_SECRET}`));
+    expect(res2.status).toBe(200);
+    expect(state.sentSms).toHaveLength(0);
+
+    // 25 hours after the previous SMS: 24h cooldown elapsed -> sends ONE fresh batched SMS.
+    state.sentPushes = [];
+    state.sentSms = [];
+    state.outboundSmsMessages = [
+      {
+        user_id: "user-1",
+        body: batchedBody,
+        created_at: hoursAgo(25),
+      },
+    ];
+
+    const res3 = await GET(makeReq(`Bearer ${TEST_CRON_SECRET}`));
+    expect(res3.status).toBe(200);
+    expect(state.sentSms).toHaveLength(1);
+    expect(state.sentSms[0].body).toContain("Facebook Marketplace");
+    expect(state.sentSms[0].body).toContain("eBay");
+    expect(state.sentSms[0].body).toContain("Depop");
+    expect(state.sentSms[0].body).not.toContain("Mercari");
+    expect(state.sentSms[0].body).not.toContain("—");
+  });
+
+  it("skips all session-health alerts when every broken channel has zero live listings", async () => {
+    state.readyNodes = [{ user_id: "user-1", token_id: "tok-1" }];
+    state.smsContacts = [{ user_id: "user-1", phone: "+14155550199" }];
+    state.listings = [
+      {
+        id: "lst-sold",
+        user_id: "user-1",
+        item_id: "item-1",
+        channel: "mercari",
+        status: "sold",
+      },
+    ];
+    state.vaultCredentials = [
+      {
+        user_id: "user-1",
+        channel: "mercari",
+        session_status: "failed",
+        last_login_at: daysAgo(2),
+        last_error: "Expired",
+        updated_at: hoursAgo(1),
+      },
+      {
+        user_id: "user-1",
+        channel: "poshmark",
+        session_status: "needs_2fa",
+        last_login_at: daysAgo(2),
+        last_error: "2FA",
+        updated_at: hoursAgo(1),
+      },
+    ];
+
+    const res = await GET(makeReq(`Bearer ${TEST_CRON_SECRET}`));
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { ok: boolean; totals: Record<string, number> };
+
+    expect(json.ok).toBe(true);
+    expect(json.totals.reauthAlertsSent).toBe(0);
+    expect(state.sentPushes).toHaveLength(0);
     expect(state.sentSms).toHaveLength(0);
   });
 });

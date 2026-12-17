@@ -11,6 +11,7 @@ import {
   suggestSmsPricing,
 } from "./sms";
 import { summarise } from "./comps";
+import { coalesceInboundBurst } from "./sms-server";
 
 describe("extractPrices", () => {
   it("extracts explicit ask and floor values", () => {
@@ -231,5 +232,97 @@ describe("SMS formatting", () => {
     expect(classifyJobBlockKind("CAPTCHA challenge detected")).toBe("other");
     expect(classifyJobBlockKind("Mercari final publish button needs one click")).toBe("other");
     expect(classifyJobBlockKind(null)).toBe("other");
+  });
+});
+
+describe("coalesceInboundBurst", () => {
+  it("yields the first message and combines both in a rapid 2-message burst", () => {
+    const rows = [
+      { id: "msg-1", body: "don't tell me about replies", created_at: "2026-12-17T18:00:00.000Z" },
+      { id: "msg-2", body: "only ping me when a deal is set", created_at: "2026-12-17T18:00:01.400Z" },
+    ];
+
+    expect(coalesceInboundBurst(rows, "msg-1")).toEqual({
+      shouldYield: true,
+      combinedBody: "",
+    });
+    expect(coalesceInboundBurst(rows, "msg-2")).toEqual({
+      shouldYield: false,
+      combinedBody: "don't tell me about replies\nonly ping me when a deal is set",
+    });
+  });
+
+  it("does not yield for a single inbound message", () => {
+    const rows = [
+      { id: "msg-only", body: "it's a medium frame tag", created_at: "2026-12-17T18:00:00.000Z" },
+    ];
+
+    expect(coalesceInboundBurst(rows, "msg-only")).toEqual({
+      shouldYield: false,
+      combinedBody: "it's a medium frame tag",
+    });
+  });
+
+  it("only combines the current burst when separated by an outbound message", () => {
+    const rows = [
+      {
+        id: "msg-old",
+        direction: "inbound" as const,
+        body: "hey check facebook",
+        created_at: "2026-12-17T18:00:00.000Z",
+      },
+      {
+        id: "msg-out",
+        direction: "outbound" as const,
+        body: "Checking Facebook now.",
+        created_at: "2026-12-17T18:00:02.000Z",
+      },
+      {
+        id: "msg-new-1",
+        direction: "inbound" as const,
+        body: "actually mark the Trek pending",
+        created_at: "2026-12-17T18:00:05.000Z",
+      },
+      {
+        id: "msg-new-2",
+        direction: "inbound" as const,
+        body: "and save no em dashes as a rule",
+        created_at: "2026-12-17T18:00:06.200Z",
+      },
+    ];
+
+    expect(coalesceInboundBurst(rows, "msg-new-1")).toEqual({
+      shouldYield: true,
+      combinedBody: "",
+    });
+    expect(coalesceInboundBurst(rows, "msg-new-2")).toEqual({
+      shouldYield: false,
+      combinedBody: "actually mark the Trek pending\nand save no em dashes as a rule",
+    });
+  });
+
+  it("breaks ties by id when timestamps match and respects windowMs", () => {
+    const sameTs = [
+      { id: "a", body: "first line", created_at: "2026-12-17T18:00:00.000Z" },
+      { id: "b", body: "second line", created_at: "2026-12-17T18:00:00.000Z" },
+    ];
+    expect(coalesceInboundBurst(sameTs, "a")).toEqual({ shouldYield: true, combinedBody: "" });
+    expect(coalesceInboundBurst(sameTs, "b")).toEqual({
+      shouldYield: false,
+      combinedBody: "first line\nsecond line",
+    });
+
+    const spaced = [
+      { id: "early", body: "earlier thought", created_at: "2026-12-17T18:00:00.000Z" },
+      { id: "late", body: "later thought", created_at: "2026-12-17T18:00:30.000Z" },
+    ];
+    expect(coalesceInboundBurst(spaced, "early", 15_000)).toEqual({
+      shouldYield: false,
+      combinedBody: "earlier thought",
+    });
+    expect(coalesceInboundBurst(spaced, "late", 15_000)).toEqual({
+      shouldYield: false,
+      combinedBody: "later thought",
+    });
   });
 });

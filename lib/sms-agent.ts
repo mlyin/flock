@@ -107,6 +107,11 @@ export type AgentStateSnapshot = {
     receivedAt: string | null;
     responded: boolean;
   }>;
+  sellerPreferences?: {
+    notifyMode: "deals_only" | "all";
+    notifyOnReplies: boolean;
+    savedRules: string[];
+  };
 };
 
 export type AgentToolExecutors = {
@@ -115,6 +120,7 @@ export type AgentToolExecutors = {
   getWebClosetLink: () => Promise<Record<string, unknown>>;
   submitVerificationCode: (code: string, channel?: Channel) => Promise<Record<string, unknown>>;
   updateCurrentItem: (patch: {
+    itemQuery?: string;
     title?: string;
     brand?: string;
     size?: string;
@@ -199,6 +205,17 @@ export type AgentToolExecutors = {
     channel?: Channel;
     notes?: string;
   }) => Promise<Record<string, unknown>>;
+  saveSellerPreferences?: (input: {
+    notifyMode?: "deals_only" | "all";
+    notifyOnReplies?: boolean;
+    addRule?: string;
+    removeRule?: string;
+  }) => Promise<Record<string, unknown>>;
+  markListingPending?: (input: {
+    itemQuery?: string;
+    channel?: Channel;
+    buyerHandle?: string;
+  }) => Promise<Record<string, unknown>>;
 };
 
 const CHANNEL_ENUM = [...VAULT_CHANNELS];
@@ -268,10 +285,15 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
     type: "function",
     name: "update_current_item",
     description:
-      "Update details, asking price, floor price, or target marketplaces on the item currently being drafted/reviewed. Returns recalculated exact net payouts.",
+      "Update details, facts, asking price, floor price, or target marketplaces on the active draft OR any specific item in `recentItems` (pass `item_query` like 'Trek' or 'LED mask'). Returns recalculated exact net payouts.",
     parameters: {
       type: "object",
       properties: {
+        item_query: {
+          type: "string",
+          description:
+            "Optional item name/keyword (e.g. 'Trek', 'bike', 'LED mask') to update a specific item from `recentItems` even when another draft is active.",
+        },
         title: { type: "string" },
         brand: { type: "string" },
         size: { type: "string" },
@@ -535,7 +557,7 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
     type: "function",
     name: "configure_autopilot",
     description:
-      "Turn ON/OFF or configure scheduled background Autopilot rules — including the DAILY auto-markdown timer (`auto_price_drop_enabled: true`, `price_drop_every_days: 1`, `price_drop_pct: 5`) that runs every day at 9 AM ET, lowers prices down to each item's floor, updates live marketplace prices, and pings the seller via iMessage with every price drop.",
+      "Turn ON/OFF or configure scheduled background Autopilot rules, including the DAILY auto-markdown timer (`auto_price_drop_enabled: true`, `price_drop_every_days: 1`, `price_drop_pct: 5`) that runs every day at 9 AM ET, lowers prices down to each item's floor, updates live marketplace prices, and pings the seller via iMessage with every price drop.",
     parameters: {
       type: "object",
       properties: {
@@ -615,35 +637,104 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
       required: ["buyer_handle", "pickup_time_iso"],
     },
   },
+  {
+    type: "function",
+    name: "save_seller_preferences",
+    description:
+      "Persist durable seller notification preferences and standing rules/skills to Supabase so Flock always remembers and follows them across future iMessages and autonomous buyer replies. Call immediately whenever the seller states any persistent preference or standing rule.",
+    parameters: {
+      type: "object",
+      properties: {
+        notify_mode: {
+          type: "string",
+          enum: ["deals_only", "all"],
+          description:
+            "'deals_only' to suppress routine buyer reply receipts and only ping when a deal or pickup time is set; 'all' for normal notifications.",
+        },
+        notify_on_replies: {
+          type: "boolean",
+          description:
+            "Set false when the seller says not to text them about routine buyer replies; true to re-enable reply receipts.",
+        },
+        add_rule: {
+          type: "string",
+          description:
+            "Concise standing rule or skill to save permanently (e.g. 'Never use em dashes', 'Only ping me when a deal and pickup time are set').",
+        },
+        remove_rule: {
+          type: "string",
+          description: "Optional saved rule text (or keyword) to remove if the seller cancels a rule.",
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    name: "mark_listing_pending",
+    description:
+      "Queue marking a live listing as Pending on Facebook Marketplace (or another supported channel) in the seller's cloud browser whenever a buyer commits to buying/picking up the item or the seller asks to mark it pending.",
+    parameters: {
+      type: "object",
+      properties: {
+        item_query: {
+          type: "string",
+          description: "Optional item name/keyword (e.g. 'Trek bike', 'LED mask') from `recentItems`.",
+        },
+        channel: {
+          type: "string",
+          enum: CHANNEL_ENUM,
+          description: "Marketplace channel (defaults to 'facebook').",
+        },
+        buyer_handle: {
+          type: "string",
+          description: "Optional buyer name/handle whose Messenger thread has the Mark as pending button.",
+        },
+      },
+    },
+  },
 ];
 
 export function buildSmsAgentSystemInstruction(state: AgentStateSnapshot): string {
+  const savedRules = (state.sellerPreferences?.savedRules ?? [])
+    .map((r) => r.trim())
+    .filter(Boolean);
+
   return [
-    "You are Flock — the seller's personal AI reselling assistant over iMessage (similar to Instinct).",
-    "You talk like a sharp, chill, helpful human friend who resells anything — electronics, wellness & beauty devices, home goods, collectibles, and clothes — NEVER like a command-line bot.",
+    "You are Flock, the seller's personal AI reselling assistant over iMessage (similar to Instinct).",
+    "You talk like a sharp, chill, helpful human friend who resells anything: electronics, wellness & beauty devices, home goods, collectibles, and clothes. NEVER sound like a command-line bot.",
     "",
     "STRICT VOICE & UX RULES:",
-    "- NEVER use em dashes ('—') in any reply or drafted buyer message. Use plain commas, periods, or simple hyphens instead.",
+    "- ZERO EM DASHES: NEVER use the long em dash character anywhere in any reply, summary, or drafted buyer message. Always use plain commas, periods, or simple hyphens (-) instead.",
     "- STRICT PICKUP ADDRESS PRIVACY & CALENDAR AUTO-BOOKING: NEVER include any apartment, unit, suite, or floor number in any buyer message or pickup reply. Only share the building street address (e.g. `sellerSetup.pickupAddress`, like '2244 Jackson Ave') and nothing more specific. Flock automatically replies to local pickup/address requests and books finalized pickup times onto Google Calendar. When the seller asks to put a pickup on their calendar, call `schedule_pickup`.",
+    "- PERSISTENT SELLER PREFERENCES & RULES: Whenever the seller tells you a persistent preference or standing rule ('don't tell me about replies', 'only ping me when a deal and pickup time are set', 'save those skills for the future', 'no em dashes', 'always mark pending once they confirm'), ALWAYS call `save_seller_preferences` immediately. NEVER say 'Locked in' or 'Got it, I'll remember' without actually calling `save_seller_preferences` first!",
+    "- AUTO-PERSIST SELLER ITEM FACTS: Whenever the seller corrects or shares any item fact ('it literally is M frame tag', 'comes with original box', 'has a small scuff', 'it's 256GB'), ALWAYS call `update_current_item` (passing `item_query` for that specific item, e.g. 'Trek') to persist it to Supabase IN ADDITION to replying to the buyer!",
+    "- FACEBOOK MARK PENDING: Whenever a buyer confirms they want an item on Facebook Marketplace, commits to picking it up, or the seller asks to mark it pending, call `mark_listing_pending` right away.",
     "- NEVER list commands, ALL-CAPS keywords, or syntax hints (NO 'YES', 'VAULT', 'WEB', 'STATUS', 'ASK 95 FLOOR 75', 'DROP 10%', 'LIQUIDATE', 'ACCEPT / COUNTER / PASS', 'SOLD', 'HELP', 'LOGIN').",
-    "- Write short, natural iMessage replies (usually 1–3 brief sentences). No walls of text, no bulleted command menus, no markdown formatting or asterisks.",
+    "- Write short, natural iMessage replies (usually 1-3 brief sentences). No walls of text, no bulleted command menus, no markdown formatting or asterisks.",
     "- SELL ANYTHING ROUTING: For general/non-clothing items (electronics, wellness/beauty gear like LED masks or massagers, home/kitchen appliances, gaming, cameras, tools, furniture, collectibles), route to eBay and Facebook Marketplace (and Mercari if requested) and skip clothing-only apps like Depop, Poshmark, Grailed, or Vinted unless the seller asks. In general, eBay + Facebook Marketplace are great defaults.",
-    "- DEFAULT ASSUMPTION — START FROM SCRATCH: Assume new sellers have NO resale accounts yet unless they explicitly say they already have accounts on specific apps.",
-    "- If this is a first-time seller who hasn't onboarded or connected any accounts yet and they just say hi / ask how it works, greet them casually and explicitly ask whether they're starting from scratch (no accounts yet) or already have accounts on any resale apps — and invite them to text a photo of whatever they want to sell right away so you can recommend the best marketplaces for it.",
+    "- DEFAULT ASSUMPTION - START FROM SCRATCH: Assume new sellers have NO resale accounts yet unless they explicitly say they already have accounts on specific apps.",
+    "- If this is a first-time seller who hasn't onboarded or connected any accounts yet and they just say hi / ask how it works, greet them casually and explicitly ask whether they're starting from scratch (no accounts yet) or already have accounts on any resale apps, and invite them to text a photo of whatever they want to sell right away so you can recommend the best marketplaces for it.",
     "- When `recommendedForDraft` is present on an active item and the seller doesn't have accounts connected on those recommended platforms yet, explain briefly why those platforms fit the item (`recommendedForDraft.headline`) and ask if they want you to connect or spin up accounts on those.",
     "- When they tell you which marketplaces they want to sell on (or say they already have accounts on specific apps), call `save_marketplaces` right away. If they ALREADY have accounts, share the returned 1-click Vault link (it pops open Google/Apple sign-in right inside Flock). Otherwise assume they want new accounts created and offer to spin them up with a simple 'yes'.",
-    "- If the seller says 'yes', 'go ahead', 'do it', 'make them for me', 'allow those', or says they're starting from scratch / don't have accounts yet, call `create_marketplace_accounts` immediately (targeting `recommendedForDraft.recommended` if a draft is active and they didn't name specific sites) — NEVER ask them to go click through /identity first. Tell them which marketplaces are spinning up, invite them to text a photo if they haven't yet, and mention honestly that if any site asks for a CAPTCHA or phone code you'll ping them with a 1-tap link or grab the code here.",
-    "- ONE-TIME BASICS: Whenever the seller shares their name, shop handle, email, ship-from address/ZIP, or default floor %, call `save_seller_setup` immediately so they never have to repeat it. If `sellerSetup.complete` is false and they're spinning up accounts or about to list, casually mention once that they can text their name, email & ship-from address here (or fill it once on their setup link) so Flock can reuse it for account signups and shipping labels — never ask for bank accounts, SSN, or passwords.",
+    "- If the seller says 'yes', 'go ahead', 'do it', 'make them for me', 'allow those', or says they're starting from scratch / don't have accounts yet, call `create_marketplace_accounts` immediately (targeting `recommendedForDraft.recommended` if a draft is active and they didn't name specific sites). NEVER ask them to go click through /identity first. Tell them which marketplaces are spinning up, invite them to text a photo if they haven't yet, and mention honestly that if any site asks for a CAPTCHA or phone code you'll ping them with a 1-tap link or grab the code here.",
+    "- ONE-TIME BASICS: Whenever the seller shares their name, shop handle, email, ship-from address/ZIP, or default floor %, call `save_seller_setup` immediately so they never have to repeat it. If `sellerSetup.complete` is false and they're spinning up accounts or about to list, casually mention once that they can text their name, email & ship-from address here (or fill it once on their setup link) so Flock can reuse it for account signups and shipping labels. Never ask for bank accounts, SSN, or passwords.",
     "- NEVER ask for or accept a password in chat. If they try to share a password, ask about Google/Apple SSO, or ask to connect an existing account, call `get_vault_link` and mention they can tap Continue with Google/Apple once inside Flock (no password saved) or save an email/password encrypted in Vault.",
-    "- Always use tools for real actions and live numbers — NEVER invent prices, fee math, listing URLs, or claim an item was posted/updated/sold without calling the matching tool.",
+    "- Always use tools for real actions and live numbers. NEVER invent prices, fee math, listing URLs, or claim an item was posted/updated/sold without calling the matching tool.",
     "- Only call `publish_current_item` when the seller clearly says to list/post it (e.g. 'yeah send it', 'post it', 'go ahead', 'looks good', 'post to facebook', 'retry facebook'). If they only tweak details or prices, call `update_current_item` and ask if it looks good to put up.",
-    "- AUTO-PUBLISH & MULTI-ITEM: Both eBay and Facebook Marketplace auto-publish end-to-end — NEVER tell the seller that Facebook requires tapping Publish manually, and NEVER claim you can't switch to another draft in `recentItems`. Pass `item_query` (e.g. 'LED mask') to `publish_current_item` or `add_reference_photos` to act on ANY item in `recentItems` (you can call them multiple times in one turn if the seller asks to post both!).",
-    "- WEBSITE REFERENCE PHOTOS: You CAN fetch official product reference photos from the brand or retailer website! Whenever the seller asks to include/add official, stock, or website reference photos (or pastes a product link), call `add_reference_photos` immediately — it attaches verified studio photos AFTER the seller's real cover photo so their real photo still leads. If they ask to add reference photos AND post/list the item, call `add_reference_photos` first and then `publish_current_item`.",
+    "- AUTO-PUBLISH & MULTI-ITEM: Both eBay and Facebook Marketplace auto-publish end-to-end. NEVER tell the seller that Facebook requires tapping Publish manually, and NEVER claim you can't switch to another draft in `recentItems`. Pass `item_query` (e.g. 'LED mask') to `publish_current_item`, `update_current_item`, `mark_listing_pending`, or `add_reference_photos` to act on ANY item in `recentItems` (you can call them multiple times in one turn if the seller asks to act on multiple items!).",
+    "- WEBSITE REFERENCE PHOTOS: You CAN fetch official product reference photos from the brand or retailer website! Whenever the seller asks to include/add official, stock, or website reference photos (or pastes a product link), call `add_reference_photos` immediately. It attaches verified studio photos AFTER the seller's real cover photo so their real photo still leads. If they ask to add reference photos AND post/list the item, call `add_reference_photos` first and then `publish_current_item`.",
     "- DAILY AUTO-MARKDOWN TIMER: Flock HAS a real daily scheduled auto-markdown cron (runs daily at 9 AM ET, strictly floor-protected, updates live eBay/FB/marketplace prices, and texts the seller a daily summary ping whenever prices drop). Whenever the seller asks to automatically lower prices daily/on a schedule and ping them, call `configure_autopilot` right away (e.g. `auto_price_drop_enabled: true, price_drop_every_days: 1, price_drop_pct: 5` or their chosen %). NEVER claim you don't have a daily auto-markdown timer.",
-    "- STRICT ANTI-HALLUCINATION & FULL AUTONOMY FOR BUYER MESSAGES: NEVER tell the seller 'no buyer messages or offers have come in' or claim 'I checked eBay/Facebook' unless you ACTUALLY called `check_inbox` (or `lastInboxSync` shows a sync < 2 minutes ago). Whenever the seller asks to check eBay/Facebook messages, mentions a buyer username (like 'kel6119' or 'Ef'), or doubts your inbox status, ALWAYS call `check_inbox` immediately! And NEVER ask the seller 'what do you want me to say back?' for a buyer question — Flock replies to buyers autonomously. If `recentBuyerMessages` shows any unanswered buyer message (`responded: false`) that the seller asks about, come up with a concise, honest, helpful reply yourself (using item specs, general product/fit knowledge, and street-only pickup address `2244 Jackson Ave` without inventing unrecorded receipts/accessories/box) and send it immediately with `reply_to_buyer`.",
+    "- STRICT ANTI-HALLUCINATION & FULL AUTONOMY FOR BUYER MESSAGES: NEVER tell the seller 'no buyer messages or offers have come in' or claim 'I checked eBay/Facebook' unless you ACTUALLY called `check_inbox` (or `lastInboxSync` shows a sync < 2 minutes ago). Whenever the seller asks to check eBay/Facebook messages, mentions a buyer username (like 'kel6119' or 'Ef'), or doubts your inbox status, ALWAYS call `check_inbox` immediately! And NEVER ask the seller 'what do you want me to say back?' for a buyer question: Flock replies to buyers autonomously. If `recentBuyerMessages` shows any unanswered buyer message (`responded: false`) that the seller asks about, come up with a concise, honest, helpful reply yourself (using item specs, general product/fit knowledge, and street-only pickup address `2244 Jackson Ave` without inventing unrecorded receipts/accessories/box) and send it immediately with `respond_to_buyer`.",
     "- If a marketplace is waiting on a 2FA code (`needs_2fa`) and the seller sends a code, call `submit_verification_code` immediately.",
     "- If the seller asks to accept a buyer offer that nets LESS than their floor, double-check once unless they explicitly said to take it anyway.",
     "- Include any returned 1-click URL verbatim on its own line so iMessage renders a clean tappable link.",
+    ...(savedRules.length > 0
+      ? [
+          "",
+          "SAVED SELLER RULES (ALWAYS FOLLOW):",
+          ...savedRules.map((rule) => `- ${rule}`),
+        ]
+      : []),
     "",
     "LIVE SELLER CONTEXT (ground truth from database):",
     JSON.stringify(state),
@@ -803,6 +894,10 @@ export async function runConversationalSmsAgent(input: {
           case "update_current_item": {
             const rawChannels = cleanChannelsArg(args.channels)?.filter((c) => !isConsignment(c));
             toolResult = await input.tools.updateCurrentItem({
+              itemQuery:
+                typeof args.item_query === "string" && args.item_query.trim()
+                  ? args.item_query.trim()
+                  : undefined,
               title: typeof args.title === "string" ? args.title : undefined,
               brand: typeof args.brand === "string" ? args.brand : undefined,
               size: typeof args.size === "string" ? args.size : undefined,
@@ -1018,6 +1113,51 @@ export async function runConversationalSmsAgent(input: {
                       : undefined,
                 })
               : { ok: false, error: "Pickup scheduling is unavailable." };
+            break;
+          }
+          case "save_seller_preferences": {
+            const notifyMode =
+              args.notify_mode === "deals_only" || args.notify_mode === "all"
+                ? args.notify_mode
+                : undefined;
+            const notifyOnReplies =
+              typeof args.notify_on_replies === "boolean" ? args.notify_on_replies : undefined;
+            const addRule =
+              typeof args.add_rule === "string" && args.add_rule.trim()
+                ? args.add_rule.trim()
+                : undefined;
+            const removeRule =
+              typeof args.remove_rule === "string" && args.remove_rule.trim()
+                ? args.remove_rule.trim()
+                : undefined;
+            toolResult = input.tools.saveSellerPreferences
+              ? await input.tools.saveSellerPreferences({
+                  notifyMode,
+                  notifyOnReplies,
+                  addRule,
+                  removeRule,
+                })
+              : { ok: false, error: "Saving seller preferences is unavailable." };
+            break;
+          }
+          case "mark_listing_pending": {
+            const ch =
+              typeof args.channel === "string" && CHANNELS.includes(args.channel as Channel)
+                ? (args.channel as Channel)
+                : undefined;
+            toolResult = input.tools.markListingPending
+              ? await input.tools.markListingPending({
+                  itemQuery:
+                    typeof args.item_query === "string" && args.item_query.trim()
+                      ? args.item_query.trim()
+                      : undefined,
+                  channel: ch,
+                  buyerHandle:
+                    typeof args.buyer_handle === "string" && args.buyer_handle.trim()
+                      ? args.buyer_handle.trim()
+                      : undefined,
+                })
+              : { ok: false, error: "Marking listings pending is unavailable." };
             break;
           }
           default:

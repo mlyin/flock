@@ -33,8 +33,23 @@ const GEMINI_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || 
 const MODEL = process.env.GEMINI_COMPUTER_USE_MODEL || "gemini-4-neon";
 const THINKING_LEVEL = process.env.GEMINI_COMPUTER_USE_THINKING || "low";
 const CDP_URL = process.env.CDP_URL || "http://127.0.0.1:9222";
-const POLL_MS = Math.max(2500, Number(process.env.POLL_MS || 4000));
+const POLL_MS = Math.max(2000, Number(process.env.POLL_MS || 2500));
 const MAX_STEPS = Math.max(5, Math.min(60, Number(process.env.MAX_PIXEL_STEPS || 35)));
+const INBOX_WATCHER_DISABLED =
+  process.env.FLOCK_INBOX_WATCHER_DISABLED === "1" ||
+  process.env.FLOCK_INBOX_WATCHER_DISABLED === "true";
+const INBOX_WATCHER_INTERVAL_MS = Math.max(
+  5_000,
+  Number(process.env.FLOCK_INBOX_WATCHER_INTERVAL_MS || 15_000)
+);
+const INBOX_WATCHER_COOLDOWN_MS = Math.max(
+  15_000,
+  Number(process.env.FLOCK_INBOX_WATCHER_COOLDOWN_MS || 45_000)
+);
+const INBOX_WATCHER_EBAY_EVERY = Math.max(
+  1,
+  Number(process.env.FLOCK_INBOX_WATCHER_EBAY_EVERY || 3)
+);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -179,6 +194,29 @@ function isAuthLikeUrl(rawUrl) {
   }
 }
 
+function isInboxWatcherUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    const p = u.pathname.toLowerCase();
+    if (
+      (host === "www.facebook.com" ||
+        host === "facebook.com" ||
+        host === "www.messenger.com" ||
+        host === "messenger.com") &&
+      p.startsWith("/messages/")
+    ) {
+      return true;
+    }
+    if ((host === "www.ebay.com" || host === "ebay.com") && p.startsWith("/cnt/viewmessage")) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function findMatchingChannelTabs(context, excludePage, channel) {
   return context
     .pages()
@@ -277,7 +315,10 @@ function startLoginWatcher(channel) {
           .filter((p) => !p.isClosed() && isAllowedVaultOrigin(p.url(), channel))
           .reverse();
 
-        const candidate = tabs.find((p) => !isAuthLikeUrl(p.url())) || null;
+        const candidate =
+          tabs.find((p) => !isAuthLikeUrl(p.url()) && !isInboxWatcherUrl(p.url())) ||
+          tabs.find((p) => !isAuthLikeUrl(p.url())) ||
+          null;
 
         if (!candidate) {
           settledUrl = "";
@@ -320,6 +361,7 @@ function startLoginWatcher(channel) {
               headers: { "content-type": "application/json" },
               body: JSON.stringify({ channel, url: curUrl }),
             });
+            notifyWatcherAuthUpdated(channel);
             console.log(`[pixel-worker] auto-detected signed-in session for ${channel} (${curUrl})`);
             state.cancelled = true;
             if (activeLoginWatch === state) activeLoginWatch = null;
@@ -1185,6 +1227,116 @@ async function handleNodeTask(context, task) {
       return;
     }
 
+    if (task.kind === "mark_pending") {
+      const channel = task.channel || "facebook";
+      if (channel !== "facebook") {
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: false,
+            status: "failed",
+            error: `mark_pending is only supported on facebook (got ${channel})`,
+          }),
+        });
+        return;
+      }
+
+      const rawThreadUrl =
+        typeof task.payload?.threadUrl === "string" && /^https?:\/\//i.test(task.payload.threadUrl.trim())
+          ? task.payload.threadUrl.trim()
+          : "";
+      const rawThreadId =
+        typeof task.payload?.threadId === "string" ? task.payload.threadId.trim() : "";
+      const threadUrl =
+        rawThreadUrl ||
+        (/^https?:\/\//i.test(rawThreadId)
+          ? rawThreadId
+          : rawThreadId
+            ? `https://www.facebook.com/messages/t/${encodeURIComponent(rawThreadId)}`
+            : "");
+      const listingUrl =
+        typeof task.payload?.listingUrl === "string" && /^https?:\/\//i.test(task.payload.listingUrl.trim())
+          ? task.payload.listingUrl.trim()
+          : typeof task.payload?.url === "string" && /^https?:\/\//i.test(task.payload.url.trim())
+            ? task.payload.url.trim()
+            : "";
+      const itemTitle =
+        typeof task.payload?.itemTitle === "string"
+          ? task.payload.itemTitle.trim()
+          : typeof task.payload?.title === "string"
+            ? task.payload.title.trim()
+            : "";
+      const buyerHandle =
+        typeof task.payload?.buyerHandle === "string" ? task.payload.buyerHandle.trim() : "";
+
+      const sellingUrl = "https://www.facebook.com/marketplace/you/selling";
+      const startUrl = threadUrl || sellingUrl;
+
+      const prompt = [
+        "Mark this Facebook Marketplace listing as Pending using visual pixel clicks.",
+        itemTitle ? `Item title: "${itemTitle}"` : null,
+        buyerHandle ? `Buyer: "${buyerHandle}"` : null,
+        listingUrl ? `Listing URL: ${listingUrl}` : null,
+        threadUrl
+          ? `Preferred path (Messenger thread ${threadUrl}): look at the Marketplace listing bar in the chat header (or right-hand chat details / '...' menu) for the "Mark as pending" button, click "Mark as pending", and confirm any confirmation modal. If this Messenger thread does not display a "Mark as pending" button, navigate to ${sellingUrl}, find the matching listing by title, click its "Mark as pending" button or "..." menu -> "Mark as pending", and confirm any prompt.`
+          : `On Facebook Marketplace Your Listings (${sellingUrl}), scroll if needed to find the matching listing by title, click its "Mark as pending" button or "..." menu -> "Mark as pending", and confirm any confirmation prompt.`,
+        'If the listing or chat header ALREADY shows "Pending" or "Mark as available" (meaning it is already pending), do NOT toggle it back to available — reply immediately: DONE: already pending.',
+        'Do NOT click "Mark as sold" or "Delete listing" — ONLY mark the listing as pending.',
+        "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then mark the listing as pending.",
+        "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA, SMS/email 2FA, or missing listing blocks you, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
+        'Once the listing is marked pending (button updates to "Mark as available" or status shows "Pending"), reply: DONE: marked pending.',
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const { signal, currentUrl } = await runPixelLoop(page, {
+        startUrl,
+        prompt,
+        channel: "facebook",
+        allowVaultSignIn: true,
+        allowAutoPublish: true,
+        allowAutoDelist: false,
+        maxSteps: Math.min(30, MAX_STEPS),
+      });
+
+      if (signal.kind === "done") {
+        await page.close().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: true,
+            status: "done",
+            result: {
+              pending: true,
+              url: currentUrl || startUrl,
+              summary: signal.summary || "Marked pending.",
+            },
+          }),
+        });
+      } else {
+        await page.bringToFront().catch(() => {});
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: false,
+            status:
+              signal.kind === "blocked" || signal.kind === "ready_for_review"
+                ? "needs_seller"
+                : "failed",
+            error:
+              signal.reason ||
+              signal.summary ||
+              "Could not mark Facebook Marketplace listing as pending.",
+          }),
+        });
+      }
+      return;
+    }
+
     if (task.kind === "sign_in" && task.channel) {
       const loginUrl = LOGIN_URL[task.channel];
       if (!loginUrl) {
@@ -1216,7 +1368,9 @@ async function handleNodeTask(context, task) {
       if (mode === "verify_session") {
         cancelLoginWatch();
         const matchingTabs = findMatchingChannelTabs(context, page, task.channel);
-        const nonAuthTab = matchingTabs.find((p) => !isAuthLikeUrl(p.url()));
+        const nonAuthTab =
+          matchingTabs.find((p) => !isAuthLikeUrl(p.url()) && !isInboxWatcherUrl(p.url())) ||
+          matchingTabs.find((p) => !isAuthLikeUrl(p.url()));
         let targetPage = page;
 
         if (nonAuthTab) {
@@ -1250,6 +1404,7 @@ async function handleNodeTask(context, task) {
               result: { signedIn: true, authMethod: "browser_session", url: targetPage.url() },
             }),
           });
+          notifyWatcherAuthUpdated(task.channel);
         } else {
           if (targetPage === page) {
             await page.close().catch(() => {});
@@ -1318,6 +1473,7 @@ async function handleNodeTask(context, task) {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ ok: true, status: "done", result: { signedIn: true } }),
         });
+        notifyWatcherAuthUpdated(task.channel);
       } else {
         // Keep tab open when 2FA/checkpoint needs human input or a texted code.
         await api(`/api/ext/tasks/${task.id}`, {
@@ -1390,6 +1546,7 @@ async function handleNodeTask(context, task) {
             result: { accountCreated: true, channel: task.channel, url: currentUrl },
           }),
         });
+        notifyWatcherAuthUpdated(task.channel);
       } else {
         // Keep the signup/verification tab open and in front so the seller can
         // tap 1-click /api/nodes/launch to complete CAPTCHA/phone/email steps.
@@ -1875,6 +2032,7 @@ async function handleNodeTask(context, task) {
             result: { messages, url: currentUrl || startUrl },
           }),
         });
+        notifyWatcherChannelSynced(task.channel);
       } else {
         await page.bringToFront().catch(() => {});
         await api(`/api/ext/tasks/${task.id}`, {
@@ -1924,6 +2082,424 @@ async function isCdpReady() {
 
 const FAST_SIGNIN_POLL_MS = Number(process.env.FLOCK_FAST_SIGNIN_POLL_MS || 1500);
 let activeMainPage = null;
+let busy = false;
+let wakeMainLoop = null;
+
+function wakeMainPoll() {
+  if (wakeMainLoop) {
+    const fn = wakeMainLoop;
+    wakeMainLoop = null;
+    fn();
+  }
+}
+
+function sleepMainPoll(ms) {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      if (wakeMainLoop === done) wakeMainLoop = null;
+      resolve();
+    }, ms);
+    wakeMainLoop = done;
+  });
+}
+
+// ============================================================================
+// Sub-Minute Background Inbox Watcher (Facebook Messenger + eBay Messages)
+// Zero Gemini calls while idle; read-only Playwright title, passive network
+// response listener, and native locator unread counts only (zero DOM evals).
+// ============================================================================
+const FB_UNREAD_SELECTOR = [
+  '[aria-label*="unread" i]:not([aria-label="Unread" i]):not([aria-label="Unread chats" i]):not([aria-label="Unread messages" i]):not([aria-label*="Mark as unread" i]):not([aria-label*="Filter" i])',
+  '[aria-label*="Mark as read" i]:not([aria-label*="Mark all as read" i])',
+  '[data-testid*="unread" i]',
+].join(", ");
+
+const EBAY_UNREAD_SELECTOR = [
+  '[aria-label*="unread" i]:not([aria-label="Unread" i]):not([aria-label*="Mark as unread" i]):not([aria-label*="Filter" i])',
+  '[data-testid*="unread" i]',
+  '[class*="unread-indicator" i]',
+  '[class*="unread-badge" i]',
+  '[class*="unread-count" i]',
+  'li[class*="unread" i]',
+  'tr[class*="unread" i]',
+  '[role="listitem"][class*="unread" i]',
+  '[role="row"][class*="unread" i]',
+].join(", ");
+
+function createWatcherChannelState() {
+  return {
+    lastCount: 0,
+    lastSignature: "",
+    lastNudgeAt: 0,
+    authBackoffUntil: 0,
+    passiveHit: false,
+    passiveHitAt: 0,
+    ignorePassiveUntil: 0,
+  };
+}
+
+const inboxWatcherChannels = {
+  facebook: createWatcherChannelState(),
+  ebay: createWatcherChannelState(),
+};
+
+function notifyWatcherChannelSynced(channel) {
+  const st = inboxWatcherChannels[channel];
+  if (!st) return;
+  st.passiveHit = false;
+  st.passiveHitAt = 0;
+  st.ignorePassiveUntil = Math.max(st.ignorePassiveUntil, Date.now() + 6_000);
+}
+
+function notifyWatcherAuthUpdated(channel) {
+  const st = inboxWatcherChannels[channel];
+  if (!st) return;
+  st.authBackoffUntil = 0;
+}
+
+function isInboxWatcherPaused() {
+  return busy || fastSignInActive || Boolean(activeLoginWatch);
+}
+
+function parseTitleUnreadCount(title) {
+  const m = String(title || "").match(/^\((\d+)\)/);
+  return m ? Number(m[1]) : 0;
+}
+
+function normalizeWatcherSnippet(raw) {
+  return String(raw || "")
+    .toLowerCase()
+    .replace(/\b\d{1,2}:\d{2}\s*(?:am|pm)?\b/gi, " ")
+    .replace(
+      /\b(?:\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks)|just now|now)\b/gi,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+}
+
+async function readChannelUnreadSignal(page, channel) {
+  const title = await page.title().catch(() => "");
+  const titleCount = parseTitleUnreadCount(title);
+  const titleAlert =
+    channel === "facebook" &&
+    /\b(messaged you|sent (?:you )?a message|new message)\b/i.test(title);
+
+  const selector = channel === "facebook" ? FB_UNREAD_SELECTOR : EBAY_UNREAD_SELECTOR;
+  const loc = page.locator(selector);
+  const locatorCount = await loc.count().catch(() => 0);
+
+  const snippets = [];
+  if (titleAlert) {
+    const normTitle = normalizeWatcherSnippet(title);
+    if (normTitle) snippets.push(`title:${normTitle}`);
+  }
+  const sampleLimit = Math.min(locatorCount, 5);
+  for (let i = 0; i < sampleLimit; i++) {
+    try {
+      const el = loc.nth(i);
+      const aria = await el.getAttribute("aria-label", { timeout: 500 }).catch(() => null);
+      const raw = aria || (await el.innerText({ timeout: 500 }).catch(() => ""));
+      const norm = normalizeWatcherSnippet(raw);
+      if (norm) snippets.push(norm);
+    } catch {
+      // Element detached mid-read; skip cleanly.
+    }
+  }
+
+  const totalCount = Math.max(titleCount, locatorCount, titleAlert ? 1 : 0);
+  const signature =
+    totalCount > 0 || titleAlert
+      ? `t${titleCount}|c${locatorCount}|a${titleAlert ? 1 : 0}|${snippets.join("||")}`
+      : "";
+
+  return { title, titleCount, titleAlert, locatorCount, totalCount, signature };
+}
+
+async function evaluateAndMaybeNudge(channel, signal) {
+  const st = inboxWatcherChannels[channel];
+  const now = Date.now();
+  const hasPassive = st.passiveHit && now - st.passiveHitAt < 60_000;
+  const hasUnread = signal.totalCount > 0 || signal.titleAlert || hasPassive;
+
+  if (!hasUnread) {
+    st.lastCount = 0;
+    st.lastSignature = "";
+    st.passiveHit = false;
+    st.passiveHitAt = 0;
+    return false;
+  }
+
+  // If unread count dropped (e.g. seller/worker read one of two unread threads)
+  // without a new passive message hit, update baseline downward without nudging.
+  if (signal.totalCount < st.lastCount && !hasPassive && !signal.titleAlert) {
+    st.lastCount = signal.totalCount;
+    st.lastSignature = signal.signature;
+    return false;
+  }
+
+  const isNewSignal =
+    signal.totalCount > st.lastCount ||
+    (Boolean(signal.signature) && signal.signature !== st.lastSignature) ||
+    hasPassive;
+
+  if (!isNewSignal) {
+    return false;
+  }
+
+  if (now - st.lastNudgeAt < INBOX_WATCHER_COOLDOWN_MS) {
+    // Keep prior signature/count intact so a genuinely new unread arriving
+    // during cooldown still fires once the 45s cooldown elapses.
+    return false;
+  }
+
+  const reason =
+    hasPassive && signal.totalCount === 0 ? "watcher_network_sync" : "watcher_unread";
+
+  st.lastCount = signal.totalCount;
+  st.lastSignature = signal.signature || `passive:${now}`;
+  st.lastNudgeAt = now;
+  st.passiveHit = false;
+  st.passiveHitAt = 0;
+
+  try {
+    const res = await api("/api/ext/inbox-nudge", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ channel, reason }),
+    });
+    console.log(
+      `[pixel-worker] inbox watcher nudged ${channel} (${reason}, count=${signal.totalCount}, title=${JSON.stringify(signal.title.slice(0, 60))}): queued=${Boolean(res?.queued)}${res?.reason ? ` (${res.reason})` : ""}`
+    );
+    if (res?.queued) {
+      wakeMainPoll();
+    }
+    return Boolean(res?.queued);
+  } catch (err) {
+    console.warn(`[pixel-worker] inbox watcher nudge failed (${channel}):`, err.message);
+    return false;
+  }
+}
+
+function startInboxWatcher() {
+  if (INBOX_WATCHER_DISABLED) {
+    console.log("[pixel-worker] background inbox watcher disabled via FLOCK_INBOX_WATCHER_DISABLED");
+    return;
+  }
+
+  console.log(
+    `[pixel-worker] background inbox watcher started (FB every ${Math.round(INBOX_WATCHER_INTERVAL_MS / 1000)}s, eBay every ${Math.round((INBOX_WATCHER_INTERVAL_MS * INBOX_WATCHER_EBAY_EVERY) / 1000)}s, cooldown ${Math.round(INBOX_WATCHER_COOLDOWN_MS / 1000)}s)`
+  );
+
+  (async () => {
+    let watcherBrowser = null;
+    let watcherPage = null;
+    let tickCount = 0;
+
+    const onWatcherResponse = async (res) => {
+      try {
+        if (isInboxWatcherPaused()) return;
+        const fbState = inboxWatcherChannels.facebook;
+        if (Date.now() < fbState.ignorePassiveUntil) return;
+        const u = res.url();
+        const host = new URL(u).hostname.toLowerCase();
+        if (!/(^|\.)(facebook\.com|messenger\.com)$/i.test(host)) return;
+        if (res.status() !== 200) return;
+        if (!/(\/api\/graphql|\/ajax\/mercury|\/messaging\/|\/lightspeed|\/pull)/i.test(u)) return;
+        const ct = (res.headers()["content-type"] || "").toLowerCase();
+        if (!ct.includes("json") && !ct.includes("text") && !ct.includes("javascript")) return;
+        const text = (await res.text().catch(() => "")).slice(0, 65_536);
+        if (!text) return;
+        if (
+          /("deltaNewMessage"|"LSInsertMessage"|"upsertMessage"|"NewMessage"|"unread_count"\s*:\s*[1-9]\d*|"unreadCount"\s*:\s*[1-9]\d*)/i.test(
+            text
+          ) &&
+          !/"markRead"|"mark_read"|"markThreadRead"/i.test(text)
+        ) {
+          fbState.passiveHit = true;
+          fbState.passiveHitAt = Date.now();
+        }
+      } catch {
+        // Ignore passive response inspection errors.
+      }
+    };
+
+    const onPageGone = () => {
+      watcherPage = null;
+    };
+
+    const detachWatcherPage = async (closePage) => {
+      const p = watcherPage;
+      watcherPage = null;
+      if (!p) return;
+      try {
+        p.off("response", onWatcherResponse);
+        p.off("close", onPageGone);
+        p.off("crash", onPageGone);
+      } catch {
+        // ignore listener detach errors
+      }
+      if (closePage && !p.isClosed()) {
+        try {
+          const ctx = watcherBrowser?.contexts()?.[0];
+          const openCount = ctx ? ctx.pages().filter((pg) => !pg.isClosed()).length : 0;
+          if (openCount > 1) {
+            await p.close().catch(() => {});
+          }
+        } catch {
+          // ignore close errors
+        }
+      }
+    };
+
+    const ensureContext = async () => {
+      if (watcherBrowser && watcherBrowser.isConnected()) {
+        const existing = watcherBrowser.contexts()[0];
+        if (existing) return existing;
+      }
+      await detachWatcherPage(false);
+      if (watcherBrowser) {
+        await watcherBrowser.close().catch(() => {});
+        watcherBrowser = null;
+      }
+      watcherBrowser = await chromium.connectOverCDP(CDP_URL, { timeout: 10_000 });
+      return watcherBrowser.contexts()[0] || null;
+    };
+
+    const ensureWatcherPage = async (context) => {
+      if (watcherPage && !watcherPage.isClosed()) {
+        const curUrl = watcherPage.url();
+        if (
+          curUrl === "about:blank" ||
+          isInboxWatcherUrl(curUrl) ||
+          isAuthLikeUrl(curUrl) ||
+          curUrl.startsWith("chrome://")
+        ) {
+          return watcherPage;
+        }
+        // User or another workflow navigated this tab elsewhere; release it gently.
+        await detachWatcherPage(false);
+      }
+
+      const openTabs = context.pages().filter((p) => !p.isClosed());
+      const existingInboxTab = openTabs.find((p) => isInboxWatcherUrl(p.url()));
+      const onlyBlank = openTabs.length === 1 && openTabs[0].url() === "about:blank";
+      const page = existingInboxTab || (onlyBlank ? openTabs[0] : await context.newPage());
+      page.on("response", onWatcherResponse);
+      page.on("close", onPageGone);
+      page.on("crash", onPageGone);
+      watcherPage = page;
+      return page;
+    };
+
+    const checkFacebook = async (page) => {
+      const st = inboxWatcherChannels.facebook;
+      if (Date.now() < st.authBackoffUntil) return false;
+      if (isInboxWatcherPaused()) return false;
+
+      const curUrl = page.url();
+      const onMessenger =
+        /^https:\/\/(www\.)?(facebook\.com\/messages|messenger\.com)/i.test(curUrl) &&
+        !isAuthLikeUrl(curUrl);
+
+      if (!onMessenger) {
+        st.ignorePassiveUntil = Date.now() + 6_000;
+        await page.goto(INBOX_URL.facebook, { waitUntil: "domcontentloaded", timeout: 20_000 });
+        await sleep(1_500);
+        if (isInboxWatcherPaused()) return false;
+      }
+
+      if (isAuthLikeUrl(page.url())) {
+        st.authBackoffUntil = Date.now() + 5 * 60 * 1000;
+        st.passiveHit = false;
+        console.log(
+          "[pixel-worker] inbox watcher: facebook not signed in (auth redirect), backing off 5m"
+        );
+        return false;
+      }
+
+      const signal = await readChannelUnreadSignal(page, "facebook");
+      if (isInboxWatcherPaused()) return false;
+      return evaluateAndMaybeNudge("facebook", signal);
+    };
+
+    const checkEbay = async (page) => {
+      const st = inboxWatcherChannels.ebay;
+      if (Date.now() < st.authBackoffUntil) return false;
+      if (isInboxWatcherPaused()) return false;
+
+      await page.goto(INBOX_URL.ebay, { waitUntil: "domcontentloaded", timeout: 20_000 });
+      await sleep(1_500);
+      if (isInboxWatcherPaused()) return false;
+
+      if (isAuthLikeUrl(page.url())) {
+        st.authBackoffUntil = Date.now() + 10 * 60 * 1000;
+        console.log(
+          "[pixel-worker] inbox watcher: ebay not signed in (auth redirect), backing off 10m"
+        );
+        return false;
+      }
+
+      const signal = await readChannelUnreadSignal(page, "ebay");
+      if (isInboxWatcherPaused()) return false;
+      return evaluateAndMaybeNudge("ebay", signal);
+    };
+
+    // Brief initial delay so CDP boot and immediate startup tasks settle first.
+    await sleep(5_000);
+
+    for (;;) {
+      try {
+        const now = Date.now();
+        const fbAllowed = now >= inboxWatcherChannels.facebook.authBackoffUntil;
+        const ebayAllowed = now >= inboxWatcherChannels.ebay.authBackoffUntil;
+
+        if ((fbAllowed || ebayAllowed) && !isInboxWatcherPaused() && (await isCdpReady())) {
+          tickCount += 1;
+          const context = await ensureContext();
+          if (context && !isInboxWatcherPaused()) {
+            const page = await ensureWatcherPage(context);
+            const fbNudged = fbAllowed ? await checkFacebook(page) : false;
+
+            const ebayDue =
+              tickCount % INBOX_WATCHER_EBAY_EVERY === 0 &&
+              Date.now() >= inboxWatcherChannels.ebay.authBackoffUntil;
+
+            if (!fbNudged && ebayDue && !isInboxWatcherPaused()) {
+              await checkEbay(page);
+              // Park back on Facebook Messenger so live push signals stay active between ticks.
+              if (
+                !isInboxWatcherPaused() &&
+                Date.now() >= inboxWatcherChannels.facebook.authBackoffUntil
+              ) {
+                inboxWatcherChannels.facebook.ignorePassiveUntil = Date.now() + 6_000;
+                await page
+                  .goto(INBOX_URL.facebook, { waitUntil: "domcontentloaded", timeout: 20_000 })
+                  .catch(() => {});
+              }
+            }
+          }
+        }
+      } catch (err) {
+        console.warn("[pixel-worker] inbox watcher tick error:", err.message);
+        await detachWatcherPage(true);
+        if (watcherBrowser && !watcherBrowser.isConnected()) {
+          await watcherBrowser.close().catch(() => {});
+          watcherBrowser = null;
+        }
+      }
+
+      await sleep(INBOX_WATCHER_INTERVAL_MS);
+    }
+  })().catch((err) => {
+    console.warn("[pixel-worker] inbox watcher fatal:", err.message);
+  });
+}
 
 async function handleOpenLoginTask(context, task, existingPage = null) {
   const loginUrl = LOGIN_URL[task.channel];
@@ -1944,7 +2520,7 @@ async function handleOpenLoginTask(context, task, existingPage = null) {
   // NEVER close Chromium's last tab (which breaks subsequent context.newPage()
   // calls with "Target.createTarget: Failed to open a new tab").
   const matchingTabs = findMatchingChannelTabs(context, existingPage, task.channel).filter(
-    (p) => p !== activeMainPage
+    (p) => p !== activeMainPage && !isInboxWatcherUrl(p.url())
   );
   const reusedTab = matchingTabs[0] || null;
   const blankTab =
@@ -2011,6 +2587,7 @@ async function handleOpenLoginTask(context, task, existingPage = null) {
 }
 
 let fastSignInBusy = false;
+let fastSignInActive = false;
 async function pollFastSignInOnce() {
   if (fastSignInBusy) return;
   fastSignInBusy = true;
@@ -2020,6 +2597,7 @@ async function pollFastSignInOnce() {
     const { tasks = [] } = await api("/api/ext/tasks?fast=1");
     if (tasks.length === 0) return;
 
+    fastSignInActive = true;
     browser = await chromium.connectOverCDP(CDP_URL, { timeout: 10_000 });
     const context = browser.contexts()[0] || (await browser.newContext({ viewport: VIEWPORT }));
 
@@ -2037,6 +2615,7 @@ async function pollFastSignInOnce() {
   } catch (err) {
     console.warn("[pixel-worker] fast sign_in poll error:", err.message);
   } finally {
+    fastSignInActive = false;
     if (browser) await browser.close().catch(() => {});
     fastSignInBusy = false;
   }
@@ -2055,6 +2634,7 @@ async function pollOnce() {
     ]);
     if (jobs.length === 0 && tasks.length === 0) return;
 
+    busy = true;
     browser = await chromium.connectOverCDP(CDP_URL, { timeout: 15_000 });
     const context = browser.contexts()[0] || (await browser.newContext({ viewport: VIEWPORT }));
 
@@ -2078,19 +2658,26 @@ async function pollOnce() {
   } catch (err) {
     console.warn("[pixel-worker] poll error:", err.message);
   } finally {
+    if (busy) {
+      for (const ch of Object.keys(inboxWatcherChannels)) {
+        notifyWatcherChannelSynced(ch);
+      }
+    }
+    busy = false;
     activeMainPage = null;
     if (browser) await browser.close().catch(() => {});
   }
 }
 
 console.log(
-  `[pixel-worker] polling ${API_BASE} using Gemini model ${MODEL} over CDP ${CDP_URL} (fast sign_in every ${FAST_SIGNIN_POLL_MS}ms)`
+  `[pixel-worker] polling ${API_BASE} using Gemini model ${MODEL} over CDP ${CDP_URL} (poll every ${POLL_MS}ms, fast sign_in every ${FAST_SIGNIN_POLL_MS}ms)`
 );
 setInterval(() => {
   void pollFastSignInOnce();
 }, FAST_SIGNIN_POLL_MS);
+startInboxWatcher();
 
 for (;;) {
   await pollOnce();
-  await new Promise((r) => setTimeout(r, POLL_MS));
+  await sleepMainPoll(POLL_MS);
 }

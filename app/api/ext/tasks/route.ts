@@ -9,8 +9,7 @@ export function OPTIONS() {
 }
 
 const PER_POLL = 1;
-const AUTO_INBOX_SYNC_INTERVAL_MS = 5 * 60 * 1000;
-const INTERACTIVE_BROWSER_QUIET_MS = 10 * 60 * 1000;
+const AUTO_INBOX_SYNC_INTERVAL_MS = 2 * 60 * 1000;
 const AUTO_INBOX_PRIORITY: Channel[] = [
   "ebay",
   "facebook",
@@ -24,27 +23,17 @@ const AUTO_INBOX_PRIORITY: Channel[] = [
 
 /**
  * When the node is otherwise idle, check whether any marketplace with live
- * listings hasn't had its inbox synced in the last 5 minutes and enqueue one
- * automatic read-only `sync_inbox` task so buyer questions & offers arrive
- * over iMessage promptly without manual prompting.
+ * listings hasn't had its inbox synced in the last 2 minutes and enqueue one
+ * automatic read-only `sync_inbox` task as a fallback alongside the real-time
+ * VPS inbox watcher so buyer questions & offers arrive promptly.
  *
- * Pauses automatically while the seller is actively interacting with the live
- * CloudBrowserModal (`nodes.last_opened_at` within 10 minutes) or while any
- * `sign_in` / `create_account` / `import_closet` task is open so background
- * inbox polling never steals focus or blocks login tabs.
+ * Pauses automatically while any `sign_in` / `create_account` / `import_closet`
+ * task is active so background inbox polling never steals focus or blocks login tabs.
  */
 async function maybeQueuePeriodicInboxSync(
   admin: ReturnType<typeof supabaseAdmin>,
-  userId: string,
-  nodeLastOpenedAt: string | null
+  userId: string
 ): Promise<boolean> {
-  if (nodeLastOpenedAt) {
-    const openedMs = Date.parse(nodeLastOpenedAt);
-    if (Number.isFinite(openedMs) && Date.now() - openedMs < INTERACTIVE_BROWSER_QUIET_MS) {
-      return false;
-    }
-  }
-
   const { data: blockingTasks } = await admin
     .from("node_tasks")
     .select("id")
@@ -130,7 +119,7 @@ export async function GET(request: Request) {
   const admin = supabaseAdmin();
   const { data: node } = await admin
     .from("nodes")
-    .select("id, status, last_opened_at")
+    .select("id, status")
     .eq("user_id", who.userId)
     .eq("token_id", who.tokenId)
     .maybeSingle();
@@ -189,11 +178,7 @@ export async function GET(request: Request) {
       .limit(1);
 
     if (!openFills?.length) {
-      const queued = await maybeQueuePeriodicInboxSync(
-        admin,
-        who.userId,
-        (node.last_opened_at as string | null) ?? null
-      ).catch(() => false);
+      const queued = await maybeQueuePeriodicInboxSync(admin, who.userId).catch(() => false);
       if (queued) {
         const claimed = await admin.rpc("claim_node_tasks", {
           p_user: who.userId,

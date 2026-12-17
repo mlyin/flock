@@ -13,7 +13,7 @@ import {
 } from "@/lib/closet-sync-server";
 import { matchListingToItem } from "@/lib/reconcile";
 import { notifySmsCompsReady, processIncomingMessagesForSms } from "@/lib/sms-server";
-import { sendSms } from "@/lib/twilio";
+import { sendSellerNotification } from "@/lib/seller-notify";
 
 export const dynamic = "force-dynamic";
 
@@ -23,7 +23,7 @@ export function OPTIONS() {
 
 /**
  * Node reports completion of one non-fill task (`comps`, `reply`, `delist`,
- * `sync_inbox`, `import_closet`, `sign_in`, `create_account`, autopilot).
+ * `mark_pending`, `sync_inbox`, `import_closet`, `sign_in`, `create_account`, autopilot).
  * Scoped by hand to who.userId like every /api/ext route.
  */
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
@@ -175,32 +175,22 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
               : `Auto-replied to ${whoBuyer}`
             : `Sent reply to ${whoBuyer}`;
           const text = `${prefix} on ${CHANNEL_LABEL[ch]} (${itemLabel}): "${payload.replyText.slice(0, 200)}"`;
-          const sent = await sendSms(notifyPhone, text);
-          if (sent.ok) {
-            await admin.from("sms_messages").insert({
-              user_id: who.userId,
-              phone: notifyPhone,
-              direction: "outbound",
-              twilio_sid: sent.sid ?? null,
-              body: text,
-              media_urls: [],
-            });
-          }
+          await sendSellerNotification({
+            userId: who.userId,
+            phone: notifyPhone,
+            category: "reply_receipt",
+            body: text,
+          });
         }
       } else if (nextStatus === "needs_seller" || nextStatus === "failed") {
         if (notifyPhone) {
           const text = `Couldn't auto-send reply to ${whoBuyer} on ${CHANNEL_LABEL[ch]} for ${itemLabel}${errorText ? ` (${errorText})` : ""}. Drafted reply: "${(payload.replyText ?? "").slice(0, 180)}"`;
-          const sent = await sendSms(notifyPhone, text);
-          if (sent.ok) {
-            await admin.from("sms_messages").insert({
-              user_id: who.userId,
-              phone: notifyPhone,
-              direction: "outbound",
-              twilio_sid: sent.sid ?? null,
-              body: text,
-              media_urls: [],
-            });
-          }
+          await sendSellerNotification({
+            userId: who.userId,
+            phone: notifyPhone,
+            category: "system_alert",
+            body: text,
+          });
         }
       }
     }
@@ -245,12 +235,19 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           const ch = (task.channel as Channel) ?? "depop";
           const label = (item?.title as string | null) ?? payload.title ?? "your listing";
           const link = payload.url ? ` ${payload.url}` : "";
-          await sendSms(
-            notifyPhone,
-            `Heads up: please take down ${label} on ${CHANNEL_LABEL[ch]} so it stays in sync.${link}`
-          );
+          await sendSellerNotification({
+            userId: who.userId,
+            phone: notifyPhone,
+            category: "system_alert",
+            body: `Heads up: please take down ${label} on ${CHANNEL_LABEL[ch]} so it stays in sync.${link}`,
+          });
         }
       }
+    }
+
+    if (task.kind === "mark_pending") {
+      // Task result is already recorded on `node_tasks`; stay silent so we never
+      // send an extra receipt SMS to the seller.
     }
 
     if (task.kind === "sign_in" && task.channel) {
@@ -340,15 +337,19 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             resumedCount > 0
               ? ` Automatically resuming your ${resumedCount} waiting listing${resumedCount === 1 ? "" : "s"} now.`
               : " Future listings won't need to sign in again.";
-          await sendSms(
-            contact.phone as string,
-            `Connected ${CHANNEL_LABEL[ch]}! Your session is cached in your cloud browser.${resumeNote}`
-          );
+          await sendSellerNotification({
+            userId: who.userId,
+            phone: contact.phone as string,
+            category: "system_alert",
+            body: `Connected ${CHANNEL_LABEL[ch]}! Your session is cached in your cloud browser.${resumeNote}`,
+          });
         } else if (nextStatus === "needs_seller") {
-          await sendSms(
-            contact.phone as string,
-            `${CHANNEL_LABEL[ch]} asked for a verification code to finish connecting${errorText ? ` (${errorText.slice(0, 100)})` : ""}. Reply with the code (e.g. 123456) and I'll enter it.`
-          );
+          await sendSellerNotification({
+            userId: who.userId,
+            phone: contact.phone as string,
+            category: "system_alert",
+            body: `${CHANNEL_LABEL[ch]} asked for a verification code to finish connecting${errorText ? ` (${errorText.slice(0, 100)})` : ""}. Reply with the code (e.g. 123456) and I'll enter it.`,
+          });
         }
       }
     }
@@ -434,15 +435,19 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             resumedCount > 0
               ? ` Automatically resuming your ${resumedCount} waiting listing${resumedCount === 1 ? "" : "s"} now.`
               : " Text a photo anytime to list right away.";
-          await sendSms(
-            contact.phone as string,
-            `Created and connected your ${CHANNEL_LABEL[ch]} account! Your dedicated email and session are saved in Flock.${resumeNote}`
-          );
+          await sendSellerNotification({
+            userId: who.userId,
+            phone: contact.phone as string,
+            category: "system_alert",
+            body: `Created and connected your ${CHANNEL_LABEL[ch]} account! Your dedicated email and session are saved in Flock.${resumeNote}`,
+          });
         } else if (nextStatus === "needs_seller") {
-          await sendSms(
-            contact.phone as string,
-            `${CHANNEL_LABEL[ch]} signup paused for a quick check${errorText ? ` (${errorText.slice(0, 110)})` : ""}. Open your cloud browser in Flock to finish, or reply with the code if it texted you one.`
-          );
+          await sendSellerNotification({
+            userId: who.userId,
+            phone: contact.phone as string,
+            category: "system_alert",
+            body: `${CHANNEL_LABEL[ch]} signup paused for a quick check${errorText ? ` (${errorText.slice(0, 110)})` : ""}. Open your cloud browser in Flock to finish, or reply with the code if it texted you one.`,
+          });
         }
       }
     }
@@ -756,17 +761,12 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             normalized.length === 0
               ? `Checked your live ${CHANNEL_LABEL[ch]} inbox: no unanswered buyer messages or offers right now.`
               : `Checked your live ${CHANNEL_LABEL[ch]} inbox (${normalized.length} recent) - all caught up, replies are already sent or queued.`;
-          const sent = await sendSms(contact.phone as string, summary);
-          if (sent.ok) {
-            await admin.from("sms_messages").insert({
-              user_id: who.userId,
-              phone: contact.phone as string,
-              direction: "outbound",
-              twilio_sid: sent.sid ?? null,
-              body: summary,
-              media_urls: [],
-            });
-          }
+          await sendSellerNotification({
+            userId: who.userId,
+            phone: contact.phone as string,
+            category: "system_alert",
+            body: summary,
+          });
         }
       }
     }

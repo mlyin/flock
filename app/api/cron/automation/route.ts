@@ -19,7 +19,7 @@ import { notify } from "@/lib/push";
 import {
   DEFAULT_APP_URL,
   HOUR_MS,
-  REAUTH_ALERT_COOLDOWN_HOURS,
+  NODE_LAUNCH_PATH,
   SESSION_CHECK_COOLDOWN_HOURS,
   STALE_DELIST_THRESHOLD_HOURS,
   assessVaultSessions,
@@ -37,13 +37,42 @@ import {
   type RecentSignInTaskRow,
   type VaultSessionRow,
 } from "@/lib/session-health";
+import {
+  formatBatchedSessionAlert,
+  sanitizeOutboundText,
+  sendSellerNotification,
+} from "@/lib/seller-notify";
 import { supabaseAdmin } from "@/lib/supabase/server";
-import { sendSms } from "@/lib/twilio";
 import type { VaultSessionStatus } from "@/lib/vault";
 
 export const dynamic = "force-dynamic";
 
 const MAX_TASKS_PER_USER_PER_TICK = 15;
+const SESSION_ALERT_COOLDOWN_HOURS = 24;
+
+function hasRecentSessionAlertSms(
+  outboundLogs: readonly OutboundAlertLog[],
+  now: Date,
+  cooldownHours: number = SESSION_ALERT_COOLDOWN_HOURS
+): boolean {
+  const nowMs = now.getTime();
+  const cutoffMs = cooldownHours * HOUR_MS;
+  for (const log of outboundLogs) {
+    const bodyLower = (log.body ?? "").toLowerCase();
+    if (!bodyLower) continue;
+    const isSessionAlert =
+      bodyLower.includes("/api/nodes/launch") ||
+      bodyLower.includes("/vault?connect=") ||
+      (bodyLower.includes("reconnect ") && bodyLower.includes("live listings")) ||
+      bodyLower.includes("1-tap re-sign in") ||
+      bodyLower.includes("stay signed in");
+    if (!isSessionAlert) continue;
+    const tsMs = Date.parse(log.created_at);
+    if (!Number.isFinite(tsMs)) continue;
+    if (nowMs - tsMs < cutoffMs) return true;
+  }
+  return false;
+}
 
 function sha256(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
@@ -584,22 +613,21 @@ async function runScheduledAutomation(request: NextRequest) {
             const floorNote = d.clampedToFloor ? " (at floor)" : ` (floor $${Math.round(d.floorPrice)})`;
             return `- ${d.title} (${chNames}): $${Math.round(d.oldPrice)} -> $${Math.round(d.nextPrice)}${floorNote}`;
           });
-          const smsBody = [
-            `Flock ${rules.priceDropEveryDays === 1 ? "daily " : ""}price drop update (-${rules.priceDropPct}%):`,
-            ...lines,
-            "Your cloud browser is updating the live listings now.",
-          ].join("\n");
-          const sent = await sendSms(phone, smsBody);
-          if (sent.ok) {
+          const smsBody = sanitizeOutboundText(
+            [
+              `Flock ${rules.priceDropEveryDays === 1 ? "daily " : ""}price drop update (-${rules.priceDropPct}%):`,
+              ...lines,
+              "Your cloud browser is updating the live listings now.",
+            ].join("\n")
+          );
+          const sent = await sendSellerNotification({
+            userId,
+            phone,
+            category: "daily_drop",
+            body: smsBody,
+          });
+          if (sent.ok && !sent.suppressed) {
             totals.priceDropAlertsSent++;
-            await admin.from("sms_messages").insert({
-              user_id: userId,
-              phone,
-              direction: "outbound",
-              twilio_sid: sent.sid ?? null,
-              body: smsBody,
-              media_urls: [],
-            });
           }
         }
       } catch (err) {
@@ -641,36 +669,39 @@ async function runScheduledAutomation(request: NextRequest) {
       const cutoff24hIso = new Date(
         nowMs - SESSION_CHECK_COOLDOWN_HOURS * HOUR_MS
       ).toISOString();
-      const cutoff12hIso = new Date(
-        nowMs - REAUTH_ALERT_COOLDOWN_HOURS * HOUR_MS
-      ).toISOString();
 
-      const [credsRes, signInTasksRes, contactsRes, recentSmsRes] = await Promise.all([
-        admin
-          .from("vault_credentials")
-          .select("user_id, channel, session_status, last_login_at, last_error, updated_at")
-          .in("user_id", readySessionUserIds),
-        admin
-          .from("node_tasks")
-          .select("user_id, channel, status, requested_at, finished_at, payload")
-          .in("user_id", readySessionUserIds)
-          .eq("kind", "sign_in")
-          .or(
-            `status.in.(queued,running),requested_at.gte.${cutoff24hIso},finished_at.gte.${cutoff24hIso}`
-          ),
-        admin
-          .from("sms_contacts")
-          .select("user_id, phone, last_inbound_at")
-          .in("user_id", readySessionUserIds)
-          .order("last_inbound_at", { ascending: false }),
-        admin
-          .from("sms_messages")
-          .select("user_id, body, created_at")
-          .in("user_id", readySessionUserIds)
-          .eq("direction", "outbound")
-          .gte("created_at", cutoff12hIso)
-          .order("created_at", { ascending: false }),
-      ]);
+      const [credsRes, signInTasksRes, contactsRes, recentSmsRes, liveListingsRes] =
+        await Promise.all([
+          admin
+            .from("vault_credentials")
+            .select("user_id, channel, session_status, last_login_at, last_error, updated_at")
+            .in("user_id", readySessionUserIds),
+          admin
+            .from("node_tasks")
+            .select("user_id, channel, status, requested_at, finished_at, payload")
+            .in("user_id", readySessionUserIds)
+            .eq("kind", "sign_in")
+            .or(
+              `status.in.(queued,running),requested_at.gte.${cutoff24hIso},finished_at.gte.${cutoff24hIso}`
+            ),
+          admin
+            .from("sms_contacts")
+            .select("user_id, phone, last_inbound_at")
+            .in("user_id", readySessionUserIds)
+            .order("last_inbound_at", { ascending: false }),
+          admin
+            .from("sms_messages")
+            .select("user_id, body, created_at")
+            .in("user_id", readySessionUserIds)
+            .eq("direction", "outbound")
+            .gte("created_at", cutoff24hIso)
+            .order("created_at", { ascending: false }),
+          admin
+            .from("listings")
+            .select("user_id, channel")
+            .in("user_id", readySessionUserIds)
+            .eq("status", "live"),
+        ]);
 
       const credsByUser = new Map<string, VaultSessionRow[]>();
       for (const row of (credsRes.data ?? []) as Array<{
@@ -720,8 +751,23 @@ async function runScheduledAutomation(request: NextRequest) {
         outboundLogsByUser.set(row.user_id, list);
       }
 
+      const liveChannelsByUser = new Map<string, Set<Channel>>();
+      for (const row of (liveListingsRes.data ?? []) as Array<{
+        user_id: string;
+        channel: Channel;
+      }>) {
+        if (!row.user_id || !row.channel) continue;
+        let set = liveChannelsByUser.get(row.user_id);
+        if (!set) {
+          set = new Set<Channel>();
+          liveChannelsByUser.set(row.user_id, set);
+        }
+        set.add(row.channel);
+      }
+
       const canQueueSessionChecks = !credsRes.error && !signInTasksRes.error;
-      const canSendReauthAlerts = !credsRes.error && !recentSmsRes.error;
+      const canSendReauthAlerts =
+        !credsRes.error && !recentSmsRes.error && !liveListingsRes.error;
 
       for (const userId of readySessionUserIds) {
         const userCreds = credsByUser.get(userId) ?? [];
@@ -755,56 +801,71 @@ async function runScheduledAutomation(request: NextRequest) {
           }
         }
 
-        // 2. Send 1-tap re-auth alerts for broken/stuck channels outside the 12h cooldown.
+        // 2. Send 1-tap re-auth alerts ONLY for broken/stuck channels that currently have
+        // at least 1 `status = 'live'` listing, batching all due live channels into ONE SMS
+        // per 24h via `formatBatchedSessionAlert`.
         if (!canSendReauthAlerts) continue;
-        const reauthAlerts = filterReauthAlerts(assessed);
+        const liveChannels = liveChannelsByUser.get(userId);
+        if (!liveChannels || liveChannels.size === 0) continue;
+
+        const reauthAlerts = filterReauthAlerts(assessed).filter((a) =>
+          liveChannels.has(a.channel)
+        );
+        if (reauthAlerts.length === 0) continue;
+
         const userLogs = outboundLogsByUser.get(userId) ?? [];
         const userPhone = phoneByUser.get(userId) ?? null;
 
-        for (const sessionAlert of reauthAlerts) {
+        const dueAlerts = reauthAlerts.filter((sessionAlert) => {
           const lastAlertedAt = findLastReauthAlertAt(userLogs, sessionAlert.channel);
-          if (!shouldNotifyReauth(lastAlertedAt, now)) continue;
+          return shouldNotifyReauth(lastAlertedAt, now, SESSION_ALERT_COOLDOWN_HOURS);
+        });
+        if (dueAlerts.length === 0) continue;
 
+        let deliveredAny = false;
+        for (const sessionAlert of dueAlerts) {
           const alert = buildReauthAlert(sessionAlert, {
             hasReadyNode: true,
             appUrl: siteUrl,
           });
-
-          let deliveredAny = false;
           try {
             const pushDelivered = await notify(userId, alert.push);
             if (pushDelivered > 0) deliveredAny = true;
           } catch {
             // Best-effort Web Push; never abort SMS or remaining channels.
           }
+        }
 
-          if (userPhone) {
+        if (
+          userPhone &&
+          !hasRecentSessionAlertSms(userLogs, now, SESSION_ALERT_COOLDOWN_HOURS)
+        ) {
+          const launchFullUrl = `${siteUrl}${NODE_LAUNCH_PATH}`;
+          const batchedSms = formatBatchedSessionAlert(
+            dueAlerts.map((a) => a.channel),
+            launchFullUrl
+          );
+          if (batchedSms) {
+            const cleanSmsBody = sanitizeOutboundText(batchedSms);
             try {
-              const smsRes = await sendSms(userPhone, alert.smsBody);
-              if (smsRes.ok) {
+              const smsRes = await sendSellerNotification({
+                userId,
+                phone: userPhone,
+                category: "session_alert",
+                body: cleanSmsBody,
+              });
+              if (smsRes.ok && !smsRes.suppressed) {
                 deliveredAny = true;
-                userLogs.push({ body: alert.smsBody, created_at: nowIso });
-                try {
-                  await admin.from("sms_messages").insert({
-                    user_id: userId,
-                    phone: userPhone,
-                    direction: "outbound",
-                    twilio_sid: smsRes.sid || null,
-                    body: alert.smsBody,
-                    media_urls: [],
-                  });
-                } catch {
-                  // Best-effort cooldown audit log.
-                }
+                userLogs.push({ body: cleanSmsBody, created_at: nowIso });
               }
             } catch {
               // Best-effort SMS; never abort the cron tick.
             }
           }
+        }
 
-          if (deliveredAny) {
-            totals.reauthAlertsSent++;
-          }
+        if (deliveredAny) {
+          totals.reauthAlertsSent++;
         }
       }
     }
@@ -902,22 +963,16 @@ async function runScheduledAutomation(request: NextRequest) {
             hasSentStaleDelistAlertToday(todayLogsByUser.get(userId) ?? [], now);
 
           if (userPhone && !alreadySentSms) {
+            const cleanSmsBody = sanitizeOutboundText(reminder.smsBody);
             try {
-              const smsRes = await sendSms(userPhone, reminder.smsBody);
-              if (smsRes.ok) {
+              const smsRes = await sendSellerNotification({
+                userId,
+                phone: userPhone,
+                category: "system_alert",
+                body: cleanSmsBody,
+              });
+              if (smsRes.ok && !smsRes.suppressed) {
                 deliveredAny = true;
-                try {
-                  await admin.from("sms_messages").insert({
-                    user_id: userId,
-                    phone: userPhone,
-                    direction: "outbound",
-                    twilio_sid: smsRes.sid || null,
-                    body: reminder.smsBody,
-                    media_urls: [],
-                  });
-                } catch {
-                  // Best-effort daily dedup audit log.
-                }
               }
             } catch {
               // Best-effort SMS.
