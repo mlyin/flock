@@ -253,8 +253,9 @@ export default function NodeCard({
           }
         />
         <span>
-          Let it press publish on Depop, Vinted and Grailed when a form fills cleanly.
-          <span className="muted"> Never on Facebook or Mercari — those wait for you.</span>
+          Let it press publish automatically when a form fills cleanly (including eBay &amp; Facebook
+          Marketplace).
+          <span className="muted"> Mercari still waits for your final tap.</span>
         </span>
       </label>
 

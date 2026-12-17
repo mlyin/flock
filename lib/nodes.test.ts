@@ -38,13 +38,19 @@ const clean = (channel: Channel, over: Partial<Parameters<typeof classifyOutcome
 });
 
 describe("jobAutoSubmit", () => {
-  it("never lets a node setting reach Facebook or Mercari", () => {
+  it("never lets a node setting reach human-publish channels (Mercari)", () => {
     for (const channel of HUMAN_PUBLISH_CHANNELS) {
       expect(jobAutoSubmit(true, channel)).toBe(false);
     }
   });
 
-  it("applies only to the three channels whose fillers press submit", () => {
+  it("enables auto-submit on Facebook Marketplace and eBay when node auto-submit is on", () => {
+    expect(jobAutoSubmit(true, "facebook")).toBe(true);
+    expect(jobAutoSubmit(true, "ebay")).toBe(true);
+    expect(jobAutoSubmit(false, "facebook")).toBe(false);
+  });
+
+  it("applies only to AUTO_SUBMIT_CHANNELS when node auto-submit is on", () => {
     for (const channel of CHANNELS) {
       expect(jobAutoSubmit(true, channel)).toBe(AUTO_SUBMIT_CHANNELS.includes(channel));
       expect(jobAutoSubmit(false, channel)).toBe(false);
@@ -78,12 +84,18 @@ describe("classifyOutcome", () => {
     }
   });
 
-  it("holds Facebook and Mercari at needs_seller however clean the fill", () => {
+  it("holds human-publish channels (Mercari) at needs_seller however clean the fill", () => {
     for (const channel of HUMAN_PUBLISH_CHANNELS) {
       expect(
         classifyOutcome(clean(channel, { autoSubmit: true, filled: ["title", "clicked Publish"] }))
       ).toBe("needs_seller");
     }
+  });
+
+  it("classifies a Facebook auto-submit click as filled (until live URL arrives)", () => {
+    expect(
+      classifyOutcome(clean("facebook", { autoSubmit: true, filled: ["title", "clicked Publish"] }))
+    ).toBe("filled");
   });
 
   it("calls a crash failed before anything else", () => {

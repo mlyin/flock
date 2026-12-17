@@ -853,7 +853,9 @@ async function handleFillJob(context, job) {
       payload.channel === "ebay"
         ? "eBay steps: on 'Tell us what you're selling', enter the exact Title/product name in the search box and search. Either pick the exact matching catalog item or click 'Continue without match' and select the matching product category (use Suggested marketplace category if provided; NEVER pick Clothing unless the item is actually clothing). Select Condition, continue to the listing form, attach staged photos, fill required Item Specifics (skip clothing-only specifics if blank), set Buy It Now price and Description."
         : payload.channel === "facebook"
-          ? "Facebook Marketplace steps: on 'Item for sale', click Add Photos once to attach all staged photos, then fill Title, Price, Category (pick the closest Facebook category dropdown such as Health & beauty, Electronics, Home goods, Sporting goods, or Clothing), Condition (New / Used - Like New / Used - Good / Used - Fair), and Description. Skip clothing-only fields unless this item is clothing. Click Next if prompted so you reach the final review/Publish screen, then stop before clicking Publish."
+          ? job.autoSubmit
+            ? "Facebook Marketplace steps: on 'Item for sale', click Add Photos once to attach all staged photos, then fill Title, Price, Category (pick the closest Facebook category dropdown such as Health & beauty, Electronics, Home goods, Sporting goods, or Clothing), Condition (New / Used - Like New / Used - Good / Used - Fair), and Description. Skip clothing-only fields unless this item is clothing. Click Next to advance to the delivery/review screen, then click Publish to post the listing live. Wait for navigation (Facebook usually redirects to facebook.com/marketplace/you/selling or the live item page). If you land on /marketplace/you/selling and see the new listing, click it to open its /marketplace/item/<id> URL if easy, or reply: PUBLISHED: <current URL> once live."
+            : "Facebook Marketplace steps: on 'Item for sale', click Add Photos once to attach all staged photos, then fill Title, Price, Category (pick the closest Facebook category dropdown such as Health & beauty, Electronics, Home goods, Sporting goods, or Clothing), Condition (New / Used - Like New / Used - Good / Used - Fair), and Description. Skip clothing-only fields unless this item is clothing. Click Next if prompted so you reach the final review/Publish screen, then stop before clicking Publish."
           : null;
     const prompt = [
       `Create a resale listing on ${payload.channel} using visual pixel clicks.`,
@@ -890,10 +892,9 @@ async function handleFillJob(context, job) {
       channel: payload.channel,
       allowVaultSignIn: true,
       // The seller's standing consent to auto-publish (`autoSubmit`, decided by
-      // the server and defense-in-depth never true for Facebook/Mercari) is the
+      // the server and defense-in-depth never true for Mercari) is the
       // human confirmation that acknowledges Gemini's publish safety gate.
-      allowAutoPublish:
-        Boolean(job.autoSubmit) && payload.channel !== "mercari" && payload.channel !== "facebook",
+      allowAutoPublish: Boolean(job.autoSubmit) && payload.channel !== "mercari",
       detectPublishedUrl: true,
     });
 

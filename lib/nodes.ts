@@ -37,23 +37,19 @@ export const OPEN_JOB_STATUSES: FillJobStatus[] = [
 
 /**
  * Channels whose fillers press the marketplace's own submit when auto-submit
- * is on: fill-depop.js, fill-vinted.js and fill-grailed.js each do, gated on
- * nothing required being empty and photos having attached. Everything else
- * fills and stops.
+ * is on: Depop, Vinted, Grailed, eBay, and Facebook Marketplace (driven by the
+ * pixel-clicking cloud browser when `auto_submit` is enabled on the node).
  */
-export const AUTO_SUBMIT_CHANNELS: Channel[] = ["depop", "vinted", "grailed"];
+export const AUTO_SUBMIT_CHANNELS: Channel[] = ["depop", "vinted", "grailed", "ebay", "facebook"];
 
 /**
  * Channels where a person presses the final button, whatever the setting.
  *
- * Facebook's create screen ends at "Next" with a second screen behind it, and
- * fill-facebook.js stops there on purpose. Mercari's form carries invisible
- * reCAPTCHA v3, which scores a scripted click against the seller's real
- * account; fill-mercari.js ignores auto-submit by design and must keep doing
- * so. This list is the server-side statement of the same two facts, so no
- * setting on a node can reach past them.
+ * Mercari's form carries invisible reCAPTCHA v3, which scores an automated
+ * final click against the seller's real account; Mercari stays human-publish
+ * by design so no setting on a node can reach past it.
  */
-export const HUMAN_PUBLISH_CHANNELS: Channel[] = ["facebook", "mercari"];
+export const HUMAN_PUBLISH_CHANNELS: Channel[] = ["mercari"];
 
 /**
  * A failed fill is retried by the seller, not by the node, and a job's
