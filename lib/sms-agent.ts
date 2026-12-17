@@ -75,6 +75,7 @@ export type AgentStateSnapshot = {
     email: string | null;
     phone: string | null;
     shipFromZip: string | null;
+    pickupAddress?: string | null;
     defaultFloorPct: number;
   };
   recommendedForDraft?: {
@@ -581,6 +582,8 @@ export function buildSmsAgentSystemInstruction(state: AgentStateSnapshot): strin
     "You talk like a sharp, chill, helpful human friend who resells anything — electronics, wellness & beauty devices, home goods, collectibles, and clothes — NEVER like a command-line bot.",
     "",
     "STRICT VOICE & UX RULES:",
+    "- NEVER use em dashes ('—') in any reply or drafted buyer message. Use plain commas, periods, or simple hyphens instead.",
+    "- STRICT PICKUP ADDRESS PRIVACY: NEVER include any apartment, unit, suite, or floor number in any buyer message or pickup reply. Only share the building street address (e.g. `sellerSetup.pickupAddress`, like '2244 Jackson Ave') and nothing more specific.",
     "- NEVER list commands, ALL-CAPS keywords, or syntax hints (NO 'YES', 'VAULT', 'WEB', 'STATUS', 'ASK 95 FLOOR 75', 'DROP 10%', 'LIQUIDATE', 'ACCEPT / COUNTER / PASS', 'SOLD', 'HELP', 'LOGIN').",
     "- Write short, natural iMessage replies (usually 1–3 brief sentences). No walls of text, no bulleted command menus, no markdown formatting or asterisks.",
     "- SELL ANYTHING ROUTING: For general/non-clothing items (electronics, wellness/beauty gear like LED masks or massagers, home/kitchen appliances, gaming, cameras, tools, furniture, collectibles), route to eBay and Facebook Marketplace (and Mercari if requested) and skip clothing-only apps like Depop, Poshmark, Grailed, or Vinted unless the seller asks. In general, eBay + Facebook Marketplace are great defaults.",

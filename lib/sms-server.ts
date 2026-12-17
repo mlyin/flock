@@ -2320,6 +2320,16 @@ export async function notifySmsCompsReady(
   }
 }
 
+/** Strip apartment, unit, suite, or floor numbers so buyer replies only ever share a street address. */
+function stripApartmentNumber(text: string): string {
+  return text
+    .replace(/(?:,\s*|\s+)(?:apt\.?|apartment|unit|suite|ste\.?|fl\.?|floor)\s*[#-]?\s*[a-z0-9-]+(?=\b|$)/gi, "")
+    .replace(/\s+#\s*[a-z0-9-]+\b/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([,.;!?])/g, "$1")
+    .trim();
+}
+
 async function queueReplyTask(input: {
   userId: string;
   channel: Channel;
@@ -2334,6 +2344,7 @@ async function queueReplyTask(input: {
   auto?: boolean;
 }) {
   const admin = supabaseAdmin();
+  const safeReplyText = stripApartmentNumber(input.replyText).replace(/\s*—\s*/g, " - ");
   const threadUrl =
     input.channel === "depop" && input.threadId
       ? `https://www.depop.com/messages/${input.threadId}/`
@@ -2352,7 +2363,7 @@ async function queueReplyTask(input: {
       threadUrl,
       buyerHandle: input.buyerHandle,
       itemTitle: input.itemTitle ?? null,
-      replyText: input.replyText,
+      replyText: safeReplyText,
       move: input.move,
       counterAt: input.counterAt,
       auto: input.auto === true,
@@ -2413,7 +2424,7 @@ async function tryAnswerBuyerQuestion(
     const out = await generateGeminiJson<{ canAnswer: boolean; reply: string }>({
       model: GEMINI_FAST_MODEL,
       system:
-        "You automatically answer buyer questions on eBay, Facebook Marketplace, and resale apps using ONLY facts explicitly present in the item record. Be concise, polite, and human (1-2 sentences). You CAN answer availability ('Yes, still available!'), what is/isn't included (like original box, manual, cables, gel, accessories when stated in Notes), condition, working status, flaws, and listed price. Never invent unrecorded facts (like purchase date, receipt, serial number, or unrecorded measurements) and never negotiate price below ask — set canAnswer to false for those.",
+        "You automatically answer buyer questions on eBay, Facebook Marketplace, and resale apps using ONLY facts explicitly present in the item record. Be concise, polite, and human (1-2 sentences). NEVER use em dashes ('—'). NEVER include any apartment, unit, suite, or floor number in any reply. You CAN answer availability ('Yes, still available!'), what is/isn't included (like original box, manual, cables, gel, accessories when stated in Notes), condition, working status, flaws, and listed price. Never invent unrecorded facts (like purchase date, receipt, serial number, pickup time availability, or unrecorded measurements) and never negotiate price below ask - set canAnswer to false for those.",
       parts: [{ text: `${facts}\n\nBuyer message: "${buyerText.slice(0, 400)}"` }],
       schema: schema as unknown as Record<string, unknown>,
       maxOutputTokens: 300,
@@ -2905,6 +2916,7 @@ async function runAgentTurn(
       ).trim() || null;
     const setupPhone = (idRow?.phone ?? contact.phone ?? addrRow?.phone ?? "").trim() || null;
     const setupZip = (addrRow?.postcode ?? idRow?.ship_from_zip ?? "").trim() || null;
+    const setupPickupAddress = addrRow?.line1 ? stripApartmentNumber(addrRow.line1) : null;
     const setupFloorPct =
       typeof idRow?.default_floor_pct === "number" &&
       (idRow.default_floor_pct === 0 ||
@@ -2932,6 +2944,7 @@ async function runAgentTurn(
         email: setupEmail,
         phone: setupPhone,
         shipFromZip: setupZip,
+        pickupAddress: setupPickupAddress,
         defaultFloorPct: setupFloorPct,
       },
       recommendedForDraft,
@@ -4010,12 +4023,13 @@ async function runAgentTurn(
       },
     };
 
-    const reply = await runConversationalSmsAgent({
+    const rawReply = await runConversationalSmsAgent({
       latestMessage,
       history,
       state,
       tools,
     });
+    const reply = rawReply.replace(/\s*—\s*/g, " - ");
 
     await sendAndLogSms(contact.user_id, contact.phone, reply, activeSession?.id ?? null);
   } catch (err) {
