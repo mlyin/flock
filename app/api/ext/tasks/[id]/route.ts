@@ -217,7 +217,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             .from("listings")
             .update({ status: "ended" })
             .eq("id", task.listing_id)
-            .eq("user_id", who.userId);
+            .eq("user_id", who.userId)
+            .neq("status", "sold");
         }
       } else if (nextStatus === "needs_seller" || nextStatus === "failed") {
         const payload = (task.payload ?? {}) as { url?: string; title?: string };

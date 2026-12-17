@@ -6,11 +6,25 @@ import { useRouter } from "next/navigation";
 import {
   bulkDeleteItems,
   bulkDropPrices,
+  bulkMarkSold,
   categorizeAndListItems,
   mergeAndListItems,
 } from "@/app/actions";
+import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
 
-type BusyAction = "merge-list" | "merge-only" | "list-all" | "drop" | "delete" | null;
+type BusyAction = "merge-list" | "merge-only" | "list-all" | "drop" | "sold" | "delete" | null;
+
+const SOLD_CHANNEL_OPTIONS: Channel[] = [
+  "facebook",
+  "ebay",
+  "depop",
+  "poshmark",
+  "mercari",
+  "vinted",
+  "grailed",
+  "vestiaire",
+  "stockx",
+];
 
 /**
  * Contextual bulk bar when 1+ garments are checked in the closet table.
@@ -32,6 +46,10 @@ export default function BulkBar({
 }) {
   const [percent, setPercent] = useState("10");
   const [confirmingDrop, setConfirmingDrop] = useState(false);
+  const [confirmingSold, setConfirmingSold] = useState(false);
+  const [soldChannel, setSoldChannel] = useState<Channel>("facebook");
+  const [soldPrice, setSoldPrice] = useState("");
+  const [delistFacebookToo, setDelistFacebookToo] = useState(true);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [note, setNote] = useState<{ tone: "ok" | "bad"; text: string; itemId?: string } | null>(
@@ -43,6 +61,7 @@ export default function BulkBar({
   // Reset pending confirmation whenever selection or percent changes.
   useEffect(() => {
     setConfirmingDrop(false);
+    setConfirmingSold(false);
     setConfirmingDelete(false);
   }, [selected.length, percent]);
 
@@ -159,6 +178,45 @@ export default function BulkBar({
     });
   };
 
+  const executeMarkSold = () => {
+    if (selected.length === 0) return;
+    const trimmedPrice = soldPrice.trim();
+    const parsedPrice = trimmedPrice ? Number(trimmedPrice) : null;
+    if (trimmedPrice && (!Number.isFinite(parsedPrice) || (parsedPrice ?? 0) <= 0)) {
+      setNote({ tone: "bad", text: "Enter a valid sold price (or leave blank to use ask price)." });
+      return;
+    }
+    setNote(null);
+    setConfirmingDrop(false);
+    setConfirmingDelete(false);
+    setBusyAction("sold");
+    start(async () => {
+      const outcome = await bulkMarkSold(selected, {
+        channel: soldChannel,
+        soldPrice: parsedPrice,
+        delistSoldPlatform: soldChannel === "facebook" && delistFacebookToo,
+      });
+      setBusyAction(null);
+      if (!outcome.ok) {
+        setNote({ tone: "bad", text: outcome.error });
+        return;
+      }
+      setConfirmingSold(false);
+      setSoldPrice("");
+      const chLabel = CHANNEL_LABEL[soldChannel] ?? soldChannel;
+      const delistMsg =
+        outcome.delistQueued > 0
+          ? ` and queued automatic delist on ${outcome.delistChannels.join(", ")} in your cloud browser.`
+          : ".";
+      setNote({
+        tone: "ok",
+        text: `Marked ${outcome.soldCount} ${outcome.soldCount === 1 ? "item" : "items"} sold on ${chLabel}${delistMsg}`,
+      });
+      onClear();
+      router.refresh();
+    });
+  };
+
   const executeDelete = () => {
     if (selected.length === 0) return;
     setNote(null);
@@ -193,9 +251,10 @@ export default function BulkBar({
       role="region"
       aria-label="Bulk actions"
       onKeyDown={(e) => {
-        if (e.key === "Escape" && (confirmingDrop || confirmingDelete)) {
+        if (e.key === "Escape" && (confirmingDrop || confirmingSold || confirmingDelete)) {
           e.preventDefault();
           setConfirmingDrop(false);
+          setConfirmingSold(false);
           setConfirmingDelete(false);
         }
       }}
@@ -216,6 +275,80 @@ export default function BulkBar({
             className="button button-sm button-quiet"
             disabled={pending}
             onClick={() => setConfirmingDrop(false)}
+          >
+            Cancel
+          </button>
+        </div>
+      ) : confirmingSold ? (
+        <div className="bulkbar-confirm" role="group" aria-label="Mark selected sold and auto-delist">
+          <span>
+            Mark <strong>{selected.length}</strong> sold on
+          </span>
+          <select
+            aria-label="Sold platform"
+            value={soldChannel}
+            onChange={(e) => setSoldChannel(e.target.value as Channel)}
+            style={{
+              height: "30px",
+              padding: "0 8px",
+              borderRadius: "8px",
+              border: "1px solid var(--rule)",
+              background: "var(--raised)",
+              color: "var(--ink)",
+              fontSize: "13px",
+            }}
+          >
+            {SOLD_CHANNEL_OPTIONS.map((ch) => (
+              <option key={ch} value={ch}>
+                {CHANNEL_LABEL[ch]}
+              </option>
+            ))}
+          </select>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: "4px", fontSize: "13px" }}>
+            <span>$</span>
+            <input
+              type="number"
+              min="1"
+              step="0.01"
+              placeholder="Ask price"
+              value={soldPrice}
+              aria-label="Sold price (optional)"
+              onChange={(e) => setSoldPrice(e.target.value)}
+              style={{
+                width: "84px",
+                height: "30px",
+                padding: "0 8px",
+                borderRadius: "8px",
+                border: "1px solid var(--rule)",
+                background: "var(--raised)",
+                color: "var(--ink)",
+                fontSize: "13px",
+              }}
+            />
+          </label>
+          {soldChannel === "facebook" && (
+            <label style={{ display: "inline-flex", alignItems: "center", gap: "5px", fontSize: "12px", opacity: 0.9 }}>
+              <input
+                type="checkbox"
+                checked={delistFacebookToo}
+                onChange={(e) => setDelistFacebookToo(e.target.checked)}
+              />
+              <span>Also close FB listing</span>
+            </label>
+          )}
+          <button
+            type="button"
+            className="button button-sm"
+            disabled={pending}
+            onClick={executeMarkSold}
+          >
+            {busyAction === "sold" ? "Marking sold…" : "Mark sold & auto-delist"}
+          </button>
+          <button
+            type="button"
+            className="button button-sm button-quiet"
+            disabled={pending}
+            onClick={() => setConfirmingSold(false)}
           >
             Cancel
           </button>
@@ -318,6 +451,7 @@ export default function BulkBar({
             className="pill"
             disabled={pending || !pctValid}
             onClick={() => {
+              setConfirmingSold(false);
               setConfirmingDelete(false);
               setConfirmingDrop(true);
             }}
@@ -327,11 +461,26 @@ export default function BulkBar({
 
           <button
             type="button"
+            className="pill"
+            disabled={pending}
+            onClick={() => {
+              setNote(null);
+              setConfirmingDrop(false);
+              setConfirmingDelete(false);
+              setConfirmingSold(true);
+            }}
+          >
+            {busyAction === "sold" ? "Marking sold…" : "Mark sold…"}
+          </button>
+
+          <button
+            type="button"
             className="pill bulkbar-delete-btn"
             disabled={pending}
             onClick={() => {
               setNote(null);
               setConfirmingDrop(false);
+              setConfirmingSold(false);
               setConfirmingDelete(true);
             }}
           >

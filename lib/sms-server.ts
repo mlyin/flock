@@ -1877,7 +1877,7 @@ async function handleMarkSold(
 
   const { data: listings } = await admin
     .from("listings")
-    .select("id, channel, status, price, url, external_id")
+    .select("id, channel, status, price, url, external_id, title")
     .eq("user_id", contact.user_id)
     .eq("item_id", itemId);
 
@@ -1948,7 +1948,11 @@ async function handleMarkSold(
       payload: {
         url: sib.url ?? null,
         externalId: sib.external_id ?? null,
+        title: (sib as { title?: string | null }).title ?? item.title,
+        price: num(sib.price) ?? num(item.list_price),
         soldOn: soldChannel,
+        reason: "sold_cross_delist",
+        allowAutoDelist: true,
       },
       status: "queued",
     });

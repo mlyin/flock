@@ -1688,13 +1688,17 @@ export async function recordSale(
   await supabase.from("items").update({ status: "sold" }).eq("id", listing.item_id);
 
   // Everything else still live is now a listing for an item that is gone.
-  const { data: others } = await supabase
-    .from("listings")
-    .select("id, channel")
-    .eq("item_id", listing.item_id)
-    .eq("status", "live")
-    .neq("id", listing.id);
+  const [{ data: others }, { data: itemRow }] = await Promise.all([
+    supabase
+      .from("listings")
+      .select("id, channel, url, external_id, title, price")
+      .eq("item_id", listing.item_id)
+      .eq("status", "live")
+      .neq("id", listing.id),
+    supabase.from("items").select("title").eq("id", listing.item_id).maybeSingle(),
+  ]);
 
+  const delistChannels: string[] = [];
   if (others && others.length > 0) {
     await supabase.from("delist_tasks").upsert(
       others.map((other) => ({
@@ -1708,20 +1712,265 @@ export async function recordSale(
       { onConflict: "listing_id" }
     );
 
-    // No push notification here, deliberately. Both callers of recordSale are
-    // things the seller clicks — the channel board and answering a sale
-    // question — so they are looking at the screen, and DelistQueue renders
-    // directly above. Buzzing their phone about a list already in front of
-    // them is how a notification channel stops being read.
-    //
-    // The useful version is a REMINDER: "you recorded this six hours ago and
-    // three listings are still up." That needs a scheduled job, which does not
-    // exist yet.
+    // Automatically queue cloud-browser delist tasks for every sibling live listing
+    // so eBay, Facebook, Depop, Vinted, etc. come down without manual clicks.
+    const admin = supabaseAdmin();
+    for (const other of others) {
+      if (isConsignment(other.channel as Channel)) continue;
+      const { error: taskErr } = await admin.from("node_tasks").insert({
+        user_id: user.id,
+        kind: "delist",
+        channel: other.channel,
+        item_id: listing.item_id,
+        listing_id: other.id,
+        payload: {
+          url: other.url ?? null,
+          externalId: other.external_id ?? null,
+          title: other.title ?? (itemRow?.title as string | null) ?? null,
+          price: other.price !== null ? Number(other.price) : null,
+          soldOn: listing.channel,
+          reason: "sold_cross_delist",
+          allowAutoDelist: true,
+        },
+        status: "queued",
+      });
+      if (!taskErr) {
+        delistChannels.push(CHANNEL_LABEL[other.channel as Channel] ?? other.channel);
+      }
+    }
   }
 
   revalidatePath(`/items/${listing.item_id}`);
   revalidatePath("/");
   return { ok: true, toDelist: others?.length ?? 0 };
+}
+
+/**
+ * Mark one or more selected Closet items as sold directly from the Closet table,
+ * record sale + fees, and automatically queue cloud-browser delist tasks for
+ * every other live marketplace listing (and optionally close Facebook local listings).
+ */
+export async function bulkMarkSold(
+  itemIdsRaw: string[],
+  input: { channel: Channel; soldPrice?: number | null; delistSoldPlatform?: boolean }
+): Promise<
+  | {
+      ok: true;
+      soldCount: number;
+      delistQueued: number;
+      delistChannels: string[];
+    }
+  | { ok: false; error: string }
+> {
+  const itemIds = Array.from(
+    new Set(itemIdsRaw.filter((id) => typeof id === "string" && id.trim()))
+  );
+  if (itemIds.length === 0) return { ok: false, error: "Select at least one item." };
+  if (itemIds.length > 50) return { ok: false, error: "Mark at most 50 items sold at once." };
+
+  const { computeFees } = await import("@/lib/fees");
+  const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "You're signed out." };
+
+  const admin = supabaseAdmin();
+  const soldChannel = input.channel;
+  const overridePrice =
+    input.soldPrice !== null &&
+    input.soldPrice !== undefined &&
+    Number.isFinite(Number(input.soldPrice)) &&
+    Number(input.soldPrice) > 0
+      ? Math.round(Number(input.soldPrice) * 100) / 100
+      : null;
+
+  const [{ data: items }, { data: listings }] = await Promise.all([
+    admin
+      .from("items")
+      .select("id, title, list_price, status")
+      .eq("user_id", user.id)
+      .in("id", itemIds),
+    admin
+      .from("listings")
+      .select("id, item_id, channel, status, price, url, external_id, title")
+      .eq("user_id", user.id)
+      .in("item_id", itemIds),
+  ]);
+
+  if (!items?.length) return { ok: false, error: "No matching items found." };
+
+  type SoldListingRow = {
+    id: string;
+    item_id: string;
+    channel: Channel;
+    status: string;
+    price: number | string | null;
+    url: string | null;
+    external_id: string | null;
+    title: string | null;
+  };
+  const listingsByItem = new Map<string, SoldListingRow[]>();
+  for (const l of (listings ?? []) as SoldListingRow[]) {
+    const arr = listingsByItem.get(l.item_id) ?? [];
+    arr.push(l);
+    listingsByItem.set(l.item_id, arr);
+  }
+
+  const now = new Date().toISOString();
+  let soldCount = 0;
+  let delistQueued = 0;
+  const delistChannelSet = new Set<string>();
+
+  for (const item of items as Array<{
+    id: string;
+    title: string;
+    list_price: number | string | null;
+    status: string;
+  }>) {
+    const itemListings = listingsByItem.get(item.id) ?? [];
+    const liveListings = itemListings.filter((l) => l.status === "live");
+
+    // Pick the listing on the chosen sold channel if it exists, otherwise create/upsert one.
+    let soldListing: SoldListingRow | null =
+      itemListings.find((l) => l.channel === soldChannel) ?? null;
+
+    const fallbackAsk =
+      (soldListing?.price !== null && soldListing?.price !== undefined
+        ? Number(soldListing.price)
+        : null) ??
+      (item.list_price !== null && item.list_price !== undefined
+        ? Number(item.list_price)
+        : null) ??
+      0;
+    const finalPrice = overridePrice ?? (fallbackAsk > 0 ? fallbackAsk : 0);
+
+    if (!soldListing) {
+      const { data: created } = await admin
+        .from("listings")
+        .upsert(
+          {
+            user_id: user.id,
+            item_id: item.id,
+            channel: soldChannel,
+            title: item.title,
+            price: finalPrice,
+            status: "sold",
+            posted_at: now,
+            posted_via: "manual",
+          },
+          { onConflict: "item_id,channel" }
+        )
+        .select("id, item_id, channel, status, price, url, external_id, title")
+        .maybeSingle();
+      if (created) {
+        soldListing = created as SoldListingRow;
+      }
+    }
+
+    if (!soldListing) continue;
+
+    if (finalPrice > 0) {
+      const { data: sale } = await admin
+        .from("sales")
+        .insert({
+          user_id: user.id,
+          listing_id: soldListing.id,
+          sold_price: finalPrice,
+          shipping_collected: 0,
+          shipping_cost: 0,
+          sold_at: now,
+        })
+        .select("id")
+        .maybeSingle();
+
+      if (sale?.id) {
+        const computed = computeFees(soldChannel, { soldPrice: finalPrice, shippingCollected: 0 });
+        if (computed.length > 0) {
+          await admin.from("fees").insert(
+            computed.map((fee) => ({
+              user_id: user.id,
+              sale_id: sale.id,
+              kind: fee.kind,
+              label: fee.label,
+              amount: fee.amount,
+            }))
+          );
+        }
+      }
+    }
+
+    await admin
+      .from("listings")
+      .update({ status: "sold" })
+      .eq("id", soldListing.id)
+      .eq("user_id", user.id);
+    await admin
+      .from("items")
+      .update({ status: "sold" })
+      .eq("id", item.id)
+      .eq("user_id", user.id);
+    soldCount += 1;
+
+    // Delist every other live marketplace listing (and optionally close Facebook local listing too).
+    const toTakeDown = liveListings.filter(
+      (l) =>
+        l.id !== soldListing!.id ||
+        (input.delistSoldPlatform && l.channel === "facebook")
+    );
+
+    if (toTakeDown.length > 0) {
+      const siblingTasks = toTakeDown.filter((l) => l.id !== soldListing!.id);
+      if (siblingTasks.length > 0) {
+        await admin.from("delist_tasks").upsert(
+          siblingTasks.map((other) => ({
+            user_id: user.id,
+            item_id: item.id,
+            listing_id: other.id,
+            channel: other.channel,
+            sold_on: soldChannel,
+            state: "open",
+          })),
+          { onConflict: "listing_id" }
+        );
+      }
+
+      for (const other of toTakeDown) {
+        if (isConsignment(other.channel)) continue;
+        const { error: taskErr } = await admin.from("node_tasks").insert({
+          user_id: user.id,
+          kind: "delist",
+          channel: other.channel,
+          item_id: item.id,
+          listing_id: other.id,
+          payload: {
+            url: other.url ?? null,
+            externalId: other.external_id ?? null,
+            title: other.title ?? item.title,
+            price: other.price !== null ? Number(other.price) : finalPrice || null,
+            soldOn: soldChannel,
+            reason: other.id === soldListing.id ? "sold_close_facebook" : "sold_cross_delist",
+            allowAutoDelist: true,
+          },
+          status: "queued",
+        });
+        if (!taskErr) {
+          delistQueued += 1;
+          delistChannelSet.add(CHANNEL_LABEL[other.channel] ?? other.channel);
+        }
+      }
+    }
+
+    revalidatePath(`/items/${item.id}`);
+  }
+
+  revalidatePath("/");
+  return {
+    ok: true,
+    soldCount,
+    delistQueued,
+    delistChannels: [...delistChannelSet],
+  };
 }
 
 /**
