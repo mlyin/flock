@@ -134,10 +134,22 @@ async function discoverOfficialProductPages(
     });
     const interaction = await Promise.race([
       call,
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 16_000)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 22_000)),
     ]);
     if (!interaction) return { productPages: [], directImageUrls: [], sourceName: null };
-    return parseProductPageDiscovery(interaction.output_text ?? "");
+    let text = interaction.output_text ?? "";
+    if (!text.trim() && Array.isArray(interaction.steps)) {
+      const parts: string[] = [];
+      for (const step of interaction.steps) {
+        if (step.type === "model_output" && Array.isArray(step.content)) {
+          for (const block of step.content) {
+            if (block.type === "text" && block.text) parts.push(block.text);
+          }
+        }
+      }
+      text = parts.join("\n");
+    }
+    return parseProductPageDiscovery(text);
   } catch (err) {
     console.warn(
       "[flock/reference-photos] discovery failed:",
@@ -423,9 +435,19 @@ export async function attachReferencePhotosForItem(input: {
   );
 
   if (desired === 0) {
+    if (existingRefCount > 0) {
+      return {
+        ok: true,
+        added: 0,
+        totalPhotos: photos.length,
+        sourceName: "already attached",
+        sourceDomain: null,
+        photoIds: [],
+      };
+    }
     return {
       ok: false,
-      error: "This item already has the maximum website reference photos attached.",
+      error: "This item already has the maximum number of photos attached.",
     };
   }
 

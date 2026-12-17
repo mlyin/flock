@@ -671,14 +671,19 @@ function extractInteractionText(interaction) {
 function isAutoPublishConfirmation(safety, allowAutoPublish) {
   if (!allowAutoPublish || !safety || safety.decision !== "require_confirmation") return false;
   const reason = String(safety.explanation ?? "").toLowerCase();
+  // Never auto-acknowledge CAPTCHAs, anti-bot checks, legal/ToS/cookie gates,
+  // financial/payment/billing actions, 2FA/login, or destructive delete/close
+  // actions. Note: Gemini's boilerplate policy explanation for publishing a
+  // listing often mentions "user data and account settings", so only block
+  // explicit account-mutation/deletion/auth phrases rather than bare "account".
   if (
-    /captcha|robot|human.?verification|anti.?bot|turnstile|legal|terms|consent|agreement|cookie|financial|payment|purchase|card|ssn|tax|identity|id check|bank|2fa|otp|verification code|sign.?in|log ?in|account|delete|remove|close/i.test(
+    /captcha|robot|human.?verification|anti.?bot|turnstile|recaptcha|hcaptcha|legal|terms of|consent|agreement|cookie|financial|payment|purchase|credit card|debit card|billing|ssn|tax|identity|id check|bank|2fa|otp|verification code|sign.?in|log ?in|password|delete account|close account|remove account|deactivate|create account|account deletion|delete listing|remove listing/i.test(
       reason
     )
   ) {
     return false;
   }
-  return /publish|submit|post|content|list/i.test(reason);
+  return /publish|submit|post|content|list(?:ing)?/i.test(reason);
 }
 
 async function runPixelLoop(
