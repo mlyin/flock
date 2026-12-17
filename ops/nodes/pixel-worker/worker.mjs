@@ -80,7 +80,7 @@ const LOGIN_URL = {
   ebay: "https://signin.ebay.com/ws/eBayISAPI.dll?SignIn",
   poshmark: "https://poshmark.com/login",
   mercari: "https://www.mercari.com/login/",
-  grailed: "https://www.grailed.com/users/sign_in",
+  grailed: "https://www.grailed.com/",
   vinted: "https://www.vinted.com/member/signup/select_type?ref_url=%2F",
   vestiaire: "https://us.vestiairecollective.com/login/",
   stockx: "https://stockx.com/login",
@@ -93,7 +93,7 @@ const SIGNUP_URL = {
   ebay: "https://signup.ebay.com/pa/crte",
   facebook: "https://www.facebook.com/r.php",
   mercari: "https://www.mercari.com/signup/",
-  grailed: "https://www.grailed.com/users/sign_up",
+  grailed: "https://www.grailed.com/",
   vinted: "https://www.vinted.com/member/signup/select_type?ref_url=%2F",
   vestiaire: "https://us.vestiairecollective.com/signup/",
   stockx: "https://stockx.com/signup",
@@ -102,15 +102,30 @@ const SIGNUP_URL = {
 
 const CLOSET_URL = {
   depop: "https://www.depop.com/sellinghub/selling/",
-  poshmark: "https://poshmark.com/closet",
+  poshmark: "https://poshmark.com/feed",
   ebay: "https://www.ebay.com/sh/lst/active",
   facebook: "https://www.facebook.com/marketplace/you/selling",
   mercari: "https://www.mercari.com/mypage/listings/listing/",
   grailed: "https://www.grailed.com/users/myitems",
-  vinted: "https://www.vinted.com/member/general/items",
+  vinted: "https://www.vinted.com/",
   vestiaire: "https://us.vestiairecollective.com/my-account/my-items/",
   stockx: "https://stockx.com/selling",
   therealreal: "https://www.therealreal.com/my_sales",
+};
+
+// Guaranteed non-404 home/dashboard URLs used by `verify_session` so checking
+// signed-in cookies never lands on a dead/username-gated 404 route.
+const VERIFY_URL = {
+  depop: "https://www.depop.com/",
+  poshmark: "https://poshmark.com/feed",
+  ebay: "https://www.ebay.com/sh/ovw",
+  facebook: "https://www.facebook.com/marketplace/you/selling",
+  mercari: "https://www.mercari.com/mypage/",
+  grailed: "https://www.grailed.com/",
+  vinted: "https://www.vinted.com/",
+  vestiaire: "https://us.vestiairecollective.com/",
+  stockx: "https://stockx.com/selling",
+  therealreal: "https://www.therealreal.com/",
 };
 
 const OFFERS_URL = {
@@ -1148,9 +1163,9 @@ async function handleNodeTask(context, task) {
           targetPage = nonAuthTab;
           await targetPage.bringToFront().catch(() => {});
         } else {
-          // No non-auth tab open — navigate fresh tab to the authenticated closet/home URL
-          // so persistent session cookies show the signed-in UI instead of a stale login screen.
-          const verifyStartUrl = CLOSET_URL[task.channel] || loginUrl;
+          // No non-auth tab open — navigate fresh tab to the channel's guaranteed
+          // non-404 home/dashboard URL so persistent cookies show the signed-in UI.
+          const verifyStartUrl = VERIFY_URL[task.channel] || CLOSET_URL[task.channel] || loginUrl;
           await targetPage.goto(verifyStartUrl, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
           await sleep(2_000);
           await targetPage.bringToFront().catch(() => {});
@@ -1603,7 +1618,11 @@ async function handleNodeTask(context, task) {
           ? "On Facebook Marketplace (facebook.com/marketplace/you/selling), read every active/available listing under Your Listings (scroll down to load all). Skip Drafts and Deleted listings; include active listings with their exact title, numeric price, status='active', and listing URL if visible."
           : task.channel === "ebay"
             ? "On eBay Seller Hub Active Listings (ebay.com/sh/lst/active), read every active listing row — capture the exact listing title, Buy It Now price, item ID (12-digit eBay item number -> external_id and url https://www.ebay.com/itm/<itemId>), and status='active'."
-            : `Read every active listing shown on your ${task.channel} selling/closet page, capturing the exact title, price, listing URL/external_id if visible, photo_url if visible, and status='active'.`;
+            : task.channel === "vinted"
+              ? "On Vinted (vinted.com), click your profile avatar in the top-right corner and select 'Profile' (your Wardrobe) to see all your active listings. Scroll down to read every active item's exact title, price, and URL if visible."
+              : task.channel === "poshmark"
+                ? "On Poshmark, click your profile avatar in the top-right corner and select 'My Closet' to view your active unsold listings. Scroll down to read every active listing's exact title and price."
+                : `Read every active listing shown on your ${task.channel} selling/closet page, capturing the exact title, price, listing URL/external_id if visible, photo_url if visible, and status='active'.`;
 
       const prompt = [
         `Read the seller's active listings on ${task.channel} from this shop/selling page (${startUrl}).`,

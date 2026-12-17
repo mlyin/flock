@@ -52,9 +52,9 @@ describe("channel metadata & URL builders", () => {
     expect(buildSellerClosetUrl("depop")).toBe("https://www.depop.com/sellinghub/selling/");
     expect(buildSellerClosetUrl("ebay")).toBe("https://www.ebay.com/sh/lst/active");
     expect(buildSellerClosetUrl("facebook")).toBe("https://www.facebook.com/marketplace/you/selling");
-    expect(buildSellerClosetUrl("poshmark")).toBe("https://poshmark.com/closet");
+    expect(buildSellerClosetUrl("poshmark")).toBe("https://poshmark.com/feed");
     expect(buildSellerClosetUrl("mercari")).toBe("https://www.mercari.com/mypage/listings/listing/");
-    expect(buildSellerClosetUrl("vinted")).toBe("https://www.vinted.com/member/general/items");
+    expect(buildSellerClosetUrl("vinted")).toBe("https://www.vinted.com/");
     expect(buildSellerClosetUrl("grailed")).toBe("https://www.grailed.com/users/myitems");
   });
 

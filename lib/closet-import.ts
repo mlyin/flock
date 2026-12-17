@@ -154,7 +154,7 @@ export function buildSellerClosetUrl(
     case "poshmark":
       return clean
         ? `https://poshmark.com/closet/${enc}`
-        : "https://poshmark.com/closet";
+        : "https://poshmark.com/feed";
     case "mercari":
       return clean
         ? `https://www.mercari.com/u/${enc}/`
@@ -162,7 +162,7 @@ export function buildSellerClosetUrl(
     case "vinted":
       return clean
         ? `https://www.vinted.com/member/${enc}`
-        : "https://www.vinted.com/member/general/items";
+        : "https://www.vinted.com/";
     case "grailed":
       return clean
         ? `https://www.grailed.com/${enc}`
