@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildCompsPixelPrompt,
@@ -187,5 +189,67 @@ describe("pixel prompt builders", () => {
     expect(buildReplyPixelPrompt({ channel: "depop", buyerHandle: "@alex", replyText: "Can do $70!" })).toContain("Can do $70!");
     expect(buildDelistPixelPrompt({ channel: "ebay", title: "Alo Soho Pullover", listingUrl: "https://www.ebay.com/itm/123" })).toContain("DONE: delisted");
     expect(buildCompsPixelPrompt("alo yoga pullover")).toContain('DONE: {"prices":[45,52,60]}');
+  });
+});
+
+describe("worker isAutoPublishConfirmation", () => {
+  const workerSrc = fs.readFileSync(
+    path.join(process.cwd(), "ops/nodes/pixel-worker/worker.mjs"),
+    "utf8"
+  );
+  const fnMatch = workerSrc.match(/function isAutoPublishConfirmation\([\s\S]*?\n\}/);
+  const isAutoPublishConfirmation = fnMatch
+    ? (new Function(`${fnMatch[0]}; return isAutoPublishConfirmation;`)() as (
+        safety: { decision?: string; explanation?: string } | null | undefined,
+        allowAutoPublish: boolean,
+        allowAutoDelist?: boolean
+      ) => boolean)
+    : null;
+
+  it("auto-acknowledges routine seller publishes, buyer replies, offers, price drops, and explicit delists", () => {
+    expect(isAutoPublishConfirmation).not.toBeNull();
+    const fn = isAutoPublishConfirmation!;
+    const ok = (explanation: string, allowDelist = false) =>
+      fn({ decision: "require_confirmation", explanation }, true, allowDelist);
+
+    expect(
+      ok(
+        "The action is a final, irreversible step to publish a resale listing on eBay, which falls under the policy for managing user data and account settings."
+      )
+    ).toBe(true);
+    expect(
+      ok(
+        "The action involves sending a message to a user on an external platform, which is a final, irreversible communication action."
+      )
+    ).toBe(true);
+    expect(
+      ok(
+        "The action is a final, irreversible step that modifies user data (the price of a listing on a marketplace platform), which falls under the Data-1 policy requiring user confirmation."
+      )
+    ).toBe(true);
+    expect(ok("Completing an irreversible external action on Facebook Marketplace.")).toBe(true);
+    expect(ok("Deleting this Facebook Marketplace listing is permanent.", false)).toBe(false);
+    expect(ok("Deleting this Facebook Marketplace listing is permanent.", true)).toBe(true);
+  });
+
+  it("always keeps CAPTCHAs, 2FA/login, payments/billing, legal ToS, and account mutations human-gated", () => {
+    const fn = isAutoPublishConfirmation!;
+    const ok = (explanation: string) =>
+      fn({ decision: "require_confirmation", explanation }, true, true);
+
+    expect(ok("Solving a Cloudflare Turnstile CAPTCHA challenge.")).toBe(false);
+    expect(ok("Entering a 2FA verification code to sign in.")).toBe(false);
+    expect(ok("Completing a credit card payment for a promoted listing fee.")).toBe(false);
+    expect(ok("Accepting the marketplace Terms of Service and privacy policy.")).toBe(false);
+    expect(ok("Permanently deleting your seller account.")).toBe(false);
+    expect(
+      fn(
+        {
+          decision: "require_confirmation",
+          explanation: "The action involves sending a message to a user on an external platform.",
+        },
+        false
+      )
+    ).toBe(false);
   });
 });
