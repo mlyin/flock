@@ -112,10 +112,12 @@ export function describeItemForMarketPricing(item: MarketPriceItemInput): string
 
 /**
  * Compute default floor price from a suggested asking price and floor % (default 80%).
- * Keeps floor strictly <= suggested and >= $5.
+ * Returns `0` when the seller explicitly configured `floorPct = 0` ("no floor").
+ * Otherwise keeps floor strictly <= suggested and >= $5.
  */
 export function computeDefaultFloor(suggested: number, floorPct = 80): number {
-  const pct = Math.min(95, Math.max(50, Math.round(floorPct || 80)));
+  if (floorPct === 0) return 0;
+  const pct = Math.min(95, Math.max(40, Math.round(floorPct || 80)));
   const floor = Math.max(5, Math.round((suggested * pct) / 100));
   return Math.min(floor, Math.max(5, Math.round(suggested)));
 }

@@ -220,7 +220,9 @@ export async function identifyAndDraft(photoIds: string[]): Promise<IdentifyOutc
     ).catch(() => null),
   ]);
 
-  const floorPct = Number(identityRes.data?.default_floor_pct) || 80;
+  const rawFloorPct = identityRes.data?.default_floor_pct;
+  const floorPct =
+    typeof rawFloorPct === "number" && Number.isFinite(rawFloorPct) ? rawFloorPct : 80;
   const fallbackEst =
     typeof x.estimated_price_usd === "number" &&
     Number.isFinite(x.estimated_price_usd) &&

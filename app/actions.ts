@@ -1468,13 +1468,13 @@ export async function bulkDropPrices(
     const current = Number(item.list_price);
     const target = Math.round(current * (1 - percent / 100) * 100) / 100;
     const floor = item.floor_price == null ? null : Number(item.floor_price);
+    const hasPositiveFloor = floor !== null && floor > 0;
+    const minPrice = hasPositiveFloor ? floor : 1;
 
     let next = target;
-    const hitFloor = floor !== null && target < floor;
-    if (hitFloor) {
-      // Land on the floor rather than skipping: the seller wants a drop, and
-      // the floor is where they said the drop stops.
-      next = floor;
+    const hitFloor = hasPositiveFloor && target < floor;
+    if (next < minPrice) {
+      next = minPrice;
     }
 
     if (next >= current) {
@@ -1932,12 +1932,13 @@ async function categorizeAndDraftOneItem(
     return { ok: false, error: readErr?.message ?? "Garment not found." };
   }
 
-  const defaultFloorRatio =
+  const defaultFloorPct =
     typeof identitySetup?.default_floor_pct === "number" &&
-    identitySetup.default_floor_pct >= 40 &&
-    identitySetup.default_floor_pct <= 99
-      ? identitySetup.default_floor_pct / 100
-      : 0.8;
+    (identitySetup.default_floor_pct === 0 ||
+      (identitySetup.default_floor_pct >= 40 && identitySetup.default_floor_pct <= 99))
+      ? identitySetup.default_floor_pct
+      : 80;
+  const defaultFloorRatio = defaultFloorPct / 100;
 
   let title = (item.title as string | null) ?? "Untitled";
   let brand = (item.brand as string | null) ?? null;
@@ -1953,7 +1954,7 @@ async function categorizeAndDraftOneItem(
   );
   let notes = (item.notes as string | null) ?? null;
   let askPrice = item.list_price ? Number(item.list_price) : null;
-  let floorPrice = item.floor_price ? Number(item.floor_price) : null;
+  let floorPrice = item.floor_price != null ? Number(item.floor_price) : null;
 
   const needsVision =
     Boolean(opts.forceReidentify) ||
@@ -2059,8 +2060,9 @@ async function categorizeAndDraftOneItem(
       const suggested = Number(aiDraft.draft.price.suggested);
       if ((!askPrice || askPrice <= 0) && Number.isFinite(suggested) && suggested > 0) {
         askPrice = Math.max(10, Math.round(suggested));
-        if (!floorPrice || floorPrice <= 0) {
-          floorPrice = Math.max(5, Math.round(askPrice * defaultFloorRatio));
+        if (floorPrice === null) {
+          floorPrice =
+            defaultFloorPct === 0 ? 0 : Math.max(5, Math.round(askPrice * defaultFloorRatio));
         }
         await supabase
           .from("items")
@@ -2866,7 +2868,7 @@ export async function estimateItemMarketPrice(
   };
 
   const currentList = Number(item.list_price);
-  const currentFloor = Number(item.floor_price);
+  const hasExistingFloor = item.floor_price != null && Number.isFinite(Number(item.floor_price));
   const shouldApply = opts.applyPrice === true || !Number.isFinite(currentList) || currentList <= 0;
 
   const patch: Record<string, unknown> = {
@@ -2880,9 +2882,10 @@ export async function estimateItemMarketPrice(
       .select("default_floor_pct")
       .eq("user_id", user.id)
       .maybeSingle();
-    const floorPct = Number(identity?.default_floor_pct) || 80;
+    const rawPct = identity?.default_floor_pct;
+    const floorPct = typeof rawPct === "number" && Number.isFinite(rawPct) ? rawPct : 80;
     patch.list_price = estimate.suggested;
-    if (!Number.isFinite(currentFloor) || currentFloor <= 0) {
+    if (!hasExistingFloor) {
       patch.floor_price = computeDefaultFloor(estimate.suggested, floorPct);
     }
   }
@@ -2952,8 +2955,8 @@ export async function priceFromMarket(
   }
 
   const patch: Record<string, unknown> = { list_price: targetPrice };
-  const currentFloor = Number(item?.floor_price);
-  if (!Number.isFinite(currentFloor) || currentFloor <= 0) {
+  const hasExistingFloor = item?.floor_price != null && Number.isFinite(Number(item.floor_price));
+  if (!hasExistingFloor) {
     let floorPct = 80;
     if (user) {
       const { data: identity } = await supabase
@@ -2961,7 +2964,8 @@ export async function priceFromMarket(
         .select("default_floor_pct")
         .eq("user_id", user.id)
         .maybeSingle();
-      floorPct = Number(identity?.default_floor_pct) || 80;
+      const rawPct = identity?.default_floor_pct;
+      if (typeof rawPct === "number" && Number.isFinite(rawPct)) floorPct = rawPct;
     }
     patch.floor_price = computeDefaultFloor(targetPrice, floorPct);
   }

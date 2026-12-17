@@ -231,6 +231,26 @@ describe("computeScheduledMarkdown", () => {
     expect(computeScheduledMarkdown({ askPrice: 0, floorPrice: 10, dropPct: 5 }).skipped).toBe(true);
     expect(computeScheduledMarkdown({ askPrice: 80, floorPrice: 40, dropPct: 0 }).skipped).toBe(true);
   });
+
+  it("drops freely down to $1 when floorPrice is 0 (no-floor mode)", () => {
+    const d1 = computeScheduledMarkdown({ askPrice: 135, floorPrice: 0, dropPct: 10 });
+    expect(d1).toEqual({
+      nextPrice: 121.5,
+      dropAmount: 13.5,
+      clampedToFloor: false,
+      skipped: false,
+    });
+    const d2 = computeScheduledMarkdown({ askPrice: 121.5, floorPrice: 0, dropPct: 10 });
+    expect(d2.nextPrice).toBe(109.35);
+    expect(d2.clampedToFloor).toBe(false);
+
+    const nearBottom = computeScheduledMarkdown({ askPrice: 1.05, floorPrice: 0, dropPct: 10 });
+    expect(nearBottom.nextPrice).toBe(1);
+    expect(nearBottom.clampedToFloor).toBe(false);
+
+    const atMin = computeScheduledMarkdown({ askPrice: 1, floorPrice: 0, dropPct: 10 });
+    expect(atMin.skipped).toBe(true);
+  });
 });
 
 describe("evaluateOfferForAutopilot", () => {

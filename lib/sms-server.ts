@@ -2274,10 +2274,24 @@ export async function notifySmsCompsReady(
     const item = await getItemById(userId, itemId);
     if (!item) return;
 
+    const { data: idRow } = await admin
+      .from("seller_identities")
+      .select("default_floor_pct")
+      .eq("user_id", userId)
+      .maybeSingle();
+    const rawDefaultFloorPct = (idRow as { default_floor_pct?: number | null } | null)?.default_floor_pct;
+    const defaultFloorPct =
+      typeof rawDefaultFloorPct === "number" && Number.isFinite(rawDefaultFloorPct)
+        ? rawDefaultFloorPct
+        : 80;
+    const existingFloor = num(session.floor_price) ?? num(item.floor_price);
+
     const band = priceFromComps(stats);
     const pricing = suggestSmsPricing({
+      existingFloor: existingFloor === 0 ? 0 : undefined,
       comps: stats,
       channels: (session.channels as Channel[]) ?? DEFAULT_SMS_CHANNELS,
+      defaultFloorPct,
     });
 
     await admin
@@ -2295,9 +2309,10 @@ export async function notifySmsCompsReady(
       })
       .eq("id", session.id);
 
+    const floorPart = pricing.floor > 0 ? ` / $${pricing.floor} floor` : " (no floor)";
     const body =
       `eBay sold comps for ${item.title}: ${stats.n} sales, $${band.low.toFixed(0)}–$${band.high.toFixed(0)} (median $${band.suggested.toFixed(0)}). ` +
-      `Updated to $${pricing.ask} ask / $${pricing.floor} floor — want me to put it up, or change the numbers?`;
+      `Updated to $${pricing.ask} ask${floorPart} — want me to put it up, or change the numbers?`;
 
     await sendAndLogSms(userId, session.phone as string, body, session.id as string);
   } catch {
@@ -2892,8 +2907,8 @@ async function runAgentTurn(
     const setupZip = (addrRow?.postcode ?? idRow?.ship_from_zip ?? "").trim() || null;
     const setupFloorPct =
       typeof idRow?.default_floor_pct === "number" &&
-      idRow.default_floor_pct >= 40 &&
-      idRow.default_floor_pct <= 99
+      (idRow.default_floor_pct === 0 ||
+        (idRow.default_floor_pct >= 40 && idRow.default_floor_pct <= 99))
         ? idRow.default_floor_pct
         : 80;
     const setupMissing: string[] = [];
@@ -3336,16 +3351,21 @@ async function runAgentTurn(
         const results: Array<{ title: string; oldAsk: number; newAsk: number; floor: number; hitFloor: boolean }> = [];
         for (const item of targets) {
           const currentAsk = num(item.list_price) ?? 40;
-          const floor = Math.min(currentAsk, num(item.floor_price) ?? Math.round(currentAsk * 0.8));
+          const rawFloor = num(item.floor_price);
+          const floor =
+            rawFloor === 0
+              ? 0
+              : Math.min(currentAsk, rawFloor ?? (setupFloorPct === 0 ? 0 : Math.round(currentAsk * 0.8)));
 
           let nextAsk: number;
           let hitFloor = false;
           if (opts.mode === "set_to_floor") {
-            nextAsk = floor;
-            hitFloor = true;
+            nextAsk = floor > 0 ? floor : 1;
+            hitFloor = floor > 0;
           } else if (opts.mode === "set_exact" && opts.amount != null) {
-            nextAsk = Math.max(floor, Math.round(opts.amount));
-            hitFloor = opts.amount <= floor;
+            const minPrice = floor > 0 ? floor : 1;
+            nextAsk = Math.max(minPrice, Math.round(opts.amount));
+            hitFloor = floor > 0 && opts.amount <= floor;
           } else {
             const drop = computePriceDrop({
               currentAsk,
@@ -3729,13 +3749,18 @@ async function runAgentTurn(
         for (const row of filtered.slice(0, 12)) {
           if (!["poshmark", "depop", "mercari", "ebay", "grailed"].includes(row.channel)) continue;
           const ask = Number(row.price ?? 0);
-          const floor = row.items?.floor_price ? Number(row.items.floor_price) : null;
-          if (!(ask > 0) || floor === null || !(floor > 0) || ask <= floor) {
+          const floor = row.items?.floor_price != null ? Number(row.items.floor_price) : null;
+          if (!(ask > 0) || floor === null || floor < 0) {
+            skippedFloor++;
+            continue;
+          }
+          const minOffer = floor === 0 ? 1 : Math.ceil(floor);
+          if (ask <= minOffer) {
             skippedFloor++;
             continue;
           }
           const rawOffer = Math.floor(ask * (1 - discountPct / 100));
-          const offerPrice = Math.max(Math.ceil(floor), rawOffer);
+          const offerPrice = Math.max(minOffer, rawOffer);
           if (offerPrice >= ask) {
             skippedFloor++;
             continue;
@@ -3881,7 +3906,9 @@ async function runAgentTurn(
         const zip = (input.zip ?? "").trim().slice(0, 20) || setupZip;
         const floorPct =
           typeof input.defaultFloorPct === "number"
-            ? Math.min(99, Math.max(40, Math.round(input.defaultFloorPct)))
+            ? input.defaultFloorPct === 0
+              ? 0
+              : Math.min(99, Math.max(40, Math.round(input.defaultFloorPct)))
             : setupFloorPct;
         const shippingNote =
           input.shippingNote !== undefined

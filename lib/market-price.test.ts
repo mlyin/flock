@@ -52,6 +52,7 @@ describe("computeDefaultFloor", () => {
     expect(computeDefaultFloor(65)).toBe(52);
     expect(computeDefaultFloor(50, 70)).toBe(35);
     expect(computeDefaultFloor(6, 80)).toBe(5);
+    expect(computeDefaultFloor(135, 0)).toBe(0);
   });
 });
 

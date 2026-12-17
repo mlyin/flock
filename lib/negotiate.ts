@@ -77,7 +77,7 @@ export function judgeOffer(offer: ScoredOffer, policy: Policy = DEFAULT_POLICY):
     }.`
   );
 
-  if (offer.floor === null) {
+  if (offer.floor === null || offer.floor <= 0) {
     return {
       move: "ask",
       counterAt: null,

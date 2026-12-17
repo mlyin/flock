@@ -370,13 +370,17 @@ export function computeOfferToLikersPrice(input: OfferToLikersInput): OfferToLik
 
   const ask = cents(askPrice);
   const floor = cents(floorPrice);
+  const noFloor = floor === 0;
+  const effectiveFloor = noFloor ? 1 : floor;
 
-  if (ask <= floor) {
+  if (ask <= effectiveFloor) {
     return {
       offerPrice: null,
       clampedToFloor: false,
       skipped: true,
-      reason: `Ask (${money(ask)}) is already at or below floor (${money(floor)}).`,
+      reason: noFloor
+        ? `Ask (${money(ask)}) is already at the $1.00 marketplace minimum.`
+        : `Ask (${money(ask)}) is already at or below floor (${money(floor)}).`,
     };
   }
 
@@ -391,19 +395,19 @@ export function computeOfferToLikersPrice(input: OfferToLikersInput): OfferToLik
       };
     }
     const maxPlatformPrice = cents(ask * (1 - minPct / 100));
-    if (floor > maxPlatformPrice) {
+    if (effectiveFloor > maxPlatformPrice) {
       return {
         offerPrice: null,
         clampedToFloor: false,
         skipped: true,
-        reason: `${CHANNEL_LABEL[channel]} minimum ${minPct}% off (${money(maxPlatformPrice)}) would breach your ${money(floor)} floor.`,
+        reason: `${CHANNEL_LABEL[channel]} minimum ${minPct}% off (${money(maxPlatformPrice)}) would breach your ${money(effectiveFloor)} floor.`,
       };
     }
   }
 
   const rawDiscounted = cents(ask * (1 - discountPct / 100));
-  const clampedToFloor = rawDiscounted < floor;
-  const offerPrice = clampedToFloor ? floor : rawDiscounted;
+  const clampedToFloor = !noFloor && rawDiscounted < floor;
+  const offerPrice = rawDiscounted < effectiveFloor ? effectiveFloor : rawDiscounted;
 
   if (offerPrice >= ask || offerPrice <= 0) {
     return {
@@ -476,20 +480,24 @@ export function computeScheduledMarkdown(
 
   const ask = cents(askPrice);
   const floor = cents(floorPrice);
+  const noFloor = floor === 0;
+  const effectiveFloor = noFloor ? 1 : floor;
 
-  if (ask <= floor) {
+  if (ask <= effectiveFloor) {
     return {
       nextPrice: null,
       dropAmount: 0,
       clampedToFloor: false,
       skipped: true,
-      reason: `Ask (${money(ask)}) is already at or below floor (${money(floor)}).`,
+      reason: noFloor
+        ? `Ask (${money(ask)}) is already at the $1.00 marketplace minimum.`
+        : `Ask (${money(ask)}) is already at or below floor (${money(floor)}).`,
     };
   }
 
   const rawNext = cents(ask * (1 - dropPct / 100));
-  const clampedToFloor = rawNext < floor;
-  const nextPrice = clampedToFloor ? floor : rawNext;
+  const clampedToFloor = !noFloor && rawNext < floor;
+  const nextPrice = rawNext < effectiveFloor ? effectiveFloor : rawNext;
 
   if (nextPrice >= ask || nextPrice <= 0) {
     return {

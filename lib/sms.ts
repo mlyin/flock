@@ -265,19 +265,21 @@ export function suggestSmsPricing(input: {
       : compBand?.suggested ?? (input.draftSuggested && input.draftSuggested > 0 ? input.draftSuggested : 40);
 
   const ask = roundDollar(baseAsk);
+  const noFloor = input.existingFloor === 0 || input.defaultFloorPct === 0;
   const floorRatio =
     typeof input.defaultFloorPct === "number" &&
     input.defaultFloorPct >= 40 &&
     input.defaultFloorPct <= 99
       ? input.defaultFloorPct / 100
       : 0.8;
-  const rawFloor =
-    input.existingFloor && input.existingFloor > 0
+  const rawFloor = noFloor
+    ? 0
+    : input.existingFloor && input.existingFloor > 0
       ? input.existingFloor
       : compBand
         ? Math.min(ask, Math.max(compBand.low, ask * Math.min(floorRatio, 0.78)))
         : ask * floorRatio;
-  const floor = Math.min(ask, roundDollar(rawFloor));
+  const floor = noFloor ? 0 : Math.min(ask, roundDollar(rawFloor));
 
   let bestChannel: Channel = channels[0] ?? "depop";
   let bestNet = -Infinity;
@@ -358,7 +360,8 @@ export function formatIntakeReply(input: {
         ? "AI est — checking eBay sold comps"
         : "AI est";
 
-  const priceLine = `Ask $${input.pricing.ask} / floor $${input.pricing.floor} (${priceNote}; nets ~$${input.pricing.bestNet.toFixed(0)} on ${CHANNEL_LABEL[input.pricing.bestChannel]}).`;
+  const floorBit = input.pricing.floor > 0 ? ` / floor $${input.pricing.floor}` : " (no floor)";
+  const priceLine = `Ask $${input.pricing.ask}${floorBit} (${priceNote}; nets ~$${input.pricing.bestNet.toFixed(0)} on ${CHANNEL_LABEL[input.pricing.bestChannel]}).`;
 
   const qs = input.questions.filter(Boolean).slice(0, 2);
   const qBlock = qs.length > 0 ? `Quick check:\n${qs.map((q) => `- ${q}`).join("\n")}` : null;
