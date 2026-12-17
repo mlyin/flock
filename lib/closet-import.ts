@@ -601,6 +601,8 @@ const MATCH_STOP_WORDS = new Set([
   "pre",
   "owned",
   "new",
+  "tag",
+  "tags",
   "bnwt",
   "nwt",
   "nwot",
@@ -627,7 +629,8 @@ const MATCH_STOP_WORDS = new Set([
 ]);
 
 function normalizeTitleTokens(text: string): string[] {
-  const parts = slugify(text).split("-").filter(Boolean);
+  const expanded = text.replace(/\b(eu|us|uk|it|fr|jp)(\d{1,3})\b/gi, "$1 $2");
+  const parts = slugify(expanded).split("-").filter(Boolean);
   const out: string[] = [];
   const seen = new Set<string>();
   for (const p of parts) {

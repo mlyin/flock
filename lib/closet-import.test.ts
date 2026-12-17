@@ -446,3 +446,30 @@ describe("normalizeSyncedMessages", () => {
     expect(first[0].external_id).toBe(second[0].external_id);
   });
 });
+
+describe("findCrossPlatformMatch", () => {
+  it("merges Cold Culture EU 42 New with Tags and EU42 NWT across eBay and Vinted", () => {
+    const match = findCrossPlatformMatch(
+      {
+        external_id: "10479630354",
+        title: "Cold Culture Needle Punch Shorts White EU42 NWT",
+        price: 40,
+      },
+      [
+        {
+          id: "item-shorts",
+          title: "Cold Culture Shorts Mens White EU 42 New with Tags",
+          brand: "Cold Culture",
+          listPrice: 40,
+        },
+        {
+          id: "item-coat",
+          title: "Cole Haan Wool Coat Mens M Black Excellent Condition",
+          brand: "Cole Haan",
+          listPrice: 90,
+        },
+      ]
+    );
+    expect(match.itemId).toBe("item-shorts");
+  });
+});

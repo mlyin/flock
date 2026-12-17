@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import sharp from "sharp";
+import { GEMINI_FAST_MODEL, geminiConfigured, generateGeminiJson } from "./ai";
 import {
   buildSellerClosetUrl,
   deriveExternalIdFromUrl,
@@ -10,7 +11,9 @@ import {
   type NormalizedImportedListing,
 } from "./closet-import";
 import type { Channel } from "./fees";
+import { CATEGORIES, COLORS, CONDITIONS, DEPARTMENTS, MATERIALS } from "./inference";
 import { BUCKET } from "./intake";
+import { computeDefaultFloor } from "./market-price";
 import {
   extractProductImageUrlsFromHtml,
   isPrivateIpAddress,
@@ -107,15 +110,173 @@ async function resolveListingImageUrl(
   return urls;
 }
 
+type EnrichedImportMetadata = {
+  title: string;
+  brand: string | null;
+  category: (typeof CATEGORIES)[number];
+  size: string | null;
+  color: string | null;
+  colorPrimary: (typeof COLORS)[number] | null;
+  material: string | null;
+  materialPrimary: (typeof MATERIALS)[number] | null;
+  condition: (typeof CONDITIONS)[number];
+  department: (typeof DEPARTMENTS)[number] | null;
+  notes: string | null;
+  enriched: boolean;
+};
+
 /**
- * Best-effort download and Storage upload of a marketplace listing's cover photo
- * so imported/synced items appear with real thumbnails in the Closet table and
- * are immediately ready to cross-list.
+ * Parse a raw marketplace title (including Depop "Brand: ... Size: ... Colour: ..."
+ * snippets) into clean structured Closet metadata so imported items never land
+ * as blank "unbranded / good / unreviewed" rows.
+ */
+export async function enrichImportedItemMetadata(
+  rawTitle: string,
+  channel: Channel
+): Promise<EnrichedImportMetadata> {
+  const fallbackTitle = rawTitle.trim() || "Untitled listing";
+  const fallback: EnrichedImportMetadata = {
+    title: fallbackTitle,
+    brand: null,
+    category: "Other",
+    size: null,
+    color: null,
+    colorPrimary: null,
+    material: null,
+    materialPrimary: null,
+    condition: "good",
+    department: null,
+    notes: null,
+    enriched: false,
+  };
+
+  if (!geminiConfigured() || !rawTitle.trim()) return fallback;
+
+  const schema = {
+    type: "object",
+    additionalProperties: false,
+    required: [
+      "title",
+      "brand",
+      "category",
+      "size",
+      "color",
+      "color_primary",
+      "material",
+      "material_primary",
+      "condition",
+      "department",
+      "notes",
+    ],
+    properties: {
+      title: {
+        type: "string",
+        description:
+          "Clean concise listing title (strip trailing 'Brand: ... Size: ... Colour: ...' metadata clutter and ellipses).",
+      },
+      brand: {
+        type: "string",
+        description: "Exact brand name explicitly stated in the title (e.g. 'Cole Haan', 'Alo', 'Oakley', 'Trek', 'HUK', 'Cold Culture'), or empty string if genuinely unbranded.",
+      },
+      category: { type: "string", enum: [...CATEGORIES] },
+      size: {
+        type: "string",
+        description: "Size or dimensions explicitly in the title (e.g. 'M', 'L', 'XL', 'EU 42', '9x12'), or empty string.",
+      },
+      color: { type: "string", description: "Color from title (e.g. 'Black', 'Ivory/Cream', 'Navy and Black'), or empty string." },
+      color_primary: { type: "string", enum: ["", ...COLORS] },
+      material: { type: "string", description: "Material from title (e.g. 'Wool', 'Cotton'), or empty string." },
+      material_primary: { type: "string", enum: ["", ...MATERIALS] },
+      condition: { type: "string", enum: [...CONDITIONS] },
+      department: { type: "string", enum: ["", ...DEPARTMENTS] },
+      notes: {
+        type: "string",
+        description: "One short plain sentence summarizing only explicit facts from the title, or empty string.",
+      },
+    },
+  } as const;
+
+  try {
+    const out = await generateGeminiJson<{
+      title: string;
+      brand: string;
+      category: string;
+      size: string;
+      color: string;
+      color_primary: string;
+      material: string;
+      material_primary: string;
+      condition: string;
+      department: string;
+      notes: string;
+    }>({
+      model: GEMINI_FAST_MODEL,
+      system:
+        "Extract structured resale catalog metadata strictly from the provided marketplace listing title. Never invent details not stated or clearly implied by the title. Map 'New with Tags' / 'NWT' / 'BNWT' to condition='nwt', 'Excellent' / 'Like New' to 'excellent', otherwise 'good'. For non-clothing items (bikes, rugs, electronics, office/desk goods), choose the best non-clothing category and set department=''.",
+      parts: [{ text: `Channel: ${channel}\nRaw listing title: "${rawTitle.slice(0, 320)}"` }],
+      schema: schema as unknown as Record<string, unknown>,
+      maxOutputTokens: 350,
+      temperature: 0.1,
+    });
+    const d = out.data;
+    const category = CATEGORIES.includes(d.category as (typeof CATEGORIES)[number])
+      ? (d.category as (typeof CATEGORIES)[number])
+      : "Other";
+    const condition = CONDITIONS.includes(d.condition as (typeof CONDITIONS)[number])
+      ? (d.condition as (typeof CONDITIONS)[number])
+      : "good";
+    const colorPrimary = COLORS.includes(d.color_primary as (typeof COLORS)[number])
+      ? (d.color_primary as (typeof COLORS)[number])
+      : null;
+    const materialPrimary = MATERIALS.includes(d.material_primary as (typeof MATERIALS)[number])
+      ? (d.material_primary as (typeof MATERIALS)[number])
+      : null;
+    const department = DEPARTMENTS.includes(d.department as (typeof DEPARTMENTS)[number])
+      ? (d.department as (typeof DEPARTMENTS)[number])
+      : null;
+
+    return {
+      title: d.title?.trim() || fallbackTitle,
+      brand: d.brand?.trim() || null,
+      category,
+      size: d.size?.trim() || null,
+      color: d.color?.trim() || null,
+      colorPrimary,
+      material: d.material?.trim() || null,
+      materialPrimary,
+      condition,
+      department,
+      notes: d.notes?.trim() || null,
+      enriched: true,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function decodeImageDataUrl(raw: string): Buffer | null {
+  const m = raw.match(/^data:image\/(?:jpeg|jpg|png|webp|avif);base64,([A-Za-z0-9+/=]+)$/i);
+  if (!m) return null;
+  try {
+    const buf = Buffer.from(m[1], "base64");
+    return buf.byteLength > 500 && buf.byteLength <= MAX_IMAGE_BYTES ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Best-effort download and Storage upload of a marketplace listing's photos
+ * (preferring residential-browser captured data URLs, then direct CDN image
+ * URLs, then listing-page og:image extraction) so imported/synced items appear
+ * with real thumbnails in the Closet table and are immediately ready to cross-list.
  */
 export async function pullListingCoverPhoto(input: {
   userId: string;
   itemId: string;
   photoUrl?: string | null;
+  photoUrls?: string[];
+  photoDataUrls?: string[];
   listingUrl?: string | null;
 }): Promise<boolean> {
   try {
@@ -129,20 +290,40 @@ export async function pullListingCoverPhoto(input: {
 
     if (existingPhotos && existingPhotos.length > 0) return false;
 
-    const candidates = await resolveListingImageUrl(input.photoUrl, input.listingUrl);
-    for (const imgUrl of candidates) {
-      const fetched = await safeFetchBytes(imgUrl, {
-        accept: "image/avif,image/webp,image/jpeg,image/png,image/*;q=0.8,*/*;q=0.5",
-        maxBytes: MAX_IMAGE_BYTES,
-        timeoutMs: 6_000,
-      });
-      if (!fetched.ok) continue;
+    const rawBuffers: Buffer[] = [];
+    for (const dataUrl of (input.photoDataUrls ?? []).slice(0, 4)) {
+      const buf = decodeImageDataUrl(dataUrl);
+      if (buf) rawBuffers.push(buf);
+    }
 
+    if (rawBuffers.length === 0) {
+      const candidates: string[] = [];
+      for (const u of [input.photoUrl, ...(input.photoUrls ?? [])]) {
+        if (u && isSafePublicUrl(u) && !candidates.includes(u)) candidates.push(u);
+      }
+      if (candidates.length === 0) {
+        const discovered = await resolveListingImageUrl(input.photoUrl, input.listingUrl);
+        for (const u of discovered) {
+          if (!candidates.includes(u)) candidates.push(u);
+        }
+      }
+      for (const imgUrl of candidates.slice(0, 4)) {
+        const fetched = await safeFetchBytes(imgUrl, {
+          accept: "image/avif,image/webp,image/jpeg,image/png,image/*;q=0.8,*/*;q=0.5",
+          maxBytes: MAX_IMAGE_BYTES,
+          timeoutMs: 6_000,
+        });
+        if (fetched.ok) rawBuffers.push(fetched.buf);
+      }
+    }
+
+    let uploadedCount = 0;
+    for (const buf of rawBuffers.slice(0, 4)) {
       let jpeg: Buffer;
       try {
-        const meta = await sharp(fetched.buf).metadata();
+        const meta = await sharp(buf).metadata();
         if (!meta.width || !meta.height || meta.width < 120 || meta.height < 120) continue;
-        jpeg = await sharp(fetched.buf)
+        jpeg = await sharp(buf)
           .rotate()
           .resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true })
           .jpeg({ quality: 86, mozjpeg: true })
@@ -162,14 +343,17 @@ export async function pullListingCoverPhoto(input: {
         user_id: input.userId,
         item_id: input.itemId,
         storage_path: storagePath,
-        role: "hero",
-        sort_order: 0,
+        role: uploadedCount === 0 ? "hero" : "detail",
+        sort_order: uploadedCount,
         bytes: jpeg.byteLength,
       });
-      if (!dbErr) return true;
-      await admin.storage.from(BUCKET).remove([storagePath]).catch(() => {});
+      if (!dbErr) {
+        uploadedCount += 1;
+      } else {
+        await admin.storage.from(BUCKET).remove([storagePath]).catch(() => {});
+      }
     }
-    return false;
+    return uploadedCount > 0;
   } catch {
     return false;
   }
@@ -243,17 +427,30 @@ export async function reconcileAndAdoptImportedListings(input: {
     return { imported: 0, matched: 0, adopted: 0, photosPulled: 0 };
   }
 
-  const [{ data: itemRows }, { data: listingRows }, { data: photoRows }] = await Promise.all([
-    admin
-      .from("items")
-      .select("id, title, brand, list_price, status")
-      .eq("user_id", userId),
-    admin
-      .from("listings")
-      .select("id, item_id, channel, external_id, url, title, status, price")
-      .eq("user_id", userId),
-    admin.from("photos").select("item_id").eq("user_id", userId),
-  ]);
+  const [{ data: itemRows }, { data: listingRows }, { data: photoRows }, { data: identityRow }] =
+    await Promise.all([
+      admin
+        .from("items")
+        .select("id, title, brand, list_price, status")
+        .eq("user_id", userId),
+      admin
+        .from("listings")
+        .select("id, item_id, channel, external_id, url, title, status, price")
+        .eq("user_id", userId),
+      admin.from("photos").select("item_id").eq("user_id", userId),
+      admin
+        .from("seller_identities")
+        .select("default_floor_pct")
+        .eq("user_id", userId)
+        .maybeSingle(),
+    ]);
+
+  const rawFloorPct = (identityRow as { default_floor_pct?: number | null } | null)?.default_floor_pct;
+  const defaultFloorPct =
+    typeof rawFloorPct === "number" &&
+    (rawFloorPct === 0 || (rawFloorPct >= 40 && rawFloorPct <= 99))
+      ? rawFloorPct
+      : 0;
 
   const itemsWithPhotos = new Set<string>(
     ((photoRows ?? []) as Array<{ item_id: string }>).map((p) => p.item_id)
@@ -322,8 +519,25 @@ export async function reconcileAndAdoptImportedListings(input: {
   // Pull cover photos for up to 15 newly matched/adopted items per sync run to
   // keep serverless callback latency crisp.
   const MAX_PHOTOS_PER_SYNC = 15;
-  const photoJobs: Array<{ itemId: string; photoUrl: string | null; listingUrl: string | null }> =
-    [];
+  const photoJobs: Array<{
+    itemId: string;
+    photoUrl: string | null;
+    photoUrls: string[];
+    photoDataUrls: string[];
+    listingUrl: string | null;
+  }> = [];
+
+  const extractRawPhotos = (raw: Record<string, unknown> | null) => {
+    const photoUrls = Array.isArray(raw?.photo_urls)
+      ? raw.photo_urls.filter((u): u is string => typeof u === "string" && /^https?:\/\//i.test(u))
+      : [];
+    const photoDataUrls = Array.isArray(raw?.photo_data_urls)
+      ? raw.photo_data_urls.filter((u): u is string => typeof u === "string" && u.startsWith("data:image/"))
+      : typeof raw?.photo_data_url === "string" && raw.photo_data_url.startsWith("data:image/")
+        ? [raw.photo_data_url]
+        : [];
+    return { photoUrls, photoDataUrls };
+  };
 
   for (const row of rows) {
     let matchedItemId: string | null =
@@ -431,20 +645,39 @@ export async function reconcileAndAdoptImportedListings(input: {
         const cand = candidates.find((c) => c.id === matchedItemId);
         if (cand) cand.listingTitles = [...(cand.listingTitles ?? []), row.title];
       }
-      if (!itemsWithPhotos.has(matchedItemId) && (row.photo_url || row.url)) {
-        photoJobs.push({ itemId: matchedItemId, photoUrl: row.photo_url, listingUrl: row.url });
+      const rawPhotos = extractRawPhotos(row.raw);
+      if (
+        !itemsWithPhotos.has(matchedItemId) &&
+        (row.photo_url || row.url || rawPhotos.photoUrls.length > 0 || rawPhotos.photoDataUrls.length > 0)
+      ) {
+        photoJobs.push({
+          itemId: matchedItemId,
+          photoUrl: row.photo_url,
+          photoUrls: rawPhotos.photoUrls,
+          photoDataUrls: rawPhotos.photoDataUrls,
+          listingUrl: row.url,
+        });
         itemsWithPhotos.add(matchedItemId);
       }
       continue;
     }
 
-    // Unmatched listing: auto-adopt into the main Closet table so it's immediately
-    // visible and ready to cross-list across other platforms.
+    // Unmatched listing: auto-adopt into the main Closet table with enriched
+    // structured metadata (brand, size, color, material, category, condition)
+    // so it's immediately clean and ready to cross-list across other platforms.
     if (!autoAdopt || row.status === "ended") continue;
 
     const { data: skuRow } = await admin.rpc("next_sku", { p_user: userId });
-    const title = row.title?.trim() || row.external_id || "Untitled listing";
+    const rawTitle = row.title?.trim() || row.external_id || "Untitled listing";
+    const meta = await enrichImportedItemMetadata(rawTitle, channel);
+    const title = meta.title || rawTitle;
     const isSold = row.status === "sold";
+    const floorPrice =
+      row.price && row.price > 0
+        ? computeDefaultFloor(row.price, defaultFloorPct)
+        : defaultFloorPct === 0
+          ? 0
+          : null;
 
     const { data: newItem, error: itemErr } = await admin
       .from("items")
@@ -452,9 +685,20 @@ export async function reconcileAndAdoptImportedListings(input: {
         user_id: userId,
         sku: (skuRow as string | null) ?? "CL-0001",
         title,
+        brand: meta.brand,
+        category: meta.category,
+        size: meta.size,
+        color: meta.color,
+        color_primary: meta.colorPrimary,
+        material: meta.material,
+        material_primary: meta.materialPrimary,
+        condition: meta.condition,
+        department: meta.department,
+        notes: meta.notes,
         status: isSold ? "sold" : "listed",
-        review_state: "unreviewed",
+        review_state: meta.enriched ? "confirmed" : "unreviewed",
         list_price: row.price ?? null,
+        floor_price: floorPrice,
         source: `imported from ${channel}`,
       })
       .select("id")
@@ -508,13 +752,25 @@ export async function reconcileAndAdoptImportedListings(input: {
     candidates.push({
       id: newItemId,
       title,
-      brand: null,
+      brand: meta.brand,
       listPrice: row.price,
       listingTitles: row.title ? [row.title] : [],
     });
 
-    if (row.photo_url || row.url) {
-      photoJobs.push({ itemId: newItemId, photoUrl: row.photo_url, listingUrl: row.url });
+    const rawPhotos = extractRawPhotos(row.raw);
+    if (
+      row.photo_url ||
+      row.url ||
+      rawPhotos.photoUrls.length > 0 ||
+      rawPhotos.photoDataUrls.length > 0
+    ) {
+      photoJobs.push({
+        itemId: newItemId,
+        photoUrl: row.photo_url,
+        photoUrls: rawPhotos.photoUrls,
+        photoDataUrls: rawPhotos.photoDataUrls,
+        listingUrl: row.url,
+      });
       itemsWithPhotos.add(newItemId);
     }
   }
@@ -530,6 +786,8 @@ export async function reconcileAndAdoptImportedListings(input: {
           userId,
           itemId: job.itemId,
           photoUrl: job.photoUrl,
+          photoUrls: job.photoUrls,
+          photoDataUrls: job.photoDataUrls,
           listingUrl: job.listingUrl,
         })
       )

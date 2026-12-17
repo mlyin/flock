@@ -1663,6 +1663,65 @@ async function handleNodeTask(context, task) {
       if (signal.kind === "done") {
         const parsed = parseJsonPayload(signal.summary || rawText, { listings: [] });
         const listings = Array.isArray(parsed.listings) ? parsed.listings : [];
+
+        // Best-effort real-Chrome cover-photo capture for listings with a URL
+        // (uses real Chrome TLS + cookies + US residential IP via passive network
+        // response listening — zero DOM scripts, and never blocked by datacenter 403s).
+        for (const item of listings.slice(0, 10)) {
+          if (!item || typeof item !== "object" || item.photo_data_url) continue;
+          if (typeof item.url !== "string" || !/^https?:\/\//i.test(item.url)) continue;
+          try {
+            let bestBuf = null;
+            let bestCt = "image/jpeg";
+            let bestUrl = null;
+            let ogUrl = null;
+            const onRes = async (res) => {
+              try {
+                if (res.status() !== 200) return;
+                const u = res.url();
+                const ct = (res.headers()["content-type"] || "").split(";")[0].trim().toLowerCase();
+                if (!ogUrl && ct.includes("html") && u.includes(new URL(item.url).hostname)) {
+                  const html = (await res.text().catch(() => "")).slice(0, 350_000);
+                  const og =
+                    html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
+                    html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
+                  if (og?.[1] && /^https?:\/\//i.test(og[1])) {
+                    ogUrl = og[1].replace(/&amp;/g, "&");
+                  }
+                }
+                if (
+                  ct.startsWith("image/") &&
+                  /(?:ebayimg\.com\/images\/g\/|vinted\.net\/t\/|depop\.com|fbcdn\.net|cloudfront\.net|mercdn\.net|grailed\.com)/i.test(
+                    u
+                  )
+                ) {
+                  const buf = await res.body().catch(() => null);
+                  if (buf && buf.byteLength >= 12_000 && buf.byteLength <= 350_000) {
+                    if (!bestBuf || buf.byteLength > bestBuf.byteLength) {
+                      bestBuf = buf;
+                      bestCt = ct;
+                      bestUrl = u;
+                    }
+                  }
+                }
+              } catch {
+                // ignore response read errors
+              }
+            };
+            page.on("response", onRes);
+            await page.goto(item.url, { waitUntil: "domcontentloaded", timeout: 15_000 }).catch(() => {});
+            await page.waitForTimeout(2_000);
+            page.off("response", onRes);
+            if (ogUrl && !item.photo_url) item.photo_url = ogUrl;
+            if (bestBuf) {
+              if (!item.photo_url && bestUrl) item.photo_url = bestUrl;
+              item.photo_data_url = `data:${bestCt};base64,${bestBuf.toString("base64")}`;
+            }
+          } catch {
+            // Best-effort only; never fail the closet import.
+          }
+        }
+
         await page.close().catch(() => {});
         await api(`/api/ext/tasks/${task.id}`, {
           method: "POST",
