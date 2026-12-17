@@ -2,7 +2,11 @@ import { supabaseAdmin } from "@/lib/supabase/server";
 import { CORS, json, unauthorized, verifyTokenDetailed } from "@/lib/exttoken";
 import { summarise } from "@/lib/comps";
 import { CHANNEL_LABEL, CHANNELS, type Channel } from "@/lib/fees";
-import { normalizeImportedListings, normalizeSyncedMessages } from "@/lib/closet-import";
+import {
+  deriveExternalIdFromUrl,
+  normalizeImportedListings,
+  normalizeSyncedMessages,
+} from "@/lib/closet-import";
 import { matchListingToItem } from "@/lib/reconcile";
 import { notifySmsCompsReady, processIncomingMessagesForSms } from "@/lib/sms-server";
 import { sendSms } from "@/lib/twilio";
@@ -104,7 +108,38 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     }
 
     if (task.kind === "reply" && task.message_id) {
-      const payload = (task.payload ?? {}) as { replyText?: string; threadId?: string; buyerHandle?: string };
+      const payload = (task.payload ?? {}) as {
+        replyText?: string;
+        threadId?: string;
+        buyerHandle?: string;
+        itemTitle?: string;
+        move?: string;
+        counterAt?: number | null;
+        auto?: boolean;
+      };
+      const ch = (task.channel as Channel) ?? "depop";
+      const { data: item } = task.item_id
+        ? await admin
+            .from("items")
+            .select("title, sms_seller_phone")
+            .eq("id", task.item_id)
+            .eq("user_id", who.userId)
+            .maybeSingle()
+        : { data: null };
+      const { data: fallbackContact } = !item?.sms_seller_phone
+        ? await admin
+            .from("sms_contacts")
+            .select("phone")
+            .eq("user_id", who.userId)
+            .order("last_inbound_at", { ascending: false })
+            .limit(1)
+            .maybeSingle()
+        : { data: null };
+      const notifyPhone =
+        (item?.sms_seller_phone as string | null) ?? (fallbackContact?.phone as string | null) ?? null;
+      const itemLabel = (item?.title as string | null) ?? payload.itemTitle ?? `your ${CHANNEL_LABEL[ch]} listing`;
+      const whoBuyer = payload.buyerHandle || "buyer";
+
       if (nextStatus === "done") {
         await admin
           .from("messages")
@@ -128,19 +163,40 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             read_at: now,
           });
         }
-      } else if (nextStatus === "needs_seller" && task.item_id) {
-        const { data: item } = await admin
-          .from("items")
-          .select("title, sms_seller_phone")
-          .eq("id", task.item_id)
-          .eq("user_id", who.userId)
-          .maybeSingle();
-        if (item?.sms_seller_phone) {
-          const ch = (task.channel as Channel) ?? "depop";
-          await sendSms(
-            item.sms_seller_phone as string,
-            `Couldn't auto-send reply on ${CHANNEL_LABEL[ch]} for ${item.title}${errorText ? ` (${errorText})` : ""}. Suggested reply: "${(payload.replyText ?? "").slice(0, 180)}"`
-          );
+
+        if (notifyPhone && payload.replyText) {
+          const prefix = payload.auto
+            ? payload.move === "counter" && payload.counterAt
+              ? `Auto-countered ${whoBuyer} at $${payload.counterAt}`
+              : `Auto-replied to ${whoBuyer}`
+            : `Sent reply to ${whoBuyer}`;
+          const text = `${prefix} on ${CHANNEL_LABEL[ch]} (${itemLabel}): "${payload.replyText.slice(0, 200)}"`;
+          const sent = await sendSms(notifyPhone, text);
+          if (sent.ok) {
+            await admin.from("sms_messages").insert({
+              user_id: who.userId,
+              phone: notifyPhone,
+              direction: "outbound",
+              twilio_sid: sent.sid ?? null,
+              body: text,
+              media_urls: [],
+            });
+          }
+        }
+      } else if (nextStatus === "needs_seller" || nextStatus === "failed") {
+        if (notifyPhone) {
+          const text = `Couldn't auto-send reply to ${whoBuyer} on ${CHANNEL_LABEL[ch]} for ${itemLabel}${errorText ? ` (${errorText})` : ""}. Drafted reply: "${(payload.replyText ?? "").slice(0, 180)}"`;
+          const sent = await sendSms(notifyPhone, text);
+          if (sent.ok) {
+            await admin.from("sms_messages").insert({
+              user_id: who.userId,
+              phone: notifyPhone,
+              direction: "outbound",
+              twilio_sid: sent.sid ?? null,
+              body: text,
+              media_urls: [],
+            });
+          }
         }
       }
     }
@@ -587,7 +643,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
               .neq("status", "sold"),
             admin
               .from("listings")
-              .select("id, item_id")
+              .select("id, item_id, title, url, external_id")
               .eq("user_id", who.userId)
               .eq("channel", ch),
           ]);
@@ -601,10 +657,28 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           }
         }
 
+        const byExternalId = new Map<string, { id: string; item_id: string }>();
         const listingByItemId = new Map<string, string>();
+        const listingMatchCandidates: Array<{ id: string; title: string; brand: string | null }> = [];
         for (const row of channelListings ?? []) {
           if (row.item_id && row.id) {
+            const ref = { id: row.id as string, item_id: row.item_id as string };
             listingByItemId.set(row.item_id as string, row.id as string);
+            if (row.url) {
+              byUrl.set(row.url as string, ref);
+              const derived = deriveExternalIdFromUrl(row.url as string, ch);
+              if (derived) byExternalId.set(derived, ref);
+            }
+            if (row.external_id) {
+              byExternalId.set(String(row.external_id), ref);
+            }
+            if (typeof row.title === "string" && row.title.trim()) {
+              listingMatchCandidates.push({
+                id: row.item_id as string,
+                title: row.title,
+                brand: null,
+              });
+            }
           }
         }
         const matchableItems = (userItems ?? []) as Array<{
@@ -612,16 +686,23 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
           title: string;
           brand: string | null;
         }>;
+        const allTitleCandidates = [...matchableItems, ...listingMatchCandidates];
 
         const msgRows = normalized.map((m) => {
           let match = m.product_url ? byUrl.get(m.product_url) : undefined;
-          if (!match && matchableItems.length > 0) {
+          if (!match && m.product_url) {
+            const derived = deriveExternalIdFromUrl(m.product_url, ch);
+            if (derived) match = byExternalId.get(derived);
+          }
+          if (!match && allTitleCandidates.length > 0) {
             const rawTitle =
+              m.item_title ??
               (typeof (m.raw as { item_title?: unknown } | null)?.item_title === "string"
                 ? ((m.raw as { item_title: string }).item_title)
-                : null) ?? null;
+                : null) ??
+              null;
             if (rawTitle) {
-              const titleMatch = matchListingToItem(rawTitle, matchableItems);
+              const titleMatch = matchListingToItem(rawTitle, allTitleCandidates);
               if (titleMatch.itemId) {
                 match = {
                   item_id: titleMatch.itemId,

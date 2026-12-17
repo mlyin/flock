@@ -2309,18 +2309,22 @@ async function queueReplyTask(input: {
   userId: string;
   channel: Channel;
   itemId: string | null;
+  itemTitle?: string | null;
   messageId: string;
   threadId: string | null;
   buyerHandle: string;
   replyText: string;
   move: string;
   counterAt: number | null;
+  auto?: boolean;
 }) {
   const admin = supabaseAdmin();
   const threadUrl =
     input.channel === "depop" && input.threadId
       ? `https://www.depop.com/messages/${input.threadId}/`
-      : null;
+      : input.channel === "facebook" && input.threadId && /^\d+$/.test(input.threadId)
+        ? `https://www.facebook.com/messages/t/${input.threadId}`
+        : null;
 
   await admin.from("node_tasks").insert({
     user_id: input.userId,
@@ -2332,9 +2336,11 @@ async function queueReplyTask(input: {
       threadId: input.threadId,
       threadUrl,
       buyerHandle: input.buyerHandle,
+      itemTitle: input.itemTitle ?? null,
       replyText: input.replyText,
       move: input.move,
       counterAt: input.counterAt,
+      auto: input.auto === true,
     },
     status: "queued",
   });
@@ -2342,7 +2348,7 @@ async function queueReplyTask(input: {
 
 /**
  * Decide whether a non-offer buyer question can be answered strictly from
- * verified garment facts. Never invents condition, fit, or history claims.
+ * verified item facts. Never invents condition, accessories, or history claims.
  */
 async function tryAnswerBuyerQuestion(
   item: ItemRow,
@@ -2360,34 +2366,39 @@ async function tryAnswerBuyerQuestion(
       canAnswer: {
         type: "boolean",
         description:
-          "True ONLY if every part of the buyer's question is directly answered by the provided item record. False for measurements not listed, try-on requests, smoke/pet history not listed, or anything uncertain.",
+          "True if the buyer's question (e.g. availability, box/accessories included, working status, condition, flaws, color, size, listed price, or shipping) is directly answered by the provided item record. False ONLY for unrecorded facts (measurements not listed, serial/receipt/purchase date not listed, smoke/pet history not listed) or price negotiation below ask.",
       },
       reply: {
         type: "string",
-        description: "One or two short plain sentences answering the buyer if canAnswer is true, else empty string.",
+        description: "One or two short, friendly, plain sentences answering the buyer if canAnswer is true, else empty string.",
       },
     },
   } as const;
 
   const facts = [
+    `Status: ${item.status === "sold" ? "sold" : "available (active listing)"}`,
     `Title: ${item.title}`,
     `Brand: ${item.brand ?? "not recorded"}`,
-    `Size: ${item.size ?? "not recorded"}`,
-    `All tag sizes: ${JSON.stringify(item.sizes ?? {})}`,
-    `Fit: ${item.fit ?? "not recorded"}`,
-    `Color: ${item.color ?? "not recorded"}`,
-    `Material: ${item.material ?? "not recorded"}`,
+    `Category: ${item.category ?? "not recorded"}`,
+    `Listed price: ${item.list_price ? `$${item.list_price}` : "not recorded"}`,
+    item.size ? `Size: ${item.size}` : null,
+    item.color ? `Color: ${item.color}` : null,
+    item.material ? `Material: ${item.material}` : null,
     `Condition: ${item.condition}`,
-    `Flaws: ${(item.flaws ?? []).length ? (item.flaws ?? []).join("; ") : "none recorded"}`,
-    `Measurements: ${JSON.stringify(item.measurements ?? {})}`,
-    `Notes: ${item.notes ?? "none"}`,
-  ].join("\n");
+    `Flaws: ${(item.flaws ?? []).length ? (item.flaws ?? []).join("; ") : "none noted"}`,
+    item.measurements && Object.keys(item.measurements).length > 0
+      ? `Measurements: ${JSON.stringify(item.measurements)}`
+      : null,
+    `Notes & what's included: ${item.notes ?? "none"}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
 
   try {
     const out = await generateGeminiJson<{ canAnswer: boolean; reply: string }>({
       model: GEMINI_FAST_MODEL,
       system:
-        "You answer buyer questions on a clothing resale marketplace using ONLY facts explicitly present in the item record. Never invent measurements, provenance, smoke/pet status, or condition claims. If anything asked is not in the record, set canAnswer to false.",
+        "You automatically answer buyer questions on eBay, Facebook Marketplace, and resale apps using ONLY facts explicitly present in the item record. Be concise, polite, and human (1-2 sentences). You CAN answer availability ('Yes, still available!'), what is/isn't included (like original box, manual, cables, gel, accessories when stated in Notes), condition, working status, flaws, and listed price. Never invent unrecorded facts (like purchase date, receipt, serial number, or unrecorded measurements) and never negotiate price below ask — set canAnswer to false for those.",
       parts: [{ text: `${facts}\n\nBuyer message: "${buyerText.slice(0, 400)}"` }],
       schema: schema as unknown as Record<string, unknown>,
       maxOutputTokens: 300,
@@ -2455,6 +2466,19 @@ export async function processIncomingMessagesForSms(
     const channel = raw.channel as Channel;
     const buyerHandle = (raw.buyer_handle as string | null) ?? (raw.sender as string | null) ?? "A buyer";
 
+    // Skip if already answered or if a reply task for this message is already in flight/done.
+    if (raw.responded_at) continue;
+    const { data: existingReplyTask } = await admin
+      .from("node_tasks")
+      .select("id")
+      .eq("user_id", userId)
+      .eq("kind", "reply")
+      .eq("message_id", raw.id)
+      .in("status", ["queued", "running", "done"])
+      .limit(1)
+      .maybeSingle();
+    if (existingReplyTask?.id) continue;
+
     // Find latest SMS session (for this item if matched, else latest active session for this phone).
     const sessionQuery = admin
       .from("sms_sessions")
@@ -2517,12 +2541,14 @@ export async function processIncomingMessagesForSms(
           userId,
           channel,
           itemId: item.id,
+          itemTitle: item.title,
           messageId: raw.id as string,
           threadId: (raw.thread_id as string | null) ?? null,
           buyerHandle,
           replyText,
           move: "counter",
           counterAt: verdict.counterAt,
+          auto: true,
         });
 
         await admin
@@ -2530,18 +2556,10 @@ export async function processIncomingMessagesForSms(
           .update({
             offer_status: "countered",
             counter_amount: verdict.counterAt,
-            responded_at: new Date().toISOString(),
           })
           .eq("id", raw.id)
           .eq("user_id", userId);
 
-        const headsUp = formatOfferSms({
-          itemTitle: item.title,
-          channel,
-          buyerHandle,
-          autoAction: `Auto-countered ${buyerHandle}'s $${scored.amount.toFixed(0)} offer at $${verdict.counterAt.toFixed(0)}`,
-        });
-        await sendAndLogSms(userId, phone, headsUp, (session?.id as string) ?? null);
         handled += 1;
         continue;
       }
@@ -2577,24 +2595,15 @@ export async function processIncomingMessagesForSms(
             userId,
             channel,
             itemId: item.id,
+            itemTitle: item.title,
             messageId: raw.id as string,
             threadId: (raw.thread_id as string | null) ?? null,
             buyerHandle,
             replyText: qa.reply,
             move: "answer",
             counterAt: null,
+            auto: true,
           });
-          await sendAndLogSms(
-            userId,
-            phone,
-            formatOfferSms({
-              itemTitle: item.title,
-              channel,
-              buyerHandle,
-              autoAction: `Answered ${buyerHandle}: "${qa.reply}"`,
-            }),
-            (session?.id as string) ?? null
-          );
           handled += 1;
           continue;
         }

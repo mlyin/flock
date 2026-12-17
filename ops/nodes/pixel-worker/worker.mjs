@@ -683,7 +683,9 @@ function isAutoPublishConfirmation(safety, allowAutoPublish) {
   ) {
     return false;
   }
-  return /publish|submit|post|content|list(?:ing)?/i.test(reason);
+  return /publish|submit|post|content|list(?:ing)?|send|reply|message|communication|offer|price|revise|update|edit|save|refresh|bump|relist|share|modif(?:y|ies|ying) user data/i.test(
+    reason
+  );
 }
 
 async function runPixelLoop(
@@ -1016,9 +1018,18 @@ async function handleNodeTask(context, task) {
           poshmark: "https://poshmark.com/news",
         }[task.channel];
 
+      const channelReplyHint =
+        task.channel === "ebay"
+          ? `On eBay Messages (ebay.com/cnt/ViewMessage), click "From members" if needed, open the conversation with "${task.payload.buyerHandle || "buyer"}"${task.payload.itemTitle ? ` (item: "${task.payload.itemTitle}")` : ""}, click the reply text box, type the exact reply text below, and click Send.`
+          : task.channel === "facebook"
+            ? `On Facebook Messenger / Marketplace chats, open the conversation with "${task.payload.buyerHandle || "buyer"}"${task.payload.itemTitle ? ` (item: "${task.payload.itemTitle}")` : ""}, click the message box, type the exact reply text below, and press Enter or click Send.`
+            : `Open the message thread with "${task.payload.buyerHandle || "buyer"}"${task.payload.itemTitle ? ` (item: "${task.payload.itemTitle}")` : ""}, type the exact reply text below, and click Send.`;
+
       const prompt = [
         `Send this EXACT reply to buyer "${task.payload.buyerHandle || "buyer"}" on ${task.channel}:`,
         task.payload.replyText,
+        channelReplyHint,
+        "If the exact reply (or an equivalent answer from the seller) was already sent as the latest message in this thread, do NOT send a duplicate — immediately reply: DONE: already sent.",
         "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then send the reply.",
         "Click Send and confirm the message appears in the thread, then reply: DONE: sent.",
         "If 2FA SMS/email code, CAPTCHA, or missing Vault login blocks you, stop and reply: BLOCKED: <reason>.",
@@ -1029,6 +1040,7 @@ async function handleNodeTask(context, task) {
         prompt,
         channel: task.channel,
         allowVaultSignIn: true,
+        allowAutoPublish: true,
       });
       if (signal.kind === "done") {
         await page.close().catch(() => {});
@@ -1411,6 +1423,7 @@ async function handleNodeTask(context, task) {
         prompt,
         channel: task.channel,
         allowVaultSignIn: true,
+        allowAutoPublish: true,
       });
 
       if (signal.kind === "done") {
@@ -1475,6 +1488,7 @@ async function handleNodeTask(context, task) {
         prompt,
         channel: task.channel,
         allowVaultSignIn: true,
+        allowAutoPublish: true,
         maxSteps: Math.min(60, Math.max(MAX_STEPS, 45)),
       });
 
@@ -1559,6 +1573,7 @@ async function handleNodeTask(context, task) {
         prompt,
         channel: task.channel,
         allowVaultSignIn: true,
+        allowAutoPublish: true,
       });
 
       if (signal.kind === "done") {
@@ -1692,11 +1707,12 @@ async function handleNodeTask(context, task) {
         `Read recent incoming buyer messages and offers from the seller's inbox on ${task.channel} (${startUrl}).`,
         "STRICT READ-ONLY RULE: NEVER type or send any reply, NEVER accept, decline, or counter any offer, and NEVER delete or archive any thread. Only view and scroll.",
         channelInboxHint,
-        "Include BOTH unread buyer messages AND recent already-read buyer messages from the last 48 hours that the seller hasn't replied to yet. Skip automated marketplace system notices, marketing emails, and the seller's own outgoing messages.",
+        "Include BOTH unread buyer messages AND recent already-read buyer messages from the last 48 hours where the buyer's message is the LATEST message in the thread (unanswered by the seller). SKIP any thread where the seller already sent the most recent message, and skip automated marketplace system notices or marketing emails.",
+        "Copy the buyer's exact message text verbatim and capture the exact listing title (and item/product URL if visible).",
         "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then read the inbox.",
         "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA, SMS/email 2FA, or missing Vault login blocks you, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
-        'Finish by replying strictly with: DONE: {"messages":[{"external_id":"optional-id","thread_id":"optional-thread","buyer_handle":"buyer123","body":"Hi, would you take $40?","kind":"offer","offer_amount":40,"item_title":"Vintage Jacket","received_at":"2026-08-20T12:00:00Z"}]}',
-        'Use kind="offer" with numeric offer_amount for buyer price offers, or kind="message" with offer_amount=null for regular buyer questions. Never invent messages; if there are genuinely zero buyer messages in the last 48 hours, reply strictly with: DONE: {"messages":[]}',
+        'Finish by replying strictly with: DONE: {"messages":[{"external_id":"optional-id","thread_id":"optional-thread","buyer_handle":"buyer123","body":"Hi, would you take $40?","kind":"offer","offer_amount":40,"item_title":"Vintage Jacket","product_url":"https://...","received_at":"2026-08-20T12:00:00Z"}]}',
+        'Use kind="offer" with numeric offer_amount for buyer price offers, or kind="message" with offer_amount=null for regular buyer questions. Never invent messages; if there are genuinely zero unanswered buyer messages in the last 48 hours, reply strictly with: DONE: {"messages":[]}',
       ].join("\n");
 
       const { signal, rawText, currentUrl } = await runPixelLoop(page, {

@@ -56,10 +56,10 @@ async function maybeQueuePeriodicInboxSync(
       .in("channel", liveChannels),
     admin
       .from("node_tasks")
-      .select("channel, status, created_at")
+      .select("channel, status, requested_at")
       .eq("user_id", userId)
       .eq("kind", "sync_inbox")
-      .gte("created_at", cutoffIso),
+      .gte("requested_at", cutoffIso),
   ]);
 
   const syncedRecently = new Set<string>();
