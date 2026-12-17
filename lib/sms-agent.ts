@@ -89,6 +89,22 @@ export type AgentStateSnapshot = {
     autoRefreshEnabled: boolean;
     autoOfferLikersEnabled: boolean;
   };
+  lastInboxSync?: Array<{
+    channel: Channel;
+    lastSyncAt: string | null;
+    found: number;
+    error: string | null;
+  }>;
+  recentBuyerMessages?: Array<{
+    id: string;
+    channel: Channel;
+    buyerHandle: string;
+    kind: string;
+    offerAmount: number | null;
+    body: string | null;
+    receivedAt: string | null;
+    responded: boolean;
+  }>;
 };
 
 export type AgentToolExecutors = {
@@ -128,6 +144,7 @@ export type AgentToolExecutors = {
     action: "accept" | "counter" | "decline" | "reply";
     amount?: number;
     message?: string;
+    buyerHandle?: string;
   }) => Promise<Record<string, unknown>>;
   markItemSold: (opts: {
     itemQuery?: string;
@@ -172,6 +189,7 @@ export type AgentToolExecutors = {
     autoOfferLikersEnabled?: boolean;
     offerDiscountPct?: number;
   }) => Promise<Record<string, unknown>>;
+  checkInbox?: (input: { channels?: Channel[] }) => Promise<Record<string, unknown>>;
 };
 
 const CHANNEL_ENUM = [...VAULT_CHANNELS];
@@ -351,6 +369,10 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
         action: { type: "string", enum: ["accept", "counter", "decline", "reply"] },
         amount: { type: "number", description: "Counter-offer price in USD when action is 'counter'." },
         message: { type: "string", description: "Reply text when answering a buyer question." },
+        buyer_handle: {
+          type: "string",
+          description: "Optional buyer username/handle (e.g. 'kel6119') if targeting a specific synced buyer message.",
+        },
       },
       required: ["action"],
     },
@@ -535,6 +557,22 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
       },
     },
   },
+  {
+    type: "function",
+    name: "check_inbox",
+    description:
+      "Check synced marketplace buyer messages/offers AND immediately queue a live cloud-browser inbox scan on eBay, Facebook Marketplace, or other active channels so you never guess or say 'no messages' from stale data. ALWAYS call this whenever the seller asks to check messages, asks about a buyer handle (e.g. 'kel6119'), or asks whether anyone messaged or sent an offer.",
+    parameters: {
+      type: "object",
+      properties: {
+        channels: {
+          type: "array",
+          items: { type: "string", enum: CHANNEL_ENUM },
+          description: "Optional specific marketplaces to check live (e.g. ['ebay'], ['facebook']); omit to check all live marketplaces.",
+        },
+      },
+    },
+  },
 ];
 
 export function buildSmsAgentSystemInstruction(state: AgentStateSnapshot): string {
@@ -558,6 +596,7 @@ export function buildSmsAgentSystemInstruction(state: AgentStateSnapshot): strin
     "- AUTO-PUBLISH & MULTI-ITEM: Both eBay and Facebook Marketplace auto-publish end-to-end — NEVER tell the seller that Facebook requires tapping Publish manually, and NEVER claim you can't switch to another draft in `recentItems`. Pass `item_query` (e.g. 'LED mask') to `publish_current_item` or `add_reference_photos` to act on ANY item in `recentItems` (you can call them multiple times in one turn if the seller asks to post both!).",
     "- WEBSITE REFERENCE PHOTOS: You CAN fetch official product reference photos from the brand or retailer website! Whenever the seller asks to include/add official, stock, or website reference photos (or pastes a product link), call `add_reference_photos` immediately — it attaches verified studio photos AFTER the seller's real cover photo so their real photo still leads. If they ask to add reference photos AND post/list the item, call `add_reference_photos` first and then `publish_current_item`.",
     "- DAILY AUTO-MARKDOWN TIMER: Flock HAS a real daily scheduled auto-markdown cron (runs daily at 9 AM ET, strictly floor-protected, updates live eBay/FB/marketplace prices, and texts the seller a daily summary ping whenever prices drop). Whenever the seller asks to automatically lower prices daily/on a schedule and ping them, call `configure_autopilot` right away (e.g. `auto_price_drop_enabled: true, price_drop_every_days: 1, price_drop_pct: 5` or their chosen %). NEVER claim you don't have a daily auto-markdown timer.",
+    "- STRICT ANTI-HALLUCINATION FOR BUYER MESSAGES: NEVER tell the seller 'no buyer messages or offers have come in' or claim 'I checked eBay/Facebook' unless you ACTUALLY called `check_inbox` (or `lastInboxSync` shows a sync < 2 minutes ago). Whenever the seller asks to check eBay/Facebook messages, mentions a buyer username (like 'kel6119'), or doubts your inbox status, ALWAYS call `check_inbox` immediately! If `liveCheckQueuedFor` is non-empty, say honestly that your cloud browser is checking their live inbox right now (~30–60s) and you'll text them the exact message as soon as it reads.",
     "- If a marketplace is waiting on a 2FA code (`needs_2fa`) and the seller sends a code, call `submit_verification_code` immediately.",
     "- If the seller asks to accept a buyer offer that nets LESS than their floor, double-check once unless they explicitly said to take it anyway.",
     "- Include any returned 1-click URL verbatim on its own line so iMessage renders a clean tappable link.",
@@ -787,6 +826,10 @@ export async function runConversationalSmsAgent(input: {
               action,
               amount: cleanNumberArg(args.amount),
               message: typeof args.message === "string" ? args.message : undefined,
+              buyerHandle:
+                typeof args.buyer_handle === "string" && args.buyer_handle.trim()
+                  ? args.buyer_handle.trim()
+                  : undefined,
             });
             break;
           }
@@ -897,6 +940,14 @@ export async function runConversationalSmsAgent(input: {
                   offerDiscountPct: cleanNumberArg(args.offer_discount_pct),
                 })
               : { ok: false, error: "Autopilot schedule configuration is unavailable." };
+            break;
+          }
+          case "check_inbox": {
+            toolResult = input.tools.checkInbox
+              ? await input.tools.checkInbox({
+                  channels: cleanChannelsArg(args.channels),
+                })
+              : { ok: false, error: "Live inbox check is unavailable." };
             break;
           }
           default:

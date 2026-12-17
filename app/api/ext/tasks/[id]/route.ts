@@ -4,7 +4,7 @@ import { summarise } from "@/lib/comps";
 import { CHANNEL_LABEL, CHANNELS, type Channel } from "@/lib/fees";
 import { normalizeImportedListings, normalizeSyncedMessages } from "@/lib/closet-import";
 import { matchListingToItem } from "@/lib/reconcile";
-import { notifySmsCompsReady } from "@/lib/sms-server";
+import { notifySmsCompsReady, processIncomingMessagesForSms } from "@/lib/sms-server";
 import { sendSms } from "@/lib/twilio";
 
 export const dynamic = "force-dynamic";
@@ -563,6 +563,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     ) {
       const ch = task.channel as Channel;
       const normalized = normalizeSyncedMessages(body.result?.messages, ch, now);
+      const taskPayload = (task.payload ?? {}) as { notifyWhenEmpty?: boolean };
 
       if (normalized.length > 0) {
         const urls = [
@@ -570,25 +571,65 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         ];
         const byUrl = new Map<string, { id: string; item_id: string }>();
 
-        if (urls.length > 0) {
-          const { data: matchedListings } = await admin
-            .from("listings")
-            .select("id, item_id, url")
-            .eq("user_id", who.userId)
-            .in("url", urls);
+        const [{ data: matchedListings }, { data: userItems }, { data: channelListings }] =
+          await Promise.all([
+            urls.length > 0
+              ? admin
+                  .from("listings")
+                  .select("id, item_id, url")
+                  .eq("user_id", who.userId)
+                  .in("url", urls)
+              : Promise.resolve({ data: [] }),
+            admin
+              .from("items")
+              .select("id, title, brand")
+              .eq("user_id", who.userId)
+              .neq("status", "sold"),
+            admin
+              .from("listings")
+              .select("id, item_id")
+              .eq("user_id", who.userId)
+              .eq("channel", ch),
+          ]);
 
-          for (const row of matchedListings ?? []) {
-            if (row.url) {
-              byUrl.set(row.url as string, {
-                id: row.id as string,
-                item_id: row.item_id as string,
-              });
-            }
+        for (const row of matchedListings ?? []) {
+          if (row.url) {
+            byUrl.set(row.url as string, {
+              id: row.id as string,
+              item_id: row.item_id as string,
+            });
           }
         }
 
+        const listingByItemId = new Map<string, string>();
+        for (const row of channelListings ?? []) {
+          if (row.item_id && row.id) {
+            listingByItemId.set(row.item_id as string, row.id as string);
+          }
+        }
+        const matchableItems = (userItems ?? []) as Array<{
+          id: string;
+          title: string;
+          brand: string | null;
+        }>;
+
         const msgRows = normalized.map((m) => {
-          const match = m.product_url ? byUrl.get(m.product_url) : undefined;
+          let match = m.product_url ? byUrl.get(m.product_url) : undefined;
+          if (!match && matchableItems.length > 0) {
+            const rawTitle =
+              (typeof (m.raw as { item_title?: unknown } | null)?.item_title === "string"
+                ? ((m.raw as { item_title: string }).item_title)
+                : null) ?? null;
+            if (rawTitle) {
+              const titleMatch = matchListingToItem(rawTitle, matchableItems);
+              if (titleMatch.itemId) {
+                match = {
+                  item_id: titleMatch.itemId,
+                  id: listingByItemId.get(titleMatch.itemId) ?? "",
+                };
+              }
+            }
+          }
           return {
             user_id: who.userId,
             channel: ch,
@@ -600,7 +641,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             offer_amount: m.offer_amount,
             received_at: m.received_at,
             item_id: match?.item_id ?? null,
-            listing_id: match?.id ?? null,
+            listing_id: match?.id ? match.id : null,
             product_url: m.product_url,
             buyer_handle: m.buyer_handle ?? m.sender,
             raw: m.raw,
@@ -630,6 +671,67 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         found: normalized.length,
         error: null,
       });
+
+      // Route any freshly synced unnotified buyer messages/offers straight to iMessage/SMS.
+      const { data: unnotified } = await admin
+        .from("messages")
+        .select("id")
+        .eq("user_id", who.userId)
+        .eq("channel", ch)
+        .eq("direction", "incoming")
+        .is("notified_at", null)
+        .order("received_at", { ascending: false })
+        .limit(20);
+
+      const freshIds = (unnotified ?? []).map((r) => r.id as string);
+      let smsHandled = 0;
+      if (freshIds.length > 0) {
+        smsHandled = await processIncomingMessagesForSms(who.userId, freshIds).catch(() => 0);
+        await admin
+          .from("messages")
+          .update({ notified_at: now })
+          .in("id", freshIds)
+          .eq("user_id", who.userId);
+      }
+
+      // If the seller explicitly asked to check this inbox over text and no new
+      // notification just fired, send a direct honest follow-up with what was seen.
+      if (taskPayload.notifyWhenEmpty && smsHandled === 0) {
+        const { data: contact } = await admin
+          .from("sms_contacts")
+          .select("phone")
+          .eq("user_id", who.userId)
+          .order("last_inbound_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        if (contact?.phone) {
+          const summary =
+            normalized.length === 0
+              ? `Checked your live ${CHANNEL_LABEL[ch]} inbox — no recent buyer messages or offers found right now.`
+              : `Checked your live ${CHANNEL_LABEL[ch]} inbox (${normalized.length} recent):\n` +
+                normalized
+                  .slice(0, 3)
+                  .map((m) => {
+                    const whoName = m.buyer_handle || m.sender || "Buyer";
+                    const snippet = (m.body || (m.offer_amount ? `Offered $${m.offer_amount}` : "")).slice(0, 140);
+                    return `- ${whoName}: "${snippet}"`;
+                  })
+                  .join("\n") +
+                "\nReply with what you want me to say back and I'll send it.";
+          const sent = await sendSms(contact.phone as string, summary);
+          if (sent.ok) {
+            await admin.from("sms_messages").insert({
+              user_id: who.userId,
+              phone: contact.phone as string,
+              direction: "outbound",
+              twilio_sid: sent.sid ?? null,
+              body: summary,
+              media_urls: [],
+            });
+          }
+        }
+      }
     }
   } catch (err) {
     console.warn("[flock/tasks] post-update hook failed:", err);

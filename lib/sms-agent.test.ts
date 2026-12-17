@@ -58,6 +58,7 @@ describe("sms-agent conversation builder & tools", () => {
         "publish_current_item",
         "add_reference_photos",
         "configure_autopilot",
+        "check_inbox",
         "get_closet_overview",
         "reprice_items",
         "respond_to_buyer",

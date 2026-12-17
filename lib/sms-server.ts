@@ -2426,32 +2426,74 @@ export async function processIncomingMessagesForSms(
 
   if (!rows?.length) return 0;
 
+  // Fallback SMS contact when an incoming buyer message arrives on an item
+  // uploaded via the web (no item.sms_seller_phone) or an unmatched listing.
+  const { data: fallbackContact } = await admin
+    .from("sms_contacts")
+    .select("id, phone, auto_negotiate")
+    .eq("user_id", userId)
+    .order("last_inbound_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
   let handled = 0;
 
   for (const raw of rows) {
     const item = raw.items as unknown as ItemRow | null;
-    if (!item?.sms_seller_phone) continue;
+    const phone = item?.sms_seller_phone ?? (fallbackContact?.phone as string | null) ?? null;
+    if (!phone) continue;
 
-    const { data: contact } = await admin
-      .from("sms_contacts")
-      .select("id, phone, auto_negotiate")
-      .eq("phone", item.sms_seller_phone)
-      .maybeSingle();
+    const { data: contact } = item?.sms_seller_phone
+      ? await admin
+          .from("sms_contacts")
+          .select("id, phone, auto_negotiate")
+          .eq("phone", item.sms_seller_phone)
+          .maybeSingle()
+      : { data: fallbackContact };
 
-    const phone = item.sms_seller_phone;
     const autoNegotiate = contact?.auto_negotiate ?? true;
     const channel = raw.channel as Channel;
     const buyerHandle = (raw.buyer_handle as string | null) ?? (raw.sender as string | null) ?? "A buyer";
 
-    // Find latest SMS session for this item so replies map cleanly to last_offer_message_id.
-    const { data: session } = await admin
+    // Find latest SMS session (for this item if matched, else latest active session for this phone).
+    const sessionQuery = admin
       .from("sms_sessions")
       .select("id")
-      .eq("item_id", item.id)
       .eq("phone", phone)
+      .eq("user_id", userId)
       .order("updated_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
+      .limit(1);
+    const { data: session } = item?.id
+      ? await sessionQuery.eq("item_id", item.id).maybeSingle()
+      : await sessionQuery.maybeSingle();
+
+    if (!item) {
+      if (session?.id) {
+        await admin
+          .from("sms_sessions")
+          .update({ last_offer_message_id: raw.id, updated_at: new Date().toISOString() })
+          .eq("id", session.id);
+      }
+      const rawTitle =
+        typeof (raw.raw as { item_title?: unknown } | null)?.item_title === "string"
+          ? ((raw.raw as { item_title: string }).item_title)
+          : `your ${CHANNEL_LABEL[channel]} listing`;
+      const amount = num(raw.offer_amount as number | string | null);
+      await sendAndLogSms(
+        userId,
+        phone,
+        formatOfferSms({
+          itemTitle: rawTitle,
+          channel,
+          buyerHandle,
+          offerAmount: amount,
+          body: (raw.body as string | null) ?? null,
+        }),
+        (session?.id as string) ?? null
+      );
+      handled += 1;
+      continue;
+    }
 
     const scored = scoreOffer(raw as unknown as MessageRow);
 
@@ -2597,8 +2639,18 @@ async function runAgentTurn(
 
   try {
     // 1. Load live seller context & recent conversation history in parallel.
-    const [historyRes, vaultRes, profileRes, nodeRes, itemsRes, identityRes, addrRes, rulesRes] =
-      await Promise.all([
+    const [
+      historyRes,
+      vaultRes,
+      profileRes,
+      nodeRes,
+      itemsRes,
+      identityRes,
+      addrRes,
+      rulesRes,
+      syncsRes,
+      buyerMsgsRes,
+    ] = await Promise.all([
         admin
           .from("sms_messages")
           .select("id, direction, body, media_urls")
@@ -2647,6 +2699,17 @@ async function runAgentTurn(
           )
           .eq("user_id", contact.user_id)
           .maybeSingle(),
+        admin
+          .from("channel_syncs")
+          .select("channel, last_sync_at, found, error")
+          .eq("user_id", contact.user_id),
+        admin
+          .from("messages")
+          .select("id, channel, buyer_handle, sender, kind, offer_amount, body, received_at, responded_at")
+          .eq("user_id", contact.user_id)
+          .eq("direction", "incoming")
+          .order("received_at", { ascending: false })
+          .limit(6),
       ]);
 
     const historyRows = ((historyRes.data ?? []) as Array<{
@@ -2858,6 +2921,37 @@ async function runAgentTurn(
           autoOfferLikersEnabled: r.autoOfferLikersEnabled,
         };
       })(),
+      lastInboxSync: ((syncsRes.data ?? []) as Array<{
+        channel: Channel;
+        last_sync_at: string | null;
+        found: number | null;
+        error: string | null;
+      }>).map((s) => ({
+        channel: s.channel,
+        lastSyncAt: s.last_sync_at,
+        found: Number(s.found ?? 0),
+        error: s.error,
+      })),
+      recentBuyerMessages: ((buyerMsgsRes.data ?? []) as Array<{
+        id: string;
+        channel: Channel;
+        buyer_handle: string | null;
+        sender: string | null;
+        kind: string | null;
+        offer_amount: number | string | null;
+        body: string | null;
+        received_at: string | null;
+        responded_at: string | null;
+      }>).map((m) => ({
+        id: m.id,
+        channel: m.channel,
+        buyerHandle: m.buyer_handle || m.sender || "buyer",
+        kind: m.kind || "message",
+        offerAmount: num(m.offer_amount),
+        body: m.body,
+        receivedAt: m.received_at,
+        responded: Boolean(m.responded_at),
+      })),
     };
 
     // Helper: match an item by natural query ("led mask", "rf device", "jeans") or fall back to active draft.
@@ -3310,8 +3404,42 @@ async function runAgentTurn(
       },
 
       respondToBuyer: async (opts) => {
-        if (!activeSession?.last_offer_message_id) {
-          return { ok: false, error: "There is no open buyer offer or question right now." };
+        let targetMsgId: string | null = activeSession?.last_offer_message_id ?? null;
+
+        if (opts.buyerHandle) {
+          const needle = opts.buyerHandle.trim().toLowerCase();
+          const { data: recentIncoming } = await admin
+            .from("messages")
+            .select("id, buyer_handle, sender")
+            .eq("user_id", contact.user_id)
+            .eq("direction", "incoming")
+            .order("received_at", { ascending: false })
+            .limit(15);
+          const matched = (recentIncoming ?? []).find((m) => {
+            const h = String(m.buyer_handle ?? m.sender ?? "").toLowerCase();
+            return h.includes(needle) || needle.includes(h);
+          });
+          if (matched?.id) targetMsgId = matched.id as string;
+        }
+
+        if (!targetMsgId) {
+          const { data: latestUnreplied } = await admin
+            .from("messages")
+            .select("id")
+            .eq("user_id", contact.user_id)
+            .eq("direction", "incoming")
+            .is("responded_at", null)
+            .order("received_at", { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          if (latestUnreplied?.id) targetMsgId = latestUnreplied.id as string;
+        }
+
+        if (!targetMsgId) {
+          return {
+            ok: false,
+            error: "No synced buyer message found yet — run check_inbox first so I can pull the live thread.",
+          };
         }
 
         if (opts.action === "reply") {
@@ -3321,7 +3449,7 @@ async function runAgentTurn(
           const { data: pendingMsg } = await admin
             .from("messages")
             .select("id, channel, item_id, thread_id, buyer_handle, sender")
-            .eq("id", activeSession.last_offer_message_id)
+            .eq("id", targetMsgId)
             .eq("user_id", contact.user_id)
             .maybeSingle();
 
@@ -3331,7 +3459,7 @@ async function runAgentTurn(
           await queueReplyTask({
             userId: contact.user_id,
             channel,
-            itemId: (pendingMsg.item_id as string | null) ?? activeSession.item_id,
+            itemId: (pendingMsg.item_id as string | null) ?? activeSession?.item_id ?? null,
             messageId: pendingMsg.id as string,
             threadId: (pendingMsg.thread_id as string | null) ?? null,
             buyerHandle:
@@ -3343,12 +3471,19 @@ async function runAgentTurn(
             counterAt: null,
           });
 
-          await admin
-            .from("sms_sessions")
-            .update({ last_offer_message_id: null, updated_at: new Date().toISOString() })
-            .eq("id", activeSession.id);
+          if (activeSession?.id && activeSession.last_offer_message_id === targetMsgId) {
+            await admin
+              .from("sms_sessions")
+              .update({ last_offer_message_id: null, updated_at: new Date().toISOString() })
+              .eq("id", activeSession.id);
+          }
 
-          return { ok: true, channel: CHANNEL_LABEL[channel], queuedReply: text };
+          return {
+            ok: true,
+            channel: CHANNEL_LABEL[channel],
+            buyerHandle: (pendingMsg.buyer_handle as string | null) ?? (pendingMsg.sender as string | null),
+            queuedReply: text,
+          };
         }
 
         const offerCmd =
@@ -3362,7 +3497,11 @@ async function runAgentTurn(
           return { ok: false, error: "Specify a counter-offer price." };
         }
 
-        const outcome = await handleOfferResponse(contact, activeSession, offerCmd);
+        if (!activeSession) {
+          return { ok: false, error: "No active SMS session for offer decision." };
+        }
+        const sessionForOffer: SessionRow = { ...activeSession, last_offer_message_id: targetMsgId };
+        const outcome = await handleOfferResponse(contact, sessionForOffer, offerCmd);
         return { ok: true, summary: outcome };
       },
 
@@ -3660,6 +3799,65 @@ async function runAgentTurn(
           autoRefreshEnabled: rules.autoRefreshEnabled,
           autoOfferLikersEnabled: rules.autoOfferLikersEnabled,
           offerDiscountPct: rules.offerDiscountPct,
+        };
+      },
+
+      checkInbox: async (input) => {
+        const liveChannels = Array.from(
+          new Set(
+            recentItems.flatMap((it) => it.liveChannels).filter((c) => !isConsignment(c))
+          )
+        );
+        const targets: Channel[] =
+          input.channels && input.channels.length > 0
+            ? input.channels.filter((c) => !isConsignment(c))
+            : liveChannels.length > 0
+              ? liveChannels
+              : ["ebay", "facebook"];
+
+        const { data: openSyncs } = await admin
+          .from("node_tasks")
+          .select("channel")
+          .eq("user_id", contact.user_id)
+          .eq("kind", "sync_inbox")
+          .in("status", ["queued", "running"]);
+        const alreadyOpen = new Set((openSyncs ?? []).map((r) => r.channel as string));
+
+        const queuedChannels: Channel[] = [];
+        for (const ch of targets.slice(0, 4)) {
+          if (alreadyOpen.has(ch)) {
+            queuedChannels.push(ch);
+            continue;
+          }
+          const { error } = await admin.from("node_tasks").insert({
+            user_id: contact.user_id,
+            kind: "sync_inbox",
+            channel: ch,
+            payload: { notifyWhenEmpty: true, source: "sms_check" },
+            status: "queued",
+          });
+          if (!error) queuedChannels.push(ch);
+        }
+
+        return {
+          ok: true,
+          liveCheckQueuedFor: queuedChannels.map((c) => CHANNEL_LABEL[c]),
+          browserOnline: Boolean(nodeRes.data && nodeRes.data.status === "ready"),
+          alreadySyncedMessages: ((buyerMsgsRes.data ?? []) as Array<{
+            channel: Channel;
+            buyer_handle: string | null;
+            sender: string | null;
+            body: string | null;
+            offer_amount: number | string | null;
+            received_at: string | null;
+          }>).map((m) => ({
+            channel: CHANNEL_LABEL[m.channel] ?? m.channel,
+            buyerHandle: m.buyer_handle || m.sender || "buyer",
+            body: m.body,
+            offerAmount: num(m.offer_amount),
+            receivedAt: m.received_at,
+          })),
+          note: "Your cloud browser is opening the live marketplace inbox right now (~30-60s) and will text you automatically as soon as it finishes reading.",
         };
       },
 

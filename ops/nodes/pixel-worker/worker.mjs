@@ -127,7 +127,7 @@ const OFFERS_URL = {
 const INBOX_URL = {
   depop: "https://www.depop.com/messages/",
   facebook: "https://www.facebook.com/messages/t/",
-  ebay: "https://www.ebay.com/mesg/list",
+  ebay: "https://www.ebay.com/cnt/ViewMessage",
   poshmark: "https://poshmark.com/news",
   mercari: "https://www.mercari.com/mypage/messages/",
   grailed: "https://www.grailed.com/users/messages",
@@ -1009,7 +1009,7 @@ async function handleNodeTask(context, task) {
         {
           depop: "https://www.depop.com/messages/",
           facebook: "https://www.facebook.com/messages/t/",
-          ebay: "https://www.ebay.com/mesg/list",
+          ebay: "https://www.ebay.com/cnt/ViewMessage",
           mercari: "https://www.mercari.com/mypage/messages/",
           grailed: "https://www.grailed.com/users/messages",
           vinted: "https://www.vinted.com/inbox",
@@ -1681,14 +1681,22 @@ async function handleNodeTask(context, task) {
         return;
       }
 
+      const channelInboxHint =
+        task.channel === "ebay"
+          ? "On eBay Messages, click 'From members' (under Inbox) so you only inspect real buyer messages — skip automated 'From eBay' listing confirmations and promos. Click into the top 1–5 recent buyer threads (both unread AND already-opened threads from the last 48 hours where the buyer asked a question or sent an offer) to read the exact buyer username/handle, item title, and latest buyer message text."
+          : task.channel === "facebook"
+            ? "On Facebook Messenger / Marketplace chats, open the Marketplace inbox folder if shown and read the top 1–5 recent buyer threads (unread or un-replied from the last 48 hours) to capture the buyer's name, item title, and latest message or offer."
+            : "Open the top 1–5 recent buyer threads (unread or un-replied from the last 48 hours) to capture the buyer handle, item title, latest message text, and any offer amount.";
+
       const prompt = [
-        `Read recent unread buyer messages and offers from the seller's inbox on ${task.channel} (${startUrl}).`,
+        `Read recent incoming buyer messages and offers from the seller's inbox on ${task.channel} (${startUrl}).`,
         "STRICT READ-ONLY RULE: NEVER type or send any reply, NEVER accept, decline, or counter any offer, and NEVER delete or archive any thread. Only view and scroll.",
-        "Open unread buyer threads or offers briefly only if needed to read the latest message text, buyer handle, item title, and offer amount.",
+        channelInboxHint,
+        "Include BOTH unread buyer messages AND recent already-read buyer messages from the last 48 hours that the seller hasn't replied to yet. Skip automated marketplace system notices, marketing emails, and the seller's own outgoing messages.",
         "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then read the inbox.",
         "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA, SMS/email 2FA, or missing Vault login blocks you, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
         'Finish by replying strictly with: DONE: {"messages":[{"external_id":"optional-id","thread_id":"optional-thread","buyer_handle":"buyer123","body":"Hi, would you take $40?","kind":"offer","offer_amount":40,"item_title":"Vintage Jacket","received_at":"2026-08-20T12:00:00Z"}]}',
-        'Use kind="offer" with numeric offer_amount for buyer price offers, or kind="message" with offer_amount=null for regular messages. Never invent messages; if there are no unread messages or offers, reply strictly with: DONE: {"messages":[]}',
+        'Use kind="offer" with numeric offer_amount for buyer price offers, or kind="message" with offer_amount=null for regular buyer questions. Never invent messages; if there are genuinely zero buyer messages in the last 48 hours, reply strictly with: DONE: {"messages":[]}',
       ].join("\n");
 
       const { signal, rawText, currentUrl } = await runPixelLoop(page, {
