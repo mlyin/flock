@@ -191,8 +191,11 @@ function findMatchingChannelTabs(context, excludePage, channel) {
  * Never resizes the viewport and passes zero tools so the model cannot click/type.
  */
 async function checkSignedInVisual(page, channel) {
+  await page.bringToFront().catch(() => {});
   const url = page.url();
-  const shot = (await page.screenshot({ type: "jpeg", quality: 75 })).toString("base64");
+  const shot = (
+    await page.screenshot({ type: "jpeg", quality: 75, animations: "disabled", timeout: 20_000 })
+  ).toString("base64");
   const prompt = [
     `You are looking at a browser tab on ${channel} (URL: ${url}).`,
     `Determine whether the user is CURRENTLY SIGNED IN to their ${channel} account.`,
@@ -1813,31 +1816,56 @@ async function handleOpenLoginTask(context, task, existingPage = null) {
   console.log(`[pixel-worker] fast open_login ${task.id} (${task.channel} -> ${loginUrl})`);
   cancelLoginWatch();
 
-  // Tidy up leftover blank tabs and stale Google OAuth popups without touching any active task tab.
-  for (const p of context.pages()) {
-    if (p === existingPage || p === activeMainPage || p.isClosed()) continue;
-    const u = p.url();
-    if (u === "about:blank" || u.startsWith("https://accounts.google.com/v3/signin/")) {
-      await p.close().catch(() => {});
-    }
-  }
-
+  // Select or create targetPage FIRST before closing any leftover tabs so we
+  // NEVER close Chromium's last tab (which breaks subsequent context.newPage()
+  // calls with "Target.createTarget: Failed to open a new tab").
   const matchingTabs = findMatchingChannelTabs(context, existingPage, task.channel).filter(
     (p) => p !== activeMainPage
   );
   const reusedTab = matchingTabs[0] || null;
+  const blankTab =
+    context
+      .pages()
+      .find((p) => p !== existingPage && p !== activeMainPage && !p.isClosed() && p.url() === "about:blank") ||
+    null;
   let targetPage = existingPage;
 
   if (reusedTab) {
-    if (existingPage && existingPage !== activeMainPage) {
+    if (existingPage && existingPage !== activeMainPage && existingPage !== reusedTab) {
       await existingPage.close().catch(() => {});
     }
     targetPage = reusedTab;
-    for (const extra of matchingTabs.slice(1)) {
+  } else if (!targetPage && blankTab) {
+    targetPage = blankTab;
+  } else if (!targetPage) {
+    try {
+      targetPage = await context.newPage();
+    } catch (err) {
+      // Fallback if Chromium has no active window or rejected new tab creation.
+      const anyFreeTab = context.pages().find((p) => p !== activeMainPage && !p.isClosed());
+      if (anyFreeTab) {
+        targetPage = anyFreeTab;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  // Now safely tidy up extra blank / stale Google OAuth tabs without ever
+  // closing targetPage, activeMainPage, or the last remaining tab in Chromium.
+  const openTabs = () => context.pages().filter((p) => !p.isClosed());
+  for (const extra of matchingTabs.slice(1)) {
+    if (extra !== targetPage && extra !== activeMainPage && openTabs().length > 1) {
       await extra.close().catch(() => {});
     }
-  } else if (!targetPage) {
-    targetPage = await context.newPage();
+  }
+  for (const p of openTabs()) {
+    if (p === targetPage || p === activeMainPage || p.isClosed()) continue;
+    if (openTabs().length <= 1) break;
+    const u = p.url();
+    if (u === "about:blank" || u.startsWith("https://accounts.google.com/v3/signin/")) {
+      await p.close().catch(() => {});
+    }
   }
 
   // Bring the tab to front IMMEDIATELY so the user sees the switch in ~1-2s

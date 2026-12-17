@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   deleteVaultCredential,
+  getVaultCredentials,
   saveVaultCredential,
   startBrowserSessionSignIn,
   triggerVaultSignIn,
@@ -76,17 +77,27 @@ export default function VaultPanel({
   const [codeInputs, setCodeInputs] = useState<Record<string, string>>({});
   const [banner, setBanner] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
   const [modalChannels, setModalChannels] = useState<Channel[]>([]);
+  const [liveCredentials, setLiveCredentials] = useState<VaultCredentialView[]>(credentials);
+  const [watchingVerify, setWatchingVerify] = useState<{
+    channel: Channel;
+    startedAt: number;
+  } | null>(null);
   const wizardAutoOpenedRef = useRef(false);
 
-  const byChannel = new Map(credentials.map((c) => [c.channel, c]));
+  useEffect(() => {
+    setLiveCredentials(credentials);
+  }, [credentials]);
+
+  const byChannel = new Map(liveCredentials.map((c) => [c.channel, c]));
   const baseChannels = compact ? PRIMARY_CHANNELS : VAULT_CHANNELS;
   const channelsToShow = [
     ...connectQueue.filter((ch) => baseChannels.includes(ch)),
     ...baseChannels.filter((ch) => !connectQueue.includes(ch)),
   ];
-  const connectedCount = credentials.filter((c) => c.sessionStatus === "connected").length;
-  const signingInCount = credentials.filter((c) => c.sessionStatus === "signing_in").length;
-  const savedCount = credentials.length;
+  const connectedCount = liveCredentials.filter((c) => c.sessionStatus === "connected").length;
+  const signingInCount = liveCredentials.filter((c) => c.sessionStatus === "signing_in").length;
+  const awaitingCount = liveCredentials.filter((c) => c.sessionStatus === "awaiting_browser").length;
+  const savedCount = liveCredentials.length;
 
   // Auto-open the inline Google/Apple connect modal when deep-linked from iMessage (?wizard=1).
   useEffect(() => {
@@ -121,18 +132,70 @@ export default function VaultPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoOpenWizard, hasReadyNode]);
 
-  // Gently poll for updated sign-in / 2FA status while any channel is signing in.
+  // Live-poll `getVaultCredentials()` directly every 2.5s whenever any channel is
+  // checking or awaiting browser sign-in, so cards and banners flip out of
+  // "Checking..." immediately without waiting on Next.js router.refresh().
   useEffect(() => {
-    if (signingInCount === 0) return;
+    const shouldPoll =
+      signingInCount > 0 ||
+      awaitingCount > 0 ||
+      watchingVerify !== null ||
+      modalChannels.length > 0;
+    if (!shouldPoll) return;
+
+    let alive = true;
     let polls = 0;
-    const id = window.setInterval(() => {
+
+    const pollNow = async () => {
       if (document.visibilityState !== "visible") return;
       polls += 1;
-      router.refresh();
-      if (polls >= 45) window.clearInterval(id);
-    }, 4000);
-    return () => window.clearInterval(id);
-  }, [signingInCount, router]);
+      try {
+        const fresh = await getVaultCredentials();
+        if (!alive) return;
+        setLiveCredentials(fresh);
+
+        if (watchingVerify) {
+          const match = fresh.find((c) => c.channel === watchingVerify.channel);
+          const chName = CHANNEL_LABEL[watchingVerify.channel];
+          if (match?.sessionStatus === "connected") {
+            setWatchingVerify(null);
+            setBanner({
+              tone: "ok",
+              text: `${chName} is connected and ready.`,
+            });
+            router.refresh();
+          } else if (
+            match &&
+            (match.sessionStatus === "failed" ||
+              (match.sessionStatus === "awaiting_browser" &&
+                Date.now() - watchingVerify.startedAt > 2500))
+          ) {
+            setWatchingVerify(null);
+            setBanner({
+              tone: "bad",
+              text:
+                match.lastError ||
+                `Still not signed in on ${chName}. Open the cloud browser, finish signing in, then click Verify again.`,
+            });
+            router.refresh();
+          }
+        }
+      } catch {
+        // Ignore transient network hiccups while polling.
+      }
+      if (polls >= 72) {
+        setWatchingVerify(null);
+      }
+    };
+
+    const id = window.setInterval(() => {
+      void pollNow();
+    }, 2500);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, [signingInCount, awaitingCount, watchingVerify, modalChannels.length, router]);
 
   const openEditor = (ch: Channel) => {
     const existing = byChannel.get(ch);
@@ -218,9 +281,15 @@ export default function VaultPanel({
       }
       const remainingQueue = connectQueue.filter((q) => q !== ch);
       setConnectQueue(remainingQueue);
+      setWatchingVerify({ channel: ch, startedAt: Date.now() });
+      setLiveCredentials((prev) =>
+        prev.map((c) =>
+          c.channel === ch ? { ...c, sessionStatus: res.status, lastError: null } : c
+        )
+      );
       setBanner({
         tone: "ok",
-        text: `Checking your ${CHANNEL_LABEL[ch]} session in the cloud browser now…`,
+        text: `Checking your ${CHANNEL_LABEL[ch]} session in the cloud browser now...`,
       });
       router.refresh();
     });
@@ -737,18 +806,26 @@ export default function VaultPanel({
           const res = await verifyBrowserSessionSignIn(ch);
           if (res.ok) {
             setConnectQueue((prev) => prev.filter((q) => q !== ch));
+            if (res.hasReadyNode) {
+              setWatchingVerify({ channel: ch, startedAt: Date.now() });
+              setLiveCredentials((prev) =>
+                prev.map((c) =>
+                  c.channel === ch ? { ...c, sessionStatus: res.status, lastError: null } : c
+                )
+              );
+            }
             setBanner({
               tone: "ok",
               text: res.hasReadyNode
-                ? `Checking your ${CHANNEL_LABEL[ch]} session in the cloud browser now…`
-                : `Your cloud browser is offline — bring it online in Settings to finish verifying ${CHANNEL_LABEL[ch]}.`,
+                ? `Checking your ${CHANNEL_LABEL[ch]} session in the cloud browser now...`
+                : `Your cloud browser is offline. Bring it online in Settings to finish verifying ${CHANNEL_LABEL[ch]}.`,
             });
             router.refresh();
             return res.hasReadyNode
               ? { ok: true, hasReadyNode: true }
               : {
                   ok: false,
-                  error: `Cloud browser is offline — start it in Settings to verify ${CHANNEL_LABEL[ch]}.`,
+                  error: `Cloud browser is offline. Start it in Settings to verify ${CHANNEL_LABEL[ch]}.`,
                   hasReadyNode: false,
                 };
           } else {
