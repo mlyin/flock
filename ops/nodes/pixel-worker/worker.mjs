@@ -1849,7 +1849,8 @@ async function handleNodeTask(context, task) {
         "Copy the buyer's exact message text verbatim and capture the exact listing title (and item/product URL if visible).",
         "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then read the inbox.",
         "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA, SMS/email 2FA, or missing Vault login blocks you, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
-        'Finish by replying strictly with: DONE: {"messages":[{"external_id":"optional-id","thread_id":"optional-thread","buyer_handle":"buyer123","body":"Hi, would you take $40?","kind":"offer","offer_amount":40,"item_title":"Vintage Jacket","product_url":"https://...","received_at":"2026-08-20T12:00:00Z"}]}',
+        'Finish by replying strictly with: DONE: {"messages":[{"external_id":null,"thread_id":"optional-thread","buyer_handle":"buyer123","body":"Hi, would you take $40?","kind":"offer","offer_amount":40,"item_title":"Vintage Jacket","product_url":"https://...","received_at":"2026-08-20T12:00:00Z"}]}',
+        "Leave external_id as null unless the marketplace shows a unique per-message ID distinct from thread_id (NEVER put the conversation thread_id into external_id).",
         'Use kind="offer" with numeric offer_amount for buyer price offers, or kind="message" with offer_amount=null for regular buyer questions. Never invent messages; if there are genuinely zero unanswered buyer messages in the last 48 hours, reply strictly with: DONE: {"messages":[]}',
       ].join("\n");
 

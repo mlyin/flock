@@ -446,6 +446,41 @@ describe("normalizeSyncedMessages", () => {
     expect(first[0].external_id).toMatch(/^depop-msg-[0-9a-f]{16}$/);
     expect(first[0].external_id).toBe(second[0].external_id);
   });
+
+  it("never reuses thread_id as external_id so follow-up buyer messages get distinct IDs", () => {
+    const firstMsg = normalizeSyncedMessages(
+      [
+        {
+          external_id: "1639085910797612",
+          thread_id: "1639085910797612",
+          buyer_handle: "Ef",
+          item_title: "Trek FX 1 Hybrid Bike",
+          body: "Hi, is this available?",
+        },
+      ],
+      "facebook",
+      NOW
+    );
+    const followUp = normalizeSyncedMessages(
+      [
+        {
+          external_id: "1639085910797612",
+          thread_id: "1639085910797612",
+          buyer_handle: "Ef",
+          item_title: "Trek FX 1 Hybrid Bike",
+          body: "This is fit for 5'3 ?",
+        },
+      ],
+      "facebook",
+      NOW
+    );
+
+    expect(firstMsg).toHaveLength(1);
+    expect(followUp).toHaveLength(1);
+    expect(firstMsg[0].external_id).not.toBe("1639085910797612");
+    expect(followUp[0].external_id).not.toBe("1639085910797612");
+    expect(firstMsg[0].external_id).not.toBe(followUp[0].external_id);
+  });
 });
 
 describe("findCrossPlatformMatch", () => {

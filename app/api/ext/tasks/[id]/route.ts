@@ -687,18 +687,48 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         error: null,
       });
 
-      // Route any freshly synced unnotified buyer messages/offers straight to iMessage/SMS.
-      const { data: unnotified } = await admin
-        .from("messages")
-        .select("id")
-        .eq("user_id", who.userId)
-        .eq("channel", ch)
-        .eq("direction", "incoming")
-        .is("notified_at", null)
-        .order("received_at", { ascending: false })
-        .limit(20);
+      // Route any freshly synced unnotified OR newly arrived unanswered buyer messages/offers
+      // straight to Flock's autonomous buyer responder.
+      const syncedExternalIds = normalized.map((m) => m.external_id);
+      const [{ data: unnotified }, { data: syncedRows }] = await Promise.all([
+        admin
+          .from("messages")
+          .select("id, received_at, responded_at")
+          .eq("user_id", who.userId)
+          .eq("channel", ch)
+          .eq("direction", "incoming")
+          .is("notified_at", null)
+          .order("received_at", { ascending: false })
+          .limit(20),
+        syncedExternalIds.length > 0
+          ? admin
+              .from("messages")
+              .select("id, received_at, responded_at")
+              .eq("user_id", who.userId)
+              .eq("channel", ch)
+              .eq("direction", "incoming")
+              .in("external_id", syncedExternalIds)
+          : Promise.resolve({ data: [] }),
+      ]);
 
-      const freshIds = (unnotified ?? []).map((r) => r.id as string);
+      const freshIdSet = new Set<string>();
+      for (const r of unnotified ?? []) {
+        freshIdSet.add(r.id as string);
+      }
+      for (const r of (syncedRows ?? []) as Array<{
+        id: string;
+        received_at: string | null;
+        responded_at: string | null;
+      }>) {
+        const recMs = r.received_at ? Date.parse(r.received_at) : Number.NaN;
+        const respMs = r.responded_at ? Date.parse(r.responded_at) : Number.NaN;
+        // Include any synced message with no reply yet, or where a follow-up arrived after responded_at.
+        if (!r.responded_at || (Number.isFinite(recMs) && Number.isFinite(respMs) && recMs > respMs)) {
+          freshIdSet.add(r.id);
+        }
+      }
+
+      const freshIds = [...freshIdSet];
       let smsHandled = 0;
       if (freshIds.length > 0) {
         smsHandled = await processIncomingMessagesForSms(who.userId, freshIds).catch(() => 0);
@@ -710,7 +740,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       }
 
       // If the seller explicitly asked to check this inbox over text and no new
-      // notification just fired, send a direct honest follow-up with what was seen.
+      // auto-reply or notice just fired, send a brief honest status update.
       if (taskPayload.notifyWhenEmpty && smsHandled === 0) {
         const { data: contact } = await admin
           .from("sms_contacts")
@@ -723,17 +753,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         if (contact?.phone) {
           const summary =
             normalized.length === 0
-              ? `Checked your live ${CHANNEL_LABEL[ch]} inbox — no recent buyer messages or offers found right now.`
-              : `Checked your live ${CHANNEL_LABEL[ch]} inbox (${normalized.length} recent):\n` +
-                normalized
-                  .slice(0, 3)
-                  .map((m) => {
-                    const whoName = m.buyer_handle || m.sender || "Buyer";
-                    const snippet = (m.body || (m.offer_amount ? `Offered $${m.offer_amount}` : "")).slice(0, 140);
-                    return `- ${whoName}: "${snippet}"`;
-                  })
-                  .join("\n") +
-                "\nReply with what you want me to say back and I'll send it.";
+              ? `Checked your live ${CHANNEL_LABEL[ch]} inbox: no unanswered buyer messages or offers right now.`
+              : `Checked your live ${CHANNEL_LABEL[ch]} inbox (${normalized.length} recent) - all caught up, replies are already sent or queued.`;
           const sent = await sendSms(contact.phone as string, summary);
           if (sent.ok) {
             await admin.from("sms_messages").insert({

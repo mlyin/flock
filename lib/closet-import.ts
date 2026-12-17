@@ -734,6 +734,18 @@ export function normalizeSyncedMessages(
       externalId = String(raw.external_id);
     }
 
+    // Never reuse a thread_id as a message's external_id! Marketplaces like
+    // Facebook Messenger expose one thread URL per conversation, so copying
+    // thread_id into external_id causes follow-up buyer messages in the same
+    // thread to overwrite the first message row and inherit its old responded_at.
+    if (externalId && threadId) {
+      const extLow = externalId.toLowerCase().replace(/\/+$/, "");
+      const threadLow = threadId.toLowerCase().replace(/\/+$/, "");
+      if (extLow === threadLow || extLow.endsWith(`/${threadLow}`)) {
+        externalId = null;
+      }
+    }
+
     // Must have at least an explicit ID, message body, or offer amount.
     if (!externalId && !body && offerAmount === null) continue;
 

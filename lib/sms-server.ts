@@ -2444,10 +2444,10 @@ type BuyerQaResult = {
 };
 
 /**
- * Decide whether a non-offer buyer question (or local pickup / address request)
- * can be answered strictly from verified item facts and the seller's saved
- * street-only pickup address, and detect when a buyer confirms a specific
- * pickup date/time so Flock can automatically book it onto Google Calendar.
+ * Autonomously compose a buyer reply for marketplace messages (availability,
+ * sizing/fit/product questions, condition, shipping, local pickup address,
+ * and pickup time confirmations) so the seller never has to draft replies manually.
+ * Also detects confirmed pickup date/time to auto-book Google Calendar.
  */
 async function tryAnswerBuyerQuestion(
   item: ItemRow | null,
@@ -2457,6 +2457,7 @@ async function tryAnswerBuyerQuestion(
     buyerHandle?: string;
     itemTitleFallback?: string | null;
     pickupAddress?: string | null;
+    listingDescriptions?: string[];
     threadHistory?: Array<{ direction: string; body: string; received_at?: string | null }>;
   }
 ): Promise<BuyerQaResult> {
@@ -2481,12 +2482,12 @@ async function tryAnswerBuyerQuestion(
       canAnswer: {
         type: "boolean",
         description:
-          "True if the buyer's message is a local pickup/address/meetup request (when a Pickup address is provided), a pickup time confirmation, or a factual question directly answered by the provided item record. False for unrecorded item facts (measurements not listed, serial/receipt/purchase date not listed) or price negotiation below ask.",
+          "True for virtually ALL buyer messages expecting a response (availability, fit/sizing/specs/compatibility, condition, included items, shipping, local pickup/address, pickup time confirmation, or follow-up questions). Set false ONLY when the buyer sent a pure closing acknowledgment that needs no reply (e.g. 'Thanks!', 'Ok see you then' after pickup is already confirmed).",
       },
       reply: {
         type: "string",
         description:
-          "One or two short, friendly, plain sentences answering the buyer if canAnswer is true, else empty string. NEVER include any apartment/unit/suite/floor number and NEVER use em dashes.",
+          "One or two short, friendly, natural human sentences answering the buyer when canAnswer is true, else empty string. NEVER include any apartment/unit/suite/floor number and NEVER use em dashes.",
       },
       pickupConfirmed: {
         type: "boolean",
@@ -2503,6 +2504,11 @@ async function tryAnswerBuyerQuestion(
       },
     },
   } as const;
+
+  const listingBlock =
+    opts?.listingDescriptions && opts.listingDescriptions.length > 0
+      ? `Listing details:\n${opts.listingDescriptions.slice(0, 3).join("\n")}`
+      : null;
 
   const facts = [
     `Current local time: ${etNow.label}`,
@@ -2528,7 +2534,8 @@ async function tryAnswerBuyerQuestion(
         ]
           .filter(Boolean)
           .join("\n")
-      : `Listing title: ${opts?.itemTitleFallback ?? "Marketplace listing"} (no detailed item specs recorded; ONLY answer pickup address/time coordination and availability, set canAnswer=false for item-specific questions)`,
+      : `Listing title: ${opts?.itemTitleFallback ?? "Marketplace listing"}`,
+    listingBlock,
   ]
     .filter(Boolean)
     .join("\n");
@@ -2552,16 +2559,18 @@ async function tryAnswerBuyerQuestion(
     }>({
       model: GEMINI_FAST_MODEL,
       system:
-        "You automatically answer buyer messages on Facebook Marketplace, eBay, and resale apps using ONLY verified item facts and the seller's saved Pickup address. Be concise, polite, and natural (1-2 sentences). NEVER use em dashes ('—'). NEVER include any apartment, unit, suite, or floor number in any reply.\n" +
-        "LOCAL PICKUP RULES:\n" +
-        "1. If a Pickup address is set and the buyer asks for the address, asks where pickup is, or says they want to come pick it up (e.g. 'send me the address, I can pick it up tonight') WITHOUT naming a specific clock time yet: set canAnswer=true, pickupConfirmed=false, share ONLY the street address (mentioning outside the building entrance), and ask what time works for them.\n" +
-        "2. If the buyer names or confirms a concrete pickup date AND clock time (e.g. 'I can come at 7pm tonight', 'Tomorrow at 6:30 works', 'See you at 8pm'): set canAnswer=true, pickupConfirmed=true, compute exact pickupStartIso in Eastern Time using the provided Current local time and offset, and reply warmly confirming the time and street-only pickup address (and ask them to message when outside).\n" +
-        "3. You CAN answer availability ('Yes, still available!'), what is/isn't included (like original box, cables, accessories when stated in Notes), condition, flaws, and listed price.\n" +
-        "4. Never invent unrecorded facts (receipt, purchase date, serial number, unrecorded measurements) and never negotiate price below ask - set canAnswer=false for those.",
+        "You are an autonomous resale assistant replying directly to buyers on Facebook Marketplace, eBay, Depop, Vinted, Poshmark, and Mercari on the seller's behalf so the seller NEVER has to manually write responses. Be concise, warm, and natural (1-2 plain sentences). NEVER use em dashes ('—'). NEVER include any apartment, unit, suite, or floor number in any reply.\n" +
+        "AUTONOMOUS REPLY RULES:\n" +
+        "1. ALWAYS answer buyer questions directly (`canAnswer=true`). Only set `canAnswer=false` if the buyer sent a pure closing remark that needs no response (like 'Thanks!', 'Ok see you then' after a confirmed pickup).\n" +
+        "2. PRODUCT, SIZING & FIT QUESTIONS (e.g. 'Will this fit 5'3?', 'How does it run?', 'What specs does it have?'): Answer using the recorded item facts, listing details, AND real manufacturer/product knowledge (e.g. step-through bike standover & adjustable seatpost, standard sizing/specs). NEVER invent fake unit-specific claims (never make up a receipt, purchase date, fake original box/accessories not listed, or fake unrecorded size tag). If a unit-specific measurement or size sticker is not recorded in the listing, still reply right away warmly and honestly: share what IS true about the model/fit, and for local pickup invite them to come test/try it at the street-only Pickup address (or for shipped items, share what's listed and offer to grab an extra measurement if they'd like).\n" +
+        "3. LOCAL PICKUP RULES:\n" +
+        "   - If Pickup address is set and the buyer asks for pickup location/address or wants to come grab it WITHOUT a specific clock time yet: share ONLY the street address (outside the building entrance) and ask what time works for them (`pickupConfirmed=false`).\n" +
+        "   - If the buyer states or confirms a concrete pickup date AND clock time (e.g. '7pm tonight', 'Tomorrow at 6:30'): set `pickupConfirmed=true`, compute exact `pickupStartIso` in Eastern Time using Current local time and offset, and reply warmly confirming the time and street-only address.\n" +
+        "4. PRICE QUESTIONS WITHOUT AN OFFER: If a buyer asks 'lowest price?' or 'is price negotiable?', reply warmly inviting them to make an offer or quoting a light friendly nudge close to the listed price.",
       parts: [{ text: `${facts}${historyText}\n\nLatest buyer message: "${buyerText.slice(0, 500)}"` }],
       schema: schema as unknown as Record<string, unknown>,
-      maxOutputTokens: 400,
-      temperature: 0.1,
+      maxOutputTokens: 450,
+      temperature: 0.2,
     });
     const parsed = out.data;
     const cleanReply = parsed.reply
@@ -2625,6 +2634,40 @@ export async function processIncomingMessagesForSms(
   ]);
 
   if (!rows?.length) return 0;
+
+  const matchedItemIds = [
+    ...new Set(
+      rows
+        .map((r) => (r.items as { id?: string } | null)?.id)
+        .filter((id): id is string => Boolean(id))
+    ),
+  ];
+  const listingDetailsByItemId = new Map<string, string[]>();
+  if (matchedItemIds.length > 0) {
+    const { data: itemListings } = await admin
+      .from("listings")
+      .select("item_id, channel, title, description, price")
+      .eq("user_id", userId)
+      .in("item_id", matchedItemIds);
+    for (const l of (itemListings ?? []) as Array<{
+      item_id: string;
+      channel: Channel;
+      title: string | null;
+      description: string | null;
+      price: number | string | null;
+    }>) {
+      const parts = [
+        `[${CHANNEL_LABEL[l.channel] ?? l.channel}${l.price ? ` $${Number(l.price)}` : ""}]`,
+        l.title?.trim() || null,
+        l.description?.trim() ? `Description: ${l.description.trim().slice(0, 600)}` : null,
+      ].filter(Boolean);
+      if (parts.length > 1) {
+        const arr = listingDetailsByItemId.get(l.item_id) ?? [];
+        arr.push(parts.join(" - "));
+        listingDetailsByItemId.set(l.item_id, arr);
+      }
+    }
+  }
 
   let handled = 0;
 
@@ -2710,18 +2753,31 @@ export async function processIncomingMessagesForSms(
     const buyerHandle = (raw.buyer_handle as string | null) ?? (raw.sender as string | null) ?? "A buyer";
     const threadId = (raw.thread_id as string | null) ?? null;
 
-    // Skip if already answered or if a reply task for this message is already in flight/done.
-    if (raw.responded_at) continue;
-    const { data: existingReplyTask } = await admin
+    // Skip only if this message was answered AFTER it arrived, or a reply task is already in flight / sent for it.
+    const msgRecMs = raw.received_at ? Date.parse(String(raw.received_at)) : Number.NaN;
+    const msgRespMs = raw.responded_at ? Date.parse(String(raw.responded_at)) : Number.NaN;
+    const alreadyResponded =
+      Boolean(raw.responded_at) &&
+      (!Number.isFinite(msgRecMs) || !Number.isFinite(msgRespMs) || msgRespMs >= msgRecMs);
+    if (alreadyResponded) continue;
+
+    const { data: existingReplyTasks } = await admin
       .from("node_tasks")
-      .select("id")
+      .select("id, status, requested_at")
       .eq("user_id", userId)
       .eq("kind", "reply")
       .eq("message_id", raw.id)
       .in("status", ["queued", "running", "done"])
-      .limit(1)
-      .maybeSingle();
-    if (existingReplyTask?.id) continue;
+      .order("requested_at", { ascending: false })
+      .limit(3);
+    const hasCoveringReply = (
+      (existingReplyTasks ?? []) as Array<{ id: string; status: string; requested_at: string | null }>
+    ).some((t) => {
+      if (t.status === "queued" || t.status === "running") return true;
+      const reqMs = t.requested_at ? Date.parse(t.requested_at) : Number.NaN;
+      return !Number.isFinite(msgRecMs) || !Number.isFinite(reqMs) || reqMs >= msgRecMs;
+    });
+    if (hasCoveringReply) continue;
 
     // Find latest SMS session (for this item if matched, else latest active session for this phone).
     const sessionQuery = admin
@@ -2742,7 +2798,7 @@ export async function processIncomingMessagesForSms(
           : `your ${CHANNEL_LABEL[channel]} listing`;
       const amount = num(raw.offer_amount as number | string | null);
 
-      if (autoNegotiate && !amount && raw.body && pickupAddress) {
+      if (autoNegotiate && !amount && raw.body) {
         const threadHistory = await loadThreadHistory(channel, threadId, buyerHandle, raw.id as string);
         const qa = await tryAnswerBuyerQuestion(null, String(raw.body), {
           channel,
@@ -2778,6 +2834,8 @@ export async function processIncomingMessagesForSms(
           handled += 1;
           continue;
         }
+        // Pure closing remark (e.g. "Thanks!") needs no reply and shouldn't nag the seller.
+        continue;
       }
 
       if (session?.id) {
@@ -2806,48 +2864,103 @@ export async function processIncomingMessagesForSms(
 
     if (scored && scored.status === "open") {
       const verdict = judgeOffer(scored);
+      const askPrice = num(item.list_price);
+      const streetAddr = pickupAddress ? stripApartmentNumber(pickupAddress) : null;
 
-      // Auto-counter strictly above floor when enabled; accept/ask/decline always
-      // loop the seller in via SMS so binding sales never happen silently.
-      if (autoNegotiate && verdict.move === "counter" && verdict.counterAt != null) {
-        let replyText = `I can do $${verdict.counterAt.toFixed(0)} if that works for you.`;
-        if (geminiConfigured()) {
-          try {
-            const drafted = await draftReply(scored, verdict);
-            replyText = drafted.reply;
-          } catch {
-            // keep fallback
+      // Autonomous offer handling: counter or accept cleanly even when seller removed floors.
+      if (autoNegotiate) {
+        let autoMove: "counter" | "accept" | null = null;
+        let autoCounterAt: number | null = null;
+
+        if (verdict.move === "counter" && verdict.counterAt != null) {
+          autoMove = "counter";
+          autoCounterAt = verdict.counterAt;
+        } else if (verdict.move === "accept") {
+          autoMove = "accept";
+        } else if (verdict.move === "ask" && askPrice && askPrice > 0) {
+          if (scored.amount >= askPrice * 0.9) {
+            autoMove = "accept";
+          } else {
+            const rawCounter =
+              scored.amount >= askPrice * 0.6
+                ? Math.round(((scored.amount + askPrice) / 2) / 5) * 5
+                : Math.round((askPrice * 0.85) / 5) * 5;
+            const bounded = Math.min(askPrice, Math.max(scored.amount + 1, rawCounter));
+            autoMove = "counter";
+            autoCounterAt = bounded;
           }
         }
 
-        await queueReplyTask({
-          userId,
-          channel,
-          itemId: item.id,
-          itemTitle: item.title,
-          messageId: raw.id as string,
-          threadId,
-          buyerHandle,
-          replyText,
-          move: "counter",
-          counterAt: verdict.counterAt,
-          auto: true,
-        });
+        if (autoMove === "counter" && autoCounterAt != null) {
+          let replyText = `I can do $${autoCounterAt.toFixed(0)} if that works for you!`;
+          if (geminiConfigured() && verdict.move === "counter") {
+            try {
+              const drafted = await draftReply(scored, verdict);
+              replyText = drafted.reply.replace(/\s*—\s*/g, " - ");
+            } catch {
+              // keep fallback
+            }
+          }
 
-        await admin
-          .from("messages")
-          .update({
-            offer_status: "countered",
-            counter_amount: verdict.counterAt,
-          })
-          .eq("id", raw.id)
-          .eq("user_id", userId);
+          await queueReplyTask({
+            userId,
+            channel,
+            itemId: item.id,
+            itemTitle: item.title,
+            messageId: raw.id as string,
+            threadId,
+            buyerHandle,
+            replyText,
+            move: "counter",
+            counterAt: autoCounterAt,
+            auto: true,
+          });
 
-        handled += 1;
-        continue;
+          await admin
+            .from("messages")
+            .update({
+              offer_status: "countered",
+              counter_amount: autoCounterAt,
+            })
+            .eq("id", raw.id)
+            .eq("user_id", userId);
+
+          handled += 1;
+          continue;
+        }
+
+        if (autoMove === "accept") {
+          const replyText =
+            channel === "facebook" && streetAddr
+              ? `$${scored.amount.toFixed(0)} works for me! Pickup is at ${streetAddr} (outside the building entrance). What time works best for you?`
+              : `$${scored.amount.toFixed(0)} works for me, happy to accept!`;
+
+          await queueReplyTask({
+            userId,
+            channel,
+            itemId: item.id,
+            itemTitle: item.title,
+            messageId: raw.id as string,
+            threadId,
+            buyerHandle,
+            replyText,
+            move: "accept",
+            counterAt: null,
+            auto: true,
+          });
+
+          await admin
+            .from("messages")
+            .update({ offer_status: "accepted" })
+            .eq("id", raw.id)
+            .eq("user_id", userId);
+
+          handled += 1;
+          continue;
+        }
       }
 
-      // Escalate accept/decline/ask to the seller by SMS with full net-after-fees math.
+      // Only escalate offers manually when auto-negotiate is off or no ask/floor exists.
       if (session?.id) {
         await admin
           .from("sms_sessions")
@@ -2877,6 +2990,7 @@ export async function processIncomingMessagesForSms(
           channel,
           buyerHandle,
           pickupAddress,
+          listingDescriptions: listingDetailsByItemId.get(item.id) ?? [],
           threadHistory,
         });
         if (qa.canAnswer && qa.reply) {
@@ -2906,6 +3020,8 @@ export async function processIncomingMessagesForSms(
           handled += 1;
           continue;
         }
+        // Pure closing remark (e.g. "Thanks!") needs no reply and shouldn't nag the seller.
+        continue;
       }
 
       if (session?.id) {
@@ -3267,7 +3383,10 @@ async function runAgentTurn(
         offerAmount: num(m.offer_amount),
         body: m.body,
         receivedAt: m.received_at,
-        responded: Boolean(m.responded_at),
+        responded: Boolean(
+          m.responded_at &&
+            (!m.received_at || Date.parse(m.responded_at) >= Date.parse(m.received_at))
+        ),
       })),
     };
 
@@ -3745,16 +3864,25 @@ async function runAgentTurn(
         }
 
         if (!targetMsgId) {
-          const { data: latestUnreplied } = await admin
+          const { data: recentForUnreplied } = await admin
             .from("messages")
-            .select("id")
+            .select("id, received_at, responded_at")
             .eq("user_id", contact.user_id)
             .eq("direction", "incoming")
-            .is("responded_at", null)
             .order("received_at", { ascending: false })
-            .limit(1)
-            .maybeSingle();
-          if (latestUnreplied?.id) targetMsgId = latestUnreplied.id as string;
+            .limit(10);
+          const firstUnreplied = (
+            (recentForUnreplied ?? []) as Array<{
+              id: string;
+              received_at: string | null;
+              responded_at: string | null;
+            }>
+          ).find((m) => {
+            if (!m.responded_at) return true;
+            if (!m.received_at) return false;
+            return Date.parse(m.received_at) > Date.parse(m.responded_at);
+          });
+          if (firstUnreplied?.id) targetMsgId = firstUnreplied.id;
         }
 
         if (!targetMsgId) {

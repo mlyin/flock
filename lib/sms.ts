@@ -448,7 +448,7 @@ export function formatOfferSms(input: {
     return `${input.buyerHandle} offered $${input.offerAmount.toFixed(0)} on ${label} for ${input.itemTitle}${econ}. Want me to ${counterHint}, take it, or pass?`;
   }
   const snippet = (input.body ?? "").trim().slice(0, 180);
-  return `${input.buyerHandle} on ${label} (${input.itemTitle}): "${snippet}" — reply with your answer and I'll send it.`;
+  return `${input.buyerHandle} on ${label} (${input.itemTitle}): "${snippet}" (auto-reply is off, tell me if you want me to send a reply).`;
 }
 
 export function formatOnboardingPrompt(): string {
