@@ -168,3 +168,17 @@
   background: var(--brick-soft);
   color: var(--brick);
 }
+
+.ql-connect-nudge {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  font-size: 13px;
+  color: var(--ink-2);
+}

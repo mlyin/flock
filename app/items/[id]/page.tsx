@@ -16,6 +16,8 @@ import { LISTABLE } from "@/lib/listing";
 import { usd, shortDate, daysSince } from "@/lib/money";
 import { daysListedFor, fillReportsFor, getItem, signPhotos } from "@/lib/data";
 import { latestInference } from "@/lib/intake";
+import { isClothingCategory } from "@/lib/inference";
+import { recommendChannelsForGarment } from "@/lib/channel-recommend";
 import { houseSellingForUser } from "@/lib/house";
 import { currentUser, supabaseServer } from "@/lib/supabase/server";
 import { getNode } from "@/app/node-actions";
@@ -65,6 +67,18 @@ export default async function ItemPage({ params }: { params: Promise<{ id: strin
         ? houseState.connectedHouseChannels
         : [];
   const broadComps = compQuery(item, { narrow: false });
+  const rec = recommendChannelsForGarment({
+    title: item.title,
+    brand: item.brand,
+    category: item.category,
+    condition: item.condition,
+    department: null,
+    material: item.material,
+    estimatedPrice: item.list_price,
+    styleCode: item.style_code,
+  });
+  const isGeneralItem = rec.tier === "general_goods";
+  const isClothing = isClothingCategory(item.category);
 
   const fields = (inference?.fields ?? {}) as { questions?: string[] };
   const confidence = (inference?.confidence ?? {}) as Record<string, number>;
@@ -156,10 +170,23 @@ export default async function ItemPage({ params }: { params: Promise<{ id: strin
               <dt>Brand</dt>
               <dd>{item.brand ?? "—"}</dd>
             </div>
-            <div>
-              <dt>Size</dt>
-              <dd>{item.size ?? "—"}</dd>
-            </div>
+            {isClothing ? (
+              <div>
+                <dt>Size</dt>
+                <dd>{item.size ?? "—"}</dd>
+              </div>
+            ) : (
+              <div>
+                <dt>Category</dt>
+                <dd>{item.category || "—"}</dd>
+              </div>
+            )}
+            {!isClothing && item.style_code && (
+              <div>
+                <dt>Model</dt>
+                <dd>{item.style_code}</dd>
+              </div>
+            )}
             <div>
               <dt>Condition</dt>
               <dd>{item.condition}</dd>
@@ -196,6 +223,8 @@ export default async function ItemPage({ params }: { params: Promise<{ id: strin
             activeJobs={activeJobs}
             hasNode={hasNode}
             connectedChannels={connectedChannels}
+            recommendedChannels={rec.listableRecommended}
+            isGeneralItem={isGeneralItem}
             canOptInHouse={houseState.canOptIn}
             houseChannels={houseState.connectedHouseChannels}
             sold={Boolean(item.sale)}

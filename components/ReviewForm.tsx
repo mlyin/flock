@@ -78,19 +78,14 @@ export default function ReviewForm({
             ))}
           </select>
         </Field>
-        <Field name="size" label="Size" value={item.size} confidence={confidence.size} />
+        <Field name="size" label="Size (if applicable)" value={item.size} confidence={confidence.size} />
         {/* Free text on purpose. The generated CL-0001 is only a placeholder
-            for a garment with no code of its own — a real style code belongs
-            here, and StockX and GOAT are keyed on exactly that. */}
+            for an item with no code of its own — a real style or model code belongs
+            here, and eBay / StockX are keyed on exactly that. */}
         <Field name="sku" label="SKU" value={item.sku} />
-        {/* Split from SKU, which is Flock's own label for the garment. This is
-            the manufacturer's — printed on the inner tag, and the only thing
-            that finds the item in StockX's catalog. Conflating them meant the
-            code read off the tag was stored but never shown, and the field a
-            seller could see held "CL-0003", which matches nothing anywhere. */}
         <Field
           name="style_code"
-          label="Style code (from the tag)"
+          label="Model / style code"
           value={item.style_code}
           confidence={confidence.style_code}
         />

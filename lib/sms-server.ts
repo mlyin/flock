@@ -376,7 +376,7 @@ async function extractSellerCorrections(
       size: { type: "string", description: "Only if seller explicitly stated size, else empty string." },
       condition: { type: "string", enum: [...CONDITIONS, ""], description: "Only if seller explicitly stated condition." },
       department: { type: "string", enum: [...DEPARTMENTS, ""], description: "Only if seller stated men/women/unisex/kids." },
-      category: { type: "string", enum: [...CATEGORIES, ""], description: "Only if seller corrected garment category." },
+      category: { type: "string", enum: [...CATEGORIES, ""], description: "Only if seller corrected item category." },
       color: { type: "string", description: "Only if seller stated color, else empty string." },
       material: { type: "string", description: "Only if seller stated material, else empty string." },
       addFlaws: {
@@ -411,7 +411,7 @@ async function extractSellerCorrections(
     }>({
       model: GEMINI_FAST_MODEL,
       system:
-        "Extract ONLY facts explicitly stated in the seller's text message to update a resale garment listing. Leave every unmentioned field empty or 0. Never guess or invent facts.",
+        "Extract ONLY facts explicitly stated in the seller's text message to update a resale listing. Leave every unmentioned field empty or 0. Never guess or invent facts.",
       parts: [
         {
           text: [
@@ -455,14 +455,22 @@ async function extractSellerCorrections(
 
 /** Build plain-spoken Facebook Marketplace copy from the item record (no hashtags). */
 function buildFacebookCopy(item: ItemRow): { title: string; description: string } {
-  const titleParts = [item.brand, item.title, item.size ? `Size ${item.size}` : null].filter(Boolean);
+  const alreadyNamed =
+    item.brand && item.title
+      ? item.title.toLowerCase().includes(item.brand.toLowerCase())
+      : false;
+  const titleParts = [
+    !alreadyNamed ? item.brand : null,
+    item.title,
+    item.size ? `Size ${item.size}` : null,
+  ].filter(Boolean);
   const title = titleParts.join(" ").replace(/\s+/g, " ").trim().slice(0, 95) || item.title;
   const flaws = (item.flaws ?? []).filter(Boolean);
   const lines = [
     `${title} — ${item.condition} condition.`,
     item.color ? `Color: ${item.color}` : null,
     item.material ? `Material: ${item.material}` : null,
-    flaws.length ? `Flaws: ${flaws.join("; ")}.` : "No visible flaws noted.",
+    flaws.length ? `Flaws: ${flaws.join("; ")}.` : null,
     item.notes ? item.notes : null,
   ].filter(Boolean);
   return { title, description: lines.join("\n") };
@@ -549,13 +557,17 @@ async function draftAndQueueChannels(
         title = draft.grailed.title;
         description = draft.grailed.description;
         draftMeta = { price: draft.price };
+      } else if (channel === "poshmark") {
+        title = draft.poshmark.title;
+        description = draft.poshmark.description;
+        draftMeta = { price: draft.price };
       } else if (channel === "vinted" || channel === "mercari") {
         title = draft.vinted.title;
         description = draft.vinted.description;
         draftMeta = { price: draft.price };
       } else if (channel === "facebook") {
-        title = fb.title;
-        description = fb.description;
+        title = draft.facebook.title;
+        description = draft.facebook.description;
         draftMeta = { price: draft.price };
       }
     }
@@ -1371,8 +1383,13 @@ async function processMediaIntake(
       styleCode: x.style_code || null,
     });
 
-    const channels =
-      connectedSet.size === 0
+    const isGeneral = rec.tier === "general_goods";
+    const generalTargets: Channel[] = ["ebay", "facebook"];
+    if (connectedSet.has("mercari")) generalTargets.push("mercari");
+
+    const channels = isGeneral
+      ? generalTargets
+      : connectedSet.size === 0
         ? rec.listableRecommended
         : contact.default_channels?.length
           ? contact.default_channels
@@ -1435,15 +1452,17 @@ async function processMediaIntake(
     );
     const checkingComps = compsResult.queued > 0;
 
-    // Garment-driven marketplace recommendation: assume starting from scratch
+    // Item-driven marketplace recommendation: assume starting from scratch
     // when no Vault accounts are connected yet, or suggest missing best-fit apps.
     let vaultPrompt: string | null = null;
     if (connectedSet.size === 0) {
-      vaultPrompt = `${rec.headline}\nAssuming you're starting from scratch — say yes and I'll set up accounts on ${formatMarketplaceNames(rec.listableRecommended)} for you, or tell me which ones you already have and I'll send a 1-tap Google connect link.`;
+      const setupTargets = isGeneral ? (["ebay", "facebook"] as Channel[]) : rec.listableRecommended;
+      vaultPrompt = `${rec.headline}\nAssuming you're starting from scratch — say yes and I'll set up accounts on ${formatMarketplaceNames(setupTargets)} for you, or tell me which ones you already have and I'll send a 1-tap Google connect link.`;
     } else {
-      const missingRec = rec.listableRecommended.filter((c) => !connectedSet.has(c));
+      const checkList = isGeneral ? (["ebay", "facebook"] as Channel[]) : rec.listableRecommended;
+      const missingRec = checkList.filter((c) => !connectedSet.has(c));
       if (missingRec.length > 0) {
-        vaultPrompt = `${rec.headline} Want me to add ${formatMarketplaceNames(missingRec)} for this piece too?`;
+        vaultPrompt = `${rec.headline} Want me to connect ${formatMarketplaceNames(missingRec)} for this item too?`;
       }
     }
 

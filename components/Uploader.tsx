@@ -30,9 +30,9 @@ const EXT: Record<string, string> = {
 
 const SHOT_HINTS = [
   { min: 1, label: "Front" },
-  { min: 2, label: "Back" },
-  { min: 3, label: "Brand & size tag" },
-  { min: 4, label: "Flaws or close-up" },
+  { min: 2, label: "Back / Side" },
+  { min: 3, label: "Brand / Model / Tag" },
+  { min: 4, label: "Accessories or flaws" },
 ];
 
 function isHeicFile(file: File): boolean {
@@ -519,7 +519,7 @@ export default function Uploader({
             className={`studio-tab ${mode === "single" ? "studio-tab-active" : ""}`}
             onClick={() => setMode("single")}
           >
-            Single garment
+            Single item
             {singleCards.length > 0 && (
               <span className="studio-tab-count">{singleCards.length}/8</span>
             )}
@@ -583,13 +583,13 @@ export default function Uploader({
             {dragging
               ? "Drop photos to add them"
               : mode === "single"
-                ? "Snap or drop 1–8 photos of one garment"
-                : "Upload photos from multiple garments"}
+                ? "Snap or drop 1–8 photos of anything you want to sell"
+                : "Upload photos from multiple items"}
           </strong>
           <p>
             {mode === "single"
-              ? "Include front, back, size & brand tag, and any flaws. iPhone HEIC, JPEG, PNG & WebP supported."
-              : "Drop a full sourcing batch here, then select which shots belong to each garment below."}
+              ? "Include front, back/side, brand/model or tag, included accessories, and any flaws. iPhone HEIC, JPEG, PNG & WebP supported."
+              : "Drop a full sourcing batch here, then select which shots belong to each item below."}
           </p>
         </div>
 
@@ -801,7 +801,7 @@ export default function Uploader({
                   href={`/items/${studioSuccess.itemId}`}
                   className="studio-btn studio-btn-primary"
                 >
-                  Open garment →
+                  Open item →
                 </Link>
                 {hasReadyNode && studioSuccess.queued > 0 && (
                   <a
@@ -814,14 +814,14 @@ export default function Uploader({
                   </a>
                 )}
                 <Link href="/" className="studio-btn studio-btn-ghost">
-                  View closet
+                  View inventory
                 </Link>
                 <button
                   type="button"
                   className="studio-btn studio-btn-ghost"
                   onClick={() => setStudioSuccess(null)}
                 >
-                  Next garment
+                  Next item
                 </button>
               </div>
             </div>
@@ -893,12 +893,12 @@ export default function Uploader({
                         ? "Step 2 of 2 — Pricing, drafting copy & queueing across marketplaces…"
                         : actionPhase === "reviewing"
                           ? `Reading ${readySingleIds.length} photo${readySingleIds.length === 1 ? "" : "s"} & opening review…`
-                          : `Step 1 of 2 — Reading ${readySingleIds.length} photo${readySingleIds.length === 1 ? "" : "s"} & garment tag…`}
+                          : `Step 1 of 2 — Identifying ${readySingleIds.length} photo${readySingleIds.length === 1 ? "" : "s"}…`}
                     </strong>
                     <span className="studio-muted">
                       {actionPhase === "listing"
-                        ? "Writing tailored listings for eBay, Depop, Poshmark, Mercari, Grailed & more."
-                        : "Extracting brand, category, size, color, material, and condition."}
+                        ? "Writing tailored listings for eBay, Facebook Marketplace, Mercari, Depop & more."
+                        : "Extracting brand, model, category, condition, and market price."}
                     </span>
                   </div>
                 </div>
@@ -919,8 +919,8 @@ export default function Uploader({
                   </strong>
                   <span className="studio-muted">
                     {connectedChannels.length > 0
-                      ? `Creates 1 garment, drafts every channel & queues ${connectedChannels.length} connected marketplace${connectedChannels.length === 1 ? "" : "s"}.`
-                      : "Creates 1 garment with AI title, size, price & channel-ready copy for every marketplace."}
+                      ? `Creates 1 item, drafts copy & routes general goods to eBay/Facebook (or all connected apps for clothing).`
+                      : "Creates 1 item with AI title, category, price & channel-ready copy for every marketplace."}
                   </span>
                 </div>
 
@@ -932,9 +932,9 @@ export default function Uploader({
                     disabled={anyUploading || acting || readySingleIds.length === 0}
                   >
                     {actionPhase === "identifying"
-                      ? "Reading garment…"
+                      ? "Identifying item…"
                       : actionPhase === "listing"
-                        ? "Queueing everywhere…"
+                        ? "Queueing listings…"
                         : "Categorize & list everywhere ✨"}
                   </button>
 

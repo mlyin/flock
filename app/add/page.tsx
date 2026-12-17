@@ -61,8 +61,9 @@ export default async function AddStudioPage() {
         <div>
           <h1>Photo studio</h1>
           <p>
-            Snap or drop photos of a garment — Flock reads the tag, prices it, drafts every
-            marketplace, and queues your listings in one click.
+            Snap or drop photos of anything you want to sell — electronics, wellness gear, home
+            goods, or clothes. Flock identifies it, prices it, drafts copy, and routes it to the
+            best marketplaces in one click.
           </p>
         </div>
 
@@ -94,9 +95,10 @@ export default async function AddStudioPage() {
                 : "Finish connecting your recommended marketplace accounts"}
             </strong>
             <p>
-              No resale accounts yet? Upload a garment below and Flock will pick the highest-converting
-              platforms for that piece and spin up accounts with one click. Already sell on a few apps?
-              Connect them once with Google.
+              No resale accounts yet? Upload an item below and Flock will pick the highest-converting
+              platforms for it (eBay &amp; Facebook Marketplace for general items, plus fashion apps
+              for clothing) and spin up accounts with one click. Already sell on a few apps? Connect
+              them once with Google.
             </p>
           </div>
           <div className="studio-nudge-actions">
@@ -124,7 +126,7 @@ export default async function AddStudioPage() {
               Drafts waiting for review{" "}
               <span className="studio-num studio-muted">({unreviewed.length})</span>
             </h2>
-            <p>Open any piece to check its tag details, set a floor price, or publish.</p>
+            <p>Open any item to check details, set a floor price, or publish.</p>
           </div>
           <div className="studio-drafts-list">
             {unreviewed.map((item) => (

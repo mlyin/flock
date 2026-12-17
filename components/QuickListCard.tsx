@@ -41,6 +41,8 @@ export default function QuickListCard({
   activeJobs = [],
   hasNode,
   connectedChannels,
+  recommendedChannels = [],
+  isGeneralItem = false,
   canOptInHouse,
   houseChannels,
   sold = false,
@@ -54,6 +56,8 @@ export default function QuickListCard({
   activeJobs?: QuickListJob[];
   hasNode: boolean;
   connectedChannels: Channel[];
+  recommendedChannels?: Channel[];
+  isGeneralItem?: boolean;
   canOptInHouse: boolean;
   houseChannels: Channel[];
   sold?: boolean;
@@ -86,20 +90,26 @@ export default function QuickListCard({
     return () => clearInterval(timer);
   }, [inFlightJobs.length, router]);
 
-  const fillableDrafts = useMemo(
-    () =>
-      rows.filter(
-        (r): r is QuickListRow & { listingId: string } =>
-          r.channel !== "therealreal" &&
-          r.channel !== "stockx" &&
-          Boolean(r.listingId) &&
-          r.status === "draft" &&
-          !inFlightByChannel.has(r.channel) &&
-          CHANNEL_ACCESS[r.channel] !== "manual" &&
-          canFill(r.channel)
-      ),
-    [rows, inFlightByChannel]
-  );
+  const fillableDrafts = useMemo(() => {
+    const filtered = rows.filter(
+      (r): r is QuickListRow & { listingId: string } =>
+        r.channel !== "therealreal" &&
+        r.channel !== "stockx" &&
+        Boolean(r.listingId) &&
+        r.status === "draft" &&
+        !inFlightByChannel.has(r.channel) &&
+        CHANNEL_ACCESS[r.channel] !== "manual" &&
+        canFill(r.channel)
+    );
+    const rank = new Map<Channel, number>();
+    recommendedChannels.forEach((ch, idx) => rank.set(ch, idx));
+    return [...filtered].sort((a, b) => {
+      const ra = rank.get(a.channel) ?? 99;
+      const rb = rank.get(b.channel) ?? 99;
+      if (ra !== rb) return ra - rb;
+      return 0;
+    });
+  }, [rows, inFlightByChannel, recommendedChannels]);
 
   const liveRows = useMemo(
     () => rows.filter((r) => r.status === "live"),
@@ -108,12 +118,38 @@ export default function QuickListCard({
 
   const defaultSelected = useMemo(() => {
     const connectedSet = new Set(connectedChannels);
+    const recSet = new Set(recommendedChannels);
+    if (isGeneralItem && recommendedChannels.length > 0) {
+      const connectedRec = fillableDrafts.filter(
+        (r) => connectedSet.has(r.channel) && recSet.has(r.channel)
+      );
+      if (connectedRec.length > 0) return connectedRec.map((r) => r.channel);
+      const topGeneral = fillableDrafts.filter(
+        (r) => r.channel === "ebay" || r.channel === "facebook"
+      );
+      if (topGeneral.length > 0) return topGeneral.map((r) => r.channel);
+    }
     const connected = fillableDrafts.filter((r) => connectedSet.has(r.channel));
     if (connected.length > 0) return connected.map((r) => r.channel);
     return fillableDrafts.map((r) => r.channel);
-  }, [fillableDrafts, connectedChannels]);
+  }, [fillableDrafts, connectedChannels, recommendedChannels, isGeneralItem]);
 
   const [picked, setPicked] = useState<Channel[]>(defaultSelected);
+
+  const missingPriorityChannels = useMemo(() => {
+    const connectedSet = new Set(connectedChannels);
+    const liveSet = new Set(liveRows.map((r) => r.channel));
+    const priority: Channel[] = isGeneralItem
+      ? ["ebay", "facebook"]
+      : recommendedChannels.slice(0, 2);
+    return priority.filter(
+      (ch) =>
+        !connectedSet.has(ch) &&
+        !liveSet.has(ch) &&
+        ch !== "therealreal" &&
+        ch !== "stockx"
+    );
+  }, [connectedChannels, liveRows, isGeneralItem, recommendedChannels]);
 
   const suggestedPrice =
     comps && typeof comps.suggested === "number" && comps.suggested > 0
@@ -350,6 +386,24 @@ export default function QuickListCard({
           )}
         </div>
       )}
+
+      {!sold &&
+        !needsAccountConnect &&
+        missingPriorityChannels.length > 0 && (
+          <div className="ql-connect-nudge">
+            <span>
+              {isGeneralItem
+                ? "General item — best sold on eBay & Facebook Marketplace."
+                : "Top recommended marketplace not connected yet."}
+            </span>
+            <Link
+              href={`/vault?connect=${missingPriorityChannels.join(",")}&wizard=1`}
+              className="ql-link-btn"
+            >
+              Connect {missingPriorityChannels.map((c) => CHANNEL_LABEL[c]).join(" & ")} →
+            </Link>
+          </div>
+        )}
 
       {feedback && inFlightJobs.length === 0 && (
         <p

@@ -79,7 +79,11 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     ? (await admin.storage.from("photos").createSignedUrls(paths, 1800)).data ?? []
     : [];
 
-  const draft = (listing.draft ?? {}) as { tags?: string[]; specifics?: Record<string, string> };
+  const draft = (listing.draft ?? {}) as {
+    tags?: string[];
+    specifics?: Record<string, string>;
+    category?: string;
+  };
 
   return json({
     id: listing.id,
@@ -89,13 +93,14 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     status: listing.status,
     title: listing.title,
     description: listing.description,
-    // Fall back to the item's asking price. Listings are drafted the moment a
-    // garment is identified, which is before anyone has priced it — so the row
+    // Fall back to the item's asking price. Listings are drafted the moment an
+    // item is identified, which is before anyone has priced it — so the row
     // carries 0 until it's re-drafted, and a marketplace form filled with 0 is
     // rejected outright ("Please insert a valid price"). The item's own price
     // is the truer answer and it's already here.
     price: Number(listing.price) || Number((item as { list_price?: number } | null)?.list_price ?? 0),
     shipping_price: Number(listing.shipping_price),
+    category: draft.category ?? null,
     tags: draft.tags ?? [],
     specifics: draft.specifics ?? {},
     item: item

@@ -116,10 +116,10 @@ async function fileAsItem(
   return { ok: true, itemId: item.id, sku: item.sku };
 }
 
-/** Photos in, blank garment out. No model call, no API key needed. */
+/** Photos in, blank item out. No model call, no API key needed. */
 export async function createItemByHand(photoIds: string[]) {
   return fileAsItem(photoIds, {
-    title: "Untitled garment",
+    title: "Untitled item",
     category: "Other",
     condition: "good",
     flaws: [],
@@ -205,7 +205,7 @@ export async function identifyAndDraft(photoIds: string[]): Promise<IdentifyOutc
       .maybeSingle(),
     estimateMarketPrice(
       {
-        title: x.title || "Garment",
+        title: x.title || "Item",
         brand: x.brand || null,
         category: x.category || null,
         size: x.size || null,
@@ -270,7 +270,7 @@ export async function identifyAndDraft(photoIds: string[]): Promise<IdentifyOutc
               ? Math.round(x.price_high_usd)
               : Math.round(fallbackEst * 1.25),
           suggested: fallbackEst,
-          reasoning: "Initial resale estimate from garment photos.",
+          reasoning: "Initial resale estimate from item photos.",
           source: "vision_estimate" as const,
         }
       : null;

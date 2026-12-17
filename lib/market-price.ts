@@ -137,7 +137,7 @@ export async function estimateMarketPrice(
   const itemSummary = describeItemForMarketPricing(item);
 
   const prompt = [
-    "Search real secondhand resale sold and active listing prices across eBay, Poshmark, Depop, Mercari, and Grailed for this garment:",
+    "Search real secondhand resale sold and active listing prices across eBay, Facebook Marketplace, Mercari, Poshmark, Depop, and Grailed for this item:",
     itemSummary,
     "",
     "Return ONLY valid compact JSON (no extra commentary outside JSON):",
@@ -146,7 +146,7 @@ export async function estimateMarketPrice(
     "Rules:",
     "- `prices`: 4 to 12 real USD resale prices found in search results for comparable items in similar condition.",
     "- `low`: realistic quick-sale price in USD (integer).",
-    "- `suggested`: realistic asking price in USD to list at today (integer), accounting for condition and any flaws.",
+    "- `suggested`: realistic asking price in USD to list at today (integer), accounting for condition, included accessories, and any flaws.",
     "- `high`: top-end asking price in USD for clean comps (integer).",
     "- `reasoning`: 1–2 concise sentences summarizing the real comps found across platforms.",
   ].join("\n");

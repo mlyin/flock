@@ -1,7 +1,35 @@
 import { describe, expect, it } from "vitest";
-import { recommendChannelsForGarment } from "./channel-recommend";
+import { isGeneralGoodsItem, recommendChannelsForGarment } from "./channel-recommend";
 
 describe("recommendChannelsForGarment", () => {
+  it("routes general wellness/electronics like a Therabody Mask strictly to eBay, Facebook Marketplace & Mercari", () => {
+    const res = recommendChannelsForGarment({
+      brand: "Therabody",
+      title: "Therabody TheraFace Mask LED Light Therapy Device",
+      category: "Beauty & Wellness",
+      condition: "excellent",
+      estimatedPrice: 380,
+    });
+    expect(isGeneralGoodsItem({ title: "Therabody TheraFace Mask", category: "Accessories" })).toBe(true);
+    expect(res.tier).toBe("general_goods");
+    expect(res.recommended).toEqual(["ebay", "facebook", "mercari"]);
+    expect(res.recommended).not.toContain("depop");
+    expect(res.recommended).not.toContain("poshmark");
+    expect(res.recommended).not.toContain("grailed");
+  });
+
+  it("routes electronics and home appliances to eBay + Facebook Marketplace first", () => {
+    const res = recommendChannelsForGarment({
+      brand: "Sony",
+      title: "Sony WH-1000XM5 Wireless Noise Canceling Headphones",
+      category: "Electronics",
+      condition: "good",
+      estimatedPrice: 210,
+    });
+    expect(res.tier).toBe("general_goods");
+    expect(res.recommended.slice(0, 2)).toEqual(["ebay", "facebook"]);
+  });
+
   it("recommends luxury channels for high-value designer items", () => {
     const res = recommendChannelsForGarment({
       brand: "Prada",

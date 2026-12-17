@@ -30,10 +30,10 @@ export const CHANNEL_BRIEF: Record<
   poshmark:
     "Warm and personal, the way Poshmark's own sellers write. Styling suggestions land well here and so does saying why you loved it. Measurements still matter — Poshmark buyers ask for them constantly, so putting them in saves a conversation.",
   facebook:
-    "Local and plain-spoken. Most Marketplace buyers are nearby and skimming on a phone, so lead with what it is, the size and the condition in the first line. No hashtags, no marketplace slang. Mention if you'd meet up.",
+    "Local and plain-spoken. Most Marketplace buyers are nearby and skimming on a phone, so lead with what it is, the exact model or size, the condition, and what's included (box, charger, accessories) in the first line. No hashtags, no marketplace slang. Mention local pickup or shipping.",
   therealreal:
     "Written for an authenticator, not a buyer. The RealReal writes its own copy — this is the intake description, so it should read like a condition report: brand, exact model or line if known, material, measurements, and every flaw stated plainly. Understating wear here gets an item rejected on arrival.",
-  ebay: "Keyword-dense and literal. Buyers arrive by search, so the title carries brand, garment, size, colour, and any collectible detail. No slang, no personality.",
+  ebay: "Keyword-dense and literal. Buyers arrive by search, so the title carries brand, exact product/model name, key spec or size, colour, and condition detail. No slang, no personality.",
   depop: "Conversational and scroll-stopping. Buyers browse a feed, so lead with the vibe and the fit. Lowercase is normal. Never sound like a catalogue.",
   vinted: "Plain and practical. A clear product name and a straight description of what arrives. Vinted buyers are bargain-minded and read carefully — measurements and honest wear notes matter more than atmosphere.",
   grailed: "Written for people who know the piece. Name the era, the model, the fabric if it is notable. Measurements are expected, not optional. Never oversell — this audience punishes hype and rewards accuracy.",
@@ -62,25 +62,32 @@ const SCHEMA = {
         title: {
           type: "string",
           description:
-            "Maximum 80 characters — eBay truncates past that. Front-load brand and garment type; include size and colour if they fit. No ALL CAPS, no punctuation padding.",
+            "Maximum 80 characters — eBay truncates past that. Front-load brand and exact product/model name; include key spec, size, or colour if they fit. No ALL CAPS, no punctuation padding.",
         },
         description: {
           type: "string",
           description:
-            "Plain paragraphs. Condition and every flaw stated explicitly — undisclosed flaws cause returns. Include measurements as placeholders like [chest: __] for the seller to fill.",
+            "Plain paragraphs. State condition, every flaw, and what is included (charger, box, accessories if mentioned in notes) explicitly — undisclosed flaws cause returns. Only include clothing measurement placeholders like [chest: __] if the item is actually clothing.",
         },
-        category: { type: "string", description: "The eBay category path you'd expect, e.g. 'Clothing > Men > Coats & Jackets'." },
+        category: {
+          type: "string",
+          description:
+            "The real eBay category path for this item, e.g. 'Health & Beauty > Skin Care > Anti-Aging Products', 'Consumer Electronics > Portable Audio', or 'Clothing > Men > Coats & Jackets'.",
+        },
         specifics: {
           type: "object",
           additionalProperties: false,
           required: ["Brand", "Size", "Colour", "Material", "Type", "Department"],
           properties: {
             Brand: { type: "string" },
-            Size: { type: "string" },
+            Size: { type: "string", description: "Clothing size or product size/capacity; empty string if not applicable." },
             Colour: { type: "string" },
             Material: { type: "string" },
             Type: { type: "string" },
-            Department: { type: "string", description: "Men, Women, Unisex, or Kids — say Unisex if genuinely unclear." },
+            Department: {
+              type: "string",
+              description: "For clothing: Men, Women, Unisex, or Kids. Empty string for non-clothing items.",
+            },
           },
         },
       },
@@ -121,11 +128,11 @@ const SCHEMA = {
       additionalProperties: false,
       required: ["title", "description"],
       properties: {
-        title: { type: "string", description: "Short, plain-spoken local title (brand, garment, size)." },
+        title: { type: "string", description: "Short, plain-spoken local title (brand, product/model, key detail or size)." },
         description: {
           type: "string",
           description:
-            "Plain-spoken, mobile-friendly, no hashtags. Lead with item, size, and condition; state every flaw clearly.",
+            "Plain-spoken, mobile-friendly, no hashtags. Lead with what the item is, condition, and included accessories/box (or size for clothing); state every flaw clearly and note local pickup / shipping.",
         },
       },
     },
@@ -173,20 +180,20 @@ const SCHEMA = {
   },
 } as const;
 
-const SYSTEM = `You write listings for a secondhand clothing seller.
+const SYSTEM = `You write resale listings for a seller listing anything — electronics, beauty & wellness devices, home & kitchen gear, sports equipment, collectibles, furniture, or secondhand clothing.
 
-You are given one garment's record. Produce tailored copy for eBay, Depop, Poshmark, Facebook Marketplace, Vinted, and Grailed, plus a price range.
+You are given one item's record. Produce tailored copy for eBay, Facebook Marketplace, Depop, Poshmark, Vinted, and Grailed, plus a price range.
 
 - Disclose every flaw in every description. A returned item costs the seller far more than a slightly lower price.
-- Never invent facts. If the record has no material, don't guess one into the copy — write around it.
+- Never invent facts, accessories, or garment measurements. If the item is NOT clothing (e.g. a Therabody mask, electronics, home appliance), NEVER mention clothing fit, department, or [chest: __] / [pit to pit: __] placeholders.
 - eBay: ${CHANNEL_BRIEF.ebay}
+- Facebook: ${CHANNEL_BRIEF.facebook}
 - Depop: ${CHANNEL_BRIEF.depop}
 - Poshmark: ${CHANNEL_BRIEF.poshmark}
-- Facebook: ${CHANNEL_BRIEF.facebook}
 - Vinted: ${CHANNEL_BRIEF.vinted}
 - Grailed: ${CHANNEL_BRIEF.grailed}
 
-On price: you have no sold-comp data, only the garment and your own sense of the resale market. Say so in the reasoning rather than implying more confidence than you have. A seller who knows the number is a guess will check it; one who thinks it's data won't.`;
+On price: you have no sold-comp data, only the item record and your own sense of the resale market. Say so in the reasoning rather than implying more confidence than you have. A seller who knows the number is a guess will check it; one who thinks it's data won't.`;
 
 export type ListingItem = {
   title: string;

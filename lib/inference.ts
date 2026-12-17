@@ -47,10 +47,32 @@ export const MODEL = MODEL_CAREFUL;
 const EDGE_FAST = 1100;
 const EDGE_CAREFUL = 2000;
 
-export const CATEGORIES = [
+export const CLOTHING_CATEGORIES = [
   "Outerwear", "Denim", "Tops", "Knitwear", "Shirts", "Sweats", "Fleece",
-  "Trousers", "Dresses", "Activewear", "Footwear", "Accessories", "Other",
+  "Trousers", "Dresses", "Activewear", "Footwear", "Accessories",
 ] as const;
+
+export const GENERAL_CATEGORIES = [
+  "Electronics",
+  "Beauty & Wellness",
+  "Home & Kitchen",
+  "Sports & Fitness",
+  "Collectibles & Toys",
+  "Gaming",
+  "Cameras & Audio",
+  "Tools & Gear",
+  "Furniture",
+  "Other",
+] as const;
+
+export const CATEGORIES = [
+  ...CLOTHING_CATEGORIES,
+  ...GENERAL_CATEGORIES,
+] as const;
+
+export function isClothingCategory(category?: string | null): boolean {
+  return CLOTHING_CATEGORIES.includes(category as (typeof CLOTHING_CATEGORIES)[number]);
+}
 
 export const CONDITIONS = ["nwt", "excellent", "good", "fair"] as const;
 
@@ -79,8 +101,8 @@ export type Extraction = {
   swatch: string;
   material: string;
   material_primary: (typeof MATERIALS)[number];
-  /** Gates category matching on Grailed and Vinted — see the schema note. */
-  department: (typeof DEPARTMENTS)[number];
+  /** Gates category matching on Grailed and Vinted; empty string for non-clothing items. */
+  department: (typeof DEPARTMENTS)[number] | "";
   condition: (typeof CONDITIONS)[number];
   era: string;
   flaws: string[];
@@ -109,7 +131,8 @@ export const COLORS = [
 export const MATERIALS = [
   "Cotton", "Polyester", "Wool", "Cashmere", "Linen", "Silk", "Denim",
   "Leather", "Nylon", "Acrylic", "Viscose", "Elastane", "Fleece", "Velvet",
-  "Satin", "Suede", "Corduroy", "Other",
+  "Satin", "Suede", "Corduroy", "Plastic", "Metal", "Glass", "Wood",
+  "Silicone", "Ceramic", "Other",
 ] as const;
 
 /** Who the garment is cut for. Gates category matching on Grailed and Vinted. */
@@ -135,29 +158,30 @@ const SCHEMA = {
     title: {
       type: "string",
       description:
-        "A listing title a reseller would write: brand, garment, and any defining detail. No filler words like 'Vintage' unless the piece genuinely is.",
+        "A listing title a reseller would write: brand, exact model/product name, and any defining detail (color, capacity, generation, or size if relevant). No filler words like 'Vintage' unless it genuinely is.",
     },
     brand: {
       type: "string",
       description:
-        "ONLY if you can read it on a tag, label, or woven logo in a photo. Never infer a brand from styling, silhouette, or fabric. Empty string if no brand is legible.",
+        "ONLY if you can read it on the product, box, tag, label, or unmistakable logo in a photo. Never guess an unlabelled brand. Empty string if no brand is legible.",
     },
     category: { type: "string", enum: [...CATEGORIES] },
     size: {
       type: "string",
-      description: "As printed on the tag (S, 34x32, UK 8, 42). Empty string if no size tag is visible.",
+      description:
+        "Size, dimensions, or capacity printed on the item/box/tag (e.g. 'M', '34x32', '256GB', '14-inch', 'One Size'). Empty string for non-sized general items or when not visible.",
     },
     style_code: {
       type: "string",
       description:
-        "The manufacturer's style, model or article code printed on the inner tag — e.g. FOA404323, CV1738-100, 4501-234. Empty string unless it is PRINTED AND LEGIBLE in a photo. Never construct or guess one: this code is used to match catalog marketplaces, and a wrong code ships the wrong product to an authenticator.",
+        "Manufacturer model, part, or style code printed on the item, box, or tag — e.g. THERA-01, A2931, FOA404323, CV1738-100. Empty string unless PRINTED AND LEGIBLE in a photo. Never construct or guess one.",
     },
     sizes: {
       type: "object",
       additionalProperties: false,
       required: ["intl", "us", "uk", "eu", "jp", "numeric"],
       description:
-        "Every size system PRINTED ON THE TAG, each as an empty string if that system is not shown. Tags routinely carry several — XL beside US 42 beside EU 54 — and marketplaces each ask for a different one, so recording only the first throws away the answer to the others. Never convert between systems: a conversion is a guess, and a buyer who orders on a guessed size sends it back.",
+        "For clothing/footwear: every size system PRINTED ON THE TAG, empty string if not shown. For non-clothing items (electronics, wellness devices, home goods, etc.), leave all six fields as empty strings.",
       properties: {
         intl: { type: "string", description: "XS, S, M, L, XL, XXL." },
         us: { type: "string", description: "US sizing, e.g. 8, 34x32, 10.5." },
@@ -171,53 +195,59 @@ const SCHEMA = {
       type: "string",
       enum: [...FITS, ""],
       description:
-        "How the garment is cut, from its proportions in the photo — shoulder seam placement, body width against length, sleeve volume. Empty string when the garment is bagged, folded, or otherwise not showing its shape. This is a claim a buyer acts on, so guessing costs a return.",
+        "Clothing only: how a garment is cut from its proportions. Always empty string for non-clothing items or when a garment is bagged/folded.",
     },
-    color: { type: "string", description: "How a seller would describe it — 'faded black', 'British tan'." },
+    color: { type: "string", description: "How a seller would describe it — 'matte white', 'faded black', 'space gray'." },
     color_primary: {
       type: "string",
       enum: [...COLORS],
       description:
-        "The single closest colour from the list. This one gets matched against marketplace dropdowns, so it must come from the list even when the real colour sits between two — an approximate match fills the field, an exact phrase nobody lists leaves it empty.",
+        "The single closest colour from the list. This one gets matched against marketplace dropdowns, so it must come from the list even when the real colour sits between two.",
     },
     swatch: { type: "string", description: "Hex code approximating the dominant colour, e.g. #7A5C37." },
-    material: { type: "string", description: "From the care label if legible, otherwise your read of the fabric." },
+    material: {
+      type: "string",
+      description: "Primary material/build (e.g. 'silicone and matte ABS plastic', 'brushed aluminum', '100% cotton').",
+    },
     material_primary: {
       type: "string",
       enum: [...MATERIALS],
       description:
-        "The dominant fibre, from the list. A blend takes whichever fibre leads the care label. Other only when nothing fits.",
+        "The single closest primary material from the list (e.g. Silicone, Plastic, Metal, Cotton). Other only when nothing fits.",
     },
     department: {
       type: "string",
-      enum: [...DEPARTMENTS],
+      enum: [...DEPARTMENTS, ""],
       description:
-        "Who the garment is cut for, from the tag section, the cut, or the sizing convention. This gates category matching: Grailed opens with Menswear or Womenswear and has no neutral option, and a Vinted search for a garment type returns mostly men's rows. Say unisex when it genuinely is, never as a hedge — an honest unisex still matches, a hedged one puts a women's garment in Men's.",
+        "Clothing/wearables only: women, men, unisex, or kids. Always empty string for non-clothing general goods (electronics, wellness devices, home/kitchen, tools, furniture, collectibles).",
     },
     condition: {
       type: "string",
       enum: [...CONDITIONS],
       description:
-        "nwt = tags attached. excellent = no visible wear. good = light wear, no significant damage. fair = obvious flaws that must be disclosed.",
+        "nwt = brand new / sealed / tags attached. excellent = open-box or like-new with no visible wear. good = light normal wear, fully functional, no significant damage. fair = obvious flaws, scuffs, or missing parts that must be disclosed.",
     },
-    era: { type: "string", description: "Only if a tag design or construction detail dates it. Empty string otherwise." },
+    era: { type: "string", description: "Release year, generation, or vintage era if clearly identifiable. Empty string otherwise." },
     flaws: {
       type: "array",
       items: { type: "string" },
       description:
-        "Every visible defect, each specific enough to write into a listing: 'fraying at left cuff', not 'some wear'. Empty array if genuinely clean.",
+        "Every visible defect, scratch, dent, stain, or missing component: 'light scuff on left temple', not 'some wear'. Empty array if genuinely clean.",
     },
     questions: {
       type: "array",
       items: { type: "string" },
       description:
-        "What you could not determine and need the seller to check in person. Ask about anything you scored below 0.7. Empty array only if you are confident about everything.",
+        "Practical questions the seller should verify in person (e.g. working/power-on status, whether charger/box/accessories are included for electronics/wellness gear, or missing brand/size for clothing). Never ask clothing questions about non-clothing items.",
     },
-    notes: { type: "string", description: "Anything that affects value and doesn't belong in another field." },
+    notes: {
+      type: "string",
+      description: "Included accessories, original box/packaging, key specs/features visible in the photos, or anything that affects resale value.",
+    },
     estimated_price_usd: {
       type: "number",
       description:
-        "Realistic US secondhand resale asking price in whole USD (eBay/Poshmark/Depop/Grailed market value) accounting for brand, style, material, and condition. Always provide your best realistic integer estimate (e.g. 25, 45, 75).",
+        "Realistic US secondhand resale asking price in whole USD (eBay / Facebook Marketplace / Mercari market value) accounting for brand, model, included accessories, and condition. Always provide your best realistic integer estimate.",
     },
     price_low_usd: {
       type: "number",
@@ -238,17 +268,18 @@ const SCHEMA = {
   },
 } as const;
 
-const SYSTEM = `You identify secondhand clothing from photographs so it can be resold.
+const SYSTEM = `You identify secondhand items of ANY kind from photographs so they can be resold on marketplaces like eBay, Facebook Marketplace, Mercari, Depop, and Poshmark.
 
-You are looking at one physical garment, photographed once or more. Typically one photo shows the garment and another shows its brand or care tag.
+You may be looking at electronics, beauty & wellness devices (e.g. Therabody TheraFace Mask, Dyson, LED masks, massage guns), home & kitchen appliances, sports & fitness gear, gaming consoles, cameras/audio, collectibles, furniture, OR clothing and footwear.
 
-Be accurate rather than complete. An empty field the seller fills in themselves costs them ten seconds; a wrong brand or a missed flaw costs them a return, a bad review, or a listing priced at half what it's worth.
+Be accurate rather than complete. An empty field the seller fills in themselves costs them ten seconds; a wrong brand, wrong model, or missed flaw costs them a return or a listing priced at half what it's worth.
 
-- Brand comes from a tag, label, or woven logo you can actually read. A garment that "looks like Carhartt" is not Carhartt.
-- Report every flaw you can see. Sellers get burned by the ones nobody disclosed.
-- Read EVERY size on the tag, not just the first. A tag showing "XL / US 42 / EU 54" fills three fields, and different marketplaces ask for different ones.
-- Score your confidence honestly. A 0.5 you flag is far more useful than a 0.9 you invented.
-- Anything you scored below 0.7 becomes a question for the seller, who has the garment in their hands and can check.`;
+- Brand and model name come from the product, box, label, or unmistakable logo you can actually see. Never invent a brand or model number.
+- Pick the right general category (Electronics, Beauty & Wellness, Home & Kitchen, Sports & Fitness, Cameras & Audio, Gaming, Collectibles & Toys, Tools & Gear, Furniture) for non-clothing items — NEVER force a non-clothing item into Accessories or Outerwear.
+- For non-clothing items: leave clothing-only fields (fit, department, sizes) empty, list visible accessories/packaging (charger, stand, box, manual) in notes, and only ask practical questions (working condition, included charger/accessories) — never ask for garment size or fit.
+- For clothing/footwear: read EVERY size printed on the tag (e.g. "XL / US 42 / EU 54") and note flaws clearly.
+- Report every visible scratch, dent, stain, or wear mark honestly.
+- Score your confidence honestly. Anything critical you scored below 0.7 becomes a brief question for the seller.`;
 
 const MEDIA: Record<string, string> = {
   ".jpg": "image/jpeg",
@@ -301,14 +332,17 @@ const CRITICAL = ["brand", "size", "condition"] as const;
 const ESCALATE_BELOW = 0.7;
 
 function needsCarefulRead(x: Extraction): string | null {
-  for (const field of CRITICAL) {
+  const fieldsToCheck: readonly (typeof CRITICAL)[number][] = isClothingCategory(x.category)
+    ? CRITICAL
+    : (["brand", "condition"] as const);
+  for (const field of fieldsToCheck) {
     const score = x.confidence?.[field];
     if (typeof score === "number" && score < ESCALATE_BELOW) {
       return `${field} scored ${score.toFixed(2)}`;
     }
   }
-  // A tag was photographed and no brand came out of it — exactly the case the
-  // big model at full resolution exists for.
+  // A tag/product was photographed and no brand came out of it — exactly the case
+  // the stronger model at full resolution exists for.
   if (!x.brand) return "no brand read";
   return null;
 }
@@ -326,7 +360,7 @@ async function readOnce(
     });
   }
   parts.push({
-    text: "Identify this garment. Leave fields empty rather than guessing, and turn every uncertainty into a question.",
+    text: "Identify this item for resale (could be electronics, wellness/beauty gear, home goods, collectibles, or clothing). Leave inapplicable fields empty rather than guessing, and turn real uncertainties into short questions.",
   });
 
   const out = await generateGeminiJson<Extraction>({

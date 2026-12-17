@@ -10,11 +10,11 @@ import type { FillJobStatus } from "./nodes";
 
 /** Default cross-list channels for SMS intake (driven by the Gemini pixel-clicking worker). */
 export const DEFAULT_SMS_CHANNELS: Channel[] = [
-  "depop",
-  "facebook",
   "ebay",
-  "poshmark",
+  "facebook",
   "mercari",
+  "depop",
+  "poshmark",
   "vinted",
   "grailed",
 ];
@@ -456,5 +456,5 @@ export function formatHelpSms(opts: { vaultUrl?: string | null; connectedCount?:
   if (!opts.connectedCount && opts.vaultUrl) {
     return `Hey! Just text me photos of anything you want to sell, or tell me which marketplaces you use so I can get them linked up in your encrypted Vault:\n${opts.vaultUrl}`;
   }
-  return "Just text me like normal — send photos of clothes to list, ask to change prices or check what's live, or let me know when something sells.";
+  return "Just text me like normal — send photos of anything you want to sell, ask to change prices or check what's live, or let me know when something sells.";
 }

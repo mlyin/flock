@@ -22,6 +22,7 @@ import {
   recommendChannelsForGarment,
   type GarmentChannelRecommendation,
 } from "@/lib/channel-recommend";
+import { houseSellingForUser } from "@/lib/house";
 
 export type AnalyzePhotosOutcome =
   | {
@@ -2349,6 +2350,8 @@ export async function categorizeAndListItems(
   let categorized = 0;
   let failed = 0;
   const readyIds: string[] = [];
+  const generalIds: string[] = [];
+  const otherIds: string[] = [];
   let firstTitle: string | undefined;
   let firstAsk: number | null | undefined;
   let firstRec: GarmentChannelRecommendation | undefined;
@@ -2358,6 +2361,11 @@ export async function categorizeAndListItems(
     if (res.ok) {
       categorized++;
       readyIds.push(id);
+      if (res.recommendation.tier === "general_goods") {
+        generalIds.push(id);
+      } else {
+        otherIds.push(id);
+      }
       if (!firstRec) {
         firstTitle = res.title;
         firstAsk = res.askPrice;
@@ -2369,10 +2377,62 @@ export async function categorizeAndListItems(
   }
 
   if (readyIds.length === 0) {
-    return { ok: false, error: "Couldn't categorize the selected garments." };
+    return { ok: false, error: "Couldn't categorize the selected items." };
   }
 
-  const q = await queueFillsForItems(readyIds, opts?.channels);
+  let queued = 0;
+  let skipped = 0;
+  let queueError: string | undefined;
+
+  if (opts?.channels && opts.channels.length > 0) {
+    const q = await queueFillsForItems(readyIds, opts.channels);
+    queued = q.queued;
+    skipped = q.skipped;
+    if (!q.ok) queueError = q.error;
+  } else {
+    const [{ data: vaultRows }, houseState] = await Promise.all([
+      supabase
+        .from("vault_credentials")
+        .select("channel, session_status")
+        .eq("user_id", user.id),
+      houseSellingForUser(user.id),
+    ]);
+    const ownConnected = ((vaultRows ?? []) as Array<{ channel: Channel; session_status: string }>)
+      .filter((v) => v.session_status === "connected")
+      .map((v) => v.channel);
+    const connectedChannels =
+      ownConnected.length > 0
+        ? ownConnected
+        : houseState.enabled
+          ? houseState.connectedHouseChannels
+          : [];
+    const connectedSet = new Set(connectedChannels);
+
+    if (generalIds.length > 0) {
+      const generalAllowed: Channel[] = ["ebay", "facebook", "mercari"];
+      const connectedGeneral = generalAllowed.filter((c) => connectedSet.has(c));
+      if (connectedGeneral.length > 0) {
+        const q = await queueFillsForItems(generalIds, connectedGeneral);
+        queued += q.queued;
+        skipped += q.skipped;
+        if (!q.ok) queueError = q.error;
+      } else {
+        queueError =
+          "Best on eBay & Facebook Marketplace — connect eBay or Facebook Marketplace below to list this item.";
+      }
+    }
+
+    if (otherIds.length > 0) {
+      const q = await queueFillsForItems(
+        otherIds,
+        connectedChannels.length > 0 ? connectedChannels : undefined
+      );
+      queued += q.queued;
+      skipped += q.skipped;
+      if (!q.ok && !queueError) queueError = q.error;
+    }
+  }
+
   const comps = await queueAutoCompsForItemIds(user.id, readyIds, {
     source: "web_categorize",
   });
@@ -2382,9 +2442,9 @@ export async function categorizeAndListItems(
     ok: true,
     categorized,
     failed,
-    queued: q.queued,
-    skipped: q.skipped,
-    queueError: !q.ok ? q.error : undefined,
+    queued,
+    skipped,
+    queueError,
     compsQueued: comps.queued,
     title: firstTitle,
     askPrice: firstAsk,

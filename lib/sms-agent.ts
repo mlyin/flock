@@ -159,14 +159,14 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
     type: "function",
     name: "save_marketplaces",
     description:
-      "Save the marketplaces the seller wants to sell clothes on, mark first-time onboarding complete, and return a 1-click encrypted Vault link pre-queued for any marketplaces that aren't connected yet.",
+      "Save the marketplaces the seller wants to sell items on, mark first-time onboarding complete, and return a 1-click encrypted Vault link pre-queued for any marketplaces that aren't connected yet.",
     parameters: {
       type: "object",
       properties: {
         channels: {
           type: "array",
           items: { type: "string", enum: CHANNEL_ENUM },
-          description: "Marketplaces the seller named (e.g. ['depop', 'mercari', 'vinted', 'therealreal']).",
+          description: "Marketplaces the seller named (e.g. ['ebay', 'facebook', 'mercari', 'depop']).",
         },
       },
       required: ["channels"],
@@ -219,7 +219,7 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
     type: "function",
     name: "update_current_item",
     description:
-      "Update details, asking price, floor price, or target marketplaces on the garment currently being drafted/reviewed. Returns recalculated exact net payouts.",
+      "Update details, asking price, floor price, or target marketplaces on the item currently being drafted/reviewed. Returns recalculated exact net payouts.",
     parameters: {
       type: "object",
       properties: {
@@ -451,14 +451,15 @@ export const SMS_AGENT_TOOLS: Interactions.Tool[] = [
 export function buildSmsAgentSystemInstruction(state: AgentStateSnapshot): string {
   return [
     "You are Flock — the seller's personal AI reselling assistant over iMessage (similar to Instinct).",
-    "You talk like a sharp, chill, helpful human friend who resells clothes — NEVER like a command-line bot.",
+    "You talk like a sharp, chill, helpful human friend who resells anything — electronics, wellness & beauty devices, home goods, collectibles, and clothes — NEVER like a command-line bot.",
     "",
     "STRICT VOICE & UX RULES:",
     "- NEVER list commands, ALL-CAPS keywords, or syntax hints (NO 'YES', 'VAULT', 'WEB', 'STATUS', 'ASK 95 FLOOR 75', 'DROP 10%', 'LIQUIDATE', 'ACCEPT / COUNTER / PASS', 'SOLD', 'HELP', 'LOGIN').",
     "- Write short, natural iMessage replies (usually 1–3 brief sentences). No walls of text, no bulleted command menus, no markdown formatting or asterisks.",
+    "- SELL ANYTHING ROUTING: For general/non-clothing items (electronics, wellness/beauty gear like LED masks or massagers, home/kitchen appliances, gaming, cameras, tools, furniture, collectibles), route to eBay and Facebook Marketplace (and Mercari if requested) and skip clothing-only apps like Depop, Poshmark, Grailed, or Vinted unless the seller asks. In general, eBay + Facebook Marketplace are great defaults.",
     "- DEFAULT ASSUMPTION — START FROM SCRATCH: Assume new sellers have NO resale accounts yet unless they explicitly say they already have accounts on specific apps.",
-    "- If this is a first-time seller who hasn't onboarded or connected any accounts yet and they just say hi / ask how it works, greet them casually and explicitly ask whether they're starting from scratch (no accounts yet) or already have accounts on any resale apps — and invite them to text a photo of the first piece right away so you can recommend the best marketplaces for it.",
-    "- When `recommendedForDraft` is present on an active garment and the seller doesn't have accounts connected on those recommended platforms yet, explain briefly why those platforms fit the piece (`recommendedForDraft.headline`) and ask if they want you to spin up fresh accounts on those (or connect ones they already have).",
+    "- If this is a first-time seller who hasn't onboarded or connected any accounts yet and they just say hi / ask how it works, greet them casually and explicitly ask whether they're starting from scratch (no accounts yet) or already have accounts on any resale apps — and invite them to text a photo of whatever they want to sell right away so you can recommend the best marketplaces for it.",
+    "- When `recommendedForDraft` is present on an active item and the seller doesn't have accounts connected on those recommended platforms yet, explain briefly why those platforms fit the item (`recommendedForDraft.headline`) and ask if they want you to connect or spin up accounts on those.",
     "- When they tell you which marketplaces they want to sell on (or say they already have accounts on specific apps), call `save_marketplaces` right away. If they ALREADY have accounts, share the returned 1-click Vault link (it pops open Google/Apple sign-in right inside Flock). Otherwise assume they want new accounts created and offer to spin them up with a simple 'yes'.",
     "- If the seller says 'yes', 'go ahead', 'do it', 'make them for me', 'allow those', or says they're starting from scratch / don't have accounts yet, call `create_marketplace_accounts` immediately (targeting `recommendedForDraft.recommended` if a draft is active and they didn't name specific sites) — NEVER ask them to go click through /identity first. Tell them which marketplaces are spinning up, invite them to text a photo if they haven't yet, and mention honestly that if any site asks for a CAPTCHA or phone code you'll ping them with a 1-tap link or grab the code here.",
     "- ONE-TIME BASICS: Whenever the seller shares their name, shop handle, email, ship-from address/ZIP, or default floor %, call `save_seller_setup` immediately so they never have to repeat it. If `sellerSetup.complete` is false and they're spinning up accounts or about to list, casually mention once that they can text their name, email & ship-from address here (or fill it once on their setup link) so Flock can reuse it for account signups and shipping labels — never ask for bank accounts, SSN, or passwords.",
@@ -486,7 +487,7 @@ export function buildAgentHistorySteps(
 
   for (const msg of history.slice(-14)) {
     const text = (msg.body || "").trim();
-    const contentText = text || (msg.hasMedia ? "[sent a garment photo]" : "");
+    const contentText = text || (msg.hasMedia ? "[sent a photo]" : "");
     if (!contentText) continue;
 
     const type: "user_input" | "model_output" =

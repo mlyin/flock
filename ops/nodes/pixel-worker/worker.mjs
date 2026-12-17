@@ -849,20 +849,31 @@ async function handleFillJob(context, job) {
 
   try {
     const item = payload.item || {};
+    const channelHint =
+      payload.channel === "ebay"
+        ? "eBay steps: on 'Tell us what you're selling', enter the exact Title/product name in the search box and search. Either pick the exact matching catalog item or click 'Continue without match' and select the matching product category (use Suggested marketplace category if provided; NEVER pick Clothing unless the item is actually clothing). Select Condition, continue to the listing form, attach staged photos, fill required Item Specifics (skip clothing-only specifics if blank), set Buy It Now price and Description."
+        : payload.channel === "facebook"
+          ? "Facebook Marketplace steps: on 'Item for sale', click Add Photos once to attach all staged photos, then fill Title, Price, Category (pick the closest Facebook category dropdown such as Health & beauty, Electronics, Home goods, Sporting goods, or Clothing), Condition (New / Used - Like New / Used - Good / Used - Fair), and Description. Skip clothing-only fields unless this item is clothing. Click Next if prompted so you reach the final review/Publish screen, then stop before clicking Publish."
+          : null;
     const prompt = [
       `Create a resale listing on ${payload.channel} using visual pixel clicks.`,
       `Title: ${payload.title}`,
       `Price: $${payload.price}`,
       item.brand ? `Brand: ${item.brand}` : "Brand: unbranded (never guess a wrong brand)",
+      item.style_code ? `Model / style code: ${item.style_code}` : null,
       item.department ? `Department: ${item.department}` : null,
-      item.category ? `Category: ${item.category}` : null,
+      item.category ? `Item category: ${item.category}` : null,
+      payload.category ? `Suggested marketplace category: ${payload.category}` : null,
       item.size ? `Size: ${item.size}` : null,
       item.color ? `Color: ${item.color}` : null,
-      item.material ? `Material: ${item.material}` : null,
+      item.material && !/^(other|none|n\/a)$/i.test(String(item.material).trim())
+        ? `Material: ${item.material}`
+        : null,
       item.condition ? `Condition: ${item.condition}` : null,
       Array.isArray(item.flaws) && item.flaws.length ? `Flaws: ${item.flaws.join("; ")}` : "Flaws: none",
       `Description:\n${payload.description}`,
       `Photos: ${staged.files.length} files staged. Click Upload/Add Photos once to attach them automatically.`,
+      channelHint,
       "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then continue creating the listing.",
       "If 2FA SMS/email code, CAPTCHA, or missing Vault login blocks you, stop and reply: BLOCKED: <reason>.",
       job.autoSubmit

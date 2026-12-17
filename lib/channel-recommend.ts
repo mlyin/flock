@@ -1,13 +1,16 @@
 import type { Channel } from "./fees";
+import { GENERAL_CATEGORIES, isClothingCategory } from "./inference";
 import { VAULT_CHANNEL_SHORT, formatMarketplaceNames } from "./vault";
 
 /**
- * Pure, deterministic garment-aware marketplace recommender.
+ * Pure, deterministic item-aware marketplace recommender.
  *
  * Given what Gemini identified from the seller's photos (brand, category,
  * condition, department, material, estimated ask price), recommends the
- * highest-converting marketplaces to enable/create accounts on — with plain
- * human reasons rather than forcing new sellers to guess from 10 logos.
+ * highest-converting marketplaces to enable/create accounts on — routing
+ * general goods (electronics, wellness/beauty like Therabody, home, gear,
+ * collectibles) directly to eBay + Facebook Marketplace (plus Mercari) and
+ * routing clothing/sneakers/luxury to their best-fit platforms.
  */
 
 export type GarmentRecommendInput = {
@@ -22,6 +25,7 @@ export type GarmentRecommendInput = {
 };
 
 export type RecommendationTier =
+  | "general_goods"
   | "luxury"
   | "sneakers_hype"
   | "streetwear_vintage"
@@ -30,15 +34,44 @@ export type RecommendationTier =
 
 export type GarmentChannelRecommendation = {
   tier: RecommendationTier;
-  /** Ordered list of 4–5 best-fit marketplaces (highest priority first). */
+  /** Ordered list of best-fit marketplaces (highest priority first). */
   recommended: Channel[];
   /** Self-listable subset (excludes consignment-only like The RealReal). */
   listableRecommended: Channel[];
   /** Short human explanation for each recommended marketplace. */
   reasons: Partial<Record<Channel, string>>;
-  /** Single crisp sentence summarizing why these platforms fit this garment. */
+  /** Single crisp sentence summarizing why these platforms fit this item. */
   headline: string;
 };
+
+const GENERAL_GOODS_SIGNAL =
+  /\b(therabody|theraface|theragun|dyson|airwrap|supersonic|airpods|iphone|ipad|macbook|apple\s*watch|sony|bose|sennheiser|nintendo|playstation|ps5|xbox|steam\s*deck|garmin|oura|whoop|fitbit|peloton|hyperice|normatec|kitchenaid|breville|vitamix|nespresso|ninja|roomba|roborock|sonos|gopro|canon|nikon|fujifilm|leica|dji|lego|pokemon|funko|led\s*mask|face\s*mask|light\s*therapy|massager|skincare|beauty\s*device|hair\s*dryer|curler|straightener|headphones?|earbuds?|speakers?|monitors?|laptops?|tablets?|consoles?|controllers?|cameras?|lenses?|drones?|projectors?|keyboards?|mice|mouse|routers?|appliances?|vacuums?|espresso|coffee\s*maker|blenders?|fryers?|scooters?|bicycles?|bikes?|dumbbells?|kettlebells?|treadmills?|furniture|chairs?|desks?|lamps?|sofas?|tables?|drills?|power\s*tools?|electronics?|gadgets?|wellness)\b/i;
+
+const EXPLICIT_NON_CLOTHING_CATEGORIES = new Set<string>(
+  GENERAL_CATEGORIES.filter((c) => c !== "Other")
+);
+
+export function isGeneralGoodsItem(input: GarmentRecommendInput): boolean {
+  const cat = (input.category ?? "").trim();
+  if (EXPLICIT_NON_CLOTHING_CATEGORIES.has(cat)) return true;
+
+  const combined = [input.brand, input.title, input.category, input.material]
+    .filter(Boolean)
+    .join(" ");
+  if (GENERAL_GOODS_SIGNAL.test(combined)) return true;
+
+  // If category is explicitly "Other" (or unset) and has no clothing signals,
+  // treat as general goods rather than clothing.
+  if (cat === "Other" && !isClothingCategory(cat)) {
+    const hasClothingWord =
+      /\b(shirt|tee|t-?shirt|hoodie|sweater|jacket|coat|jeans|denim|pants|trousers|dress|skirt|shorts|sneakers?|shoes?|boots?|bag|handbag|purse|hat|cap|beanie|scarf|belt|sunglasses|leggings?|blouse|cardigan|blazer|vest|suit|polo|crewneck|pullover|fleece|parka|puffer|flannel)\b/i.test(
+        combined
+      );
+    if (!hasClothingWord) return true;
+  }
+
+  return false;
+}
 
 const LUXURY_BRANDS =
   /\b(chanel|gucci|prada|louis\s*vuitton|hermes|hermès|bottega\s*veneta|loewe|saint\s*laurent|ysl|dior|balenciaga|celine|céline|fendi|burberry|moncler|rick\s*owens|the\s*row|maison\s*margiela|margiela|acne\s*studios|miu\s*miu|valentino|givenchy|goyard|cartier|rolex|van\s*cleef|brunello\s*cucinelli|loro\s*piana|thom\s*browne|yohji\s*yamamoto|comme\s*des\s*garcons|issey\s*miyake|dries\s*van\s*noten|lemaire|toteme|khaite)\b/i;
@@ -110,7 +143,12 @@ export function recommendChannelsForGarment(
 
   let tier: RecommendationTier = "everyday";
 
-  if (isLuxury) {
+  if (isGeneralGoodsItem(input)) {
+    tier = "general_goods";
+    add("ebay", "Largest national search audience for electronics, wellness gear & general items");
+    add("facebook", "0% local pickup fee — fast cash sales nearby for gadgets, home & wellness");
+    add("mercari", "Strong nationwide shipped marketplace for general goods & beauty devices");
+  } else if (isLuxury) {
     tier = "luxury";
     if (mens && !womens) {
       add("grailed", "Top buyer pool for men's designer & archival pieces");
@@ -154,15 +192,11 @@ export function recommendChannelsForGarment(
     add("ebay", "Broad search demand across all sizes");
   } else {
     tier = "everyday";
+    add("ebay", "Largest search audience for exact models, sizes & brands");
+    add("facebook", "0% local pickup fee — fast local cash sales with no shipping hassle");
     add("depop", "0% US seller fee — keep more of every sale");
     add("poshmark", "Strong everyday apparel audience & easy flat-rate shipping");
-    add("ebay", "Largest search audience for exact sizes & brands");
     add("mercari", "Fast local & shipped offers on everyday items");
-    if (isBulky || (price !== null && price < 30)) {
-      add("facebook", "0% local pickup fee saves shipping on bulky or lower-price items");
-    } else {
-      add("vinted", "0% seller fee — you keep 100% of your ask");
-    }
   }
 
   const recommended = picks.slice(0, 5);
@@ -175,6 +209,7 @@ export function recommendChannelsForGarment(
       : "";
 
   const headlineByTier: Record<RecommendationTier, string> = {
+    general_goods: `Best fit for this item: eBay and Facebook Marketplace (plus Mercari) — skips clothing-only apps and gives you national search + 0% local pickup.`,
     luxury: `Designer/high-value piece — ${topNames} give you the strongest authentication trust and top payout.`,
     sneakers_hype: `Sneaker/hype fit — ${topNames} have the highest collector demand and fastest sell-through${feeBonus}.`,
     streetwear_vintage: `Streetwear/vintage fit — ${topNames} convert fastest for this style${feeBonus}.`,
