@@ -744,11 +744,19 @@ async function runPixelLoop(
 
   try {
     if (!skipNavigate && startUrl) {
-      await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
+      await page.bringToFront().catch(() => {});
+      await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 25_000 }).catch(async () => {
+        if (page.url() === "about:blank") {
+          await page.goto(startUrl, { waitUntil: "commit", timeout: 15_000 }).catch(() => {});
+        }
+      });
       await page.waitForTimeout(2500);
     }
 
-    const firstShot = (await page.screenshot({ type: "png" })).toString("base64");
+    await page.bringToFront().catch(() => {});
+    const firstShot = (
+      await page.screenshot({ type: "png", animations: "disabled", timeout: 20_000 })
+    ).toString("base64");
     const trace = [];
 
     let interaction = await ai.interactions.create({
@@ -819,7 +827,9 @@ async function runPixelLoop(
           };
         }
 
-        const shot = (await page.screenshot({ type: "png" })).toString("base64");
+        const shot = (
+          await page.screenshot({ type: "png", animations: "disabled", timeout: 20_000 })
+        ).toString("base64");
         functionResponses.push({
           type: "function_result",
           name: call.name,
@@ -1763,6 +1773,9 @@ async function handleNodeTask(context, task) {
       body: JSON.stringify({ ok: false, status: "failed", error: `Unsupported task kind: ${task.kind}` }),
     });
   } catch (err) {
+    if (page.url() === "about:blank") {
+      await page.close().catch(() => {});
+    }
     await api(`/api/ext/tasks/${task.id}`, {
       method: "POST",
       headers: { "content-type": "application/json" },

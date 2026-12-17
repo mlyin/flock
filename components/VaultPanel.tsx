@@ -452,7 +452,7 @@ export default function VaultPanel({
                         type="button"
                         className="button button-quiet vault-btn"
                         disabled={pending}
-                        onClick={() => setModalChannels([ch])}
+                        onClick={() => handleBrowserSso(ch)}
                       >
                         Open cloud browser
                       </button>
