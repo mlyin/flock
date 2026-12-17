@@ -340,3 +340,63 @@ export async function recordFinalizedPickup(input: {
     pickupAddress: safeAddress,
   };
 }
+
+/**
+ * Push any upcoming confirmed `pickup_events` that have not yet been written
+ * to Google Calendar (for example, right after a seller connects Google Calendar).
+ */
+export async function syncUnsyncedPickupsForUser(userId: string): Promise<number> {
+  const admin = supabaseAdmin();
+  const recentCutoff = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+  const { data: pending } = await admin
+    .from("pickup_events")
+    .select("id, channel, buyer_handle, item_title, pickup_address, scheduled_at, duration_minutes, notes")
+    .eq("user_id", userId)
+    .eq("status", "confirmed")
+    .is("google_event_id", null)
+    .gte("scheduled_at", recentCutoff)
+    .order("scheduled_at", { ascending: true })
+    .limit(20);
+
+  if (!pending?.length) return 0;
+
+  let synced = 0;
+  for (const row of pending) {
+    const start = new Date(row.scheduled_at as string);
+    if (Number.isNaN(start.getTime())) continue;
+    const ch = row.channel as Channel;
+    const chLabel = CHANNEL_LABEL[ch] ?? ch;
+    const safeAddress = stripAptFromAddress((row.pickup_address as string) || "2244 Jackson Ave");
+    const title = `Pickup: ${row.item_title} (${row.buyer_handle})`;
+    const description = [
+      `Buyer: ${row.buyer_handle} on ${chLabel}`,
+      `Item: ${row.item_title}`,
+      `Location: ${safeAddress} (building entrance only)`,
+      row.notes ? `Notes: ${row.notes}` : null,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const gcal = await createGoogleCalendarEventForUser({
+      userId,
+      title,
+      description,
+      location: safeAddress,
+      start,
+      durationMinutes: Number(row.duration_minutes ?? 30) || 30,
+    });
+    if (gcal.ok) {
+      await admin
+        .from("pickup_events")
+        .update({
+          google_event_id: gcal.eventId || null,
+          google_event_link: gcal.htmlLink ?? null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", row.id)
+        .eq("user_id", userId);
+      synced += 1;
+    }
+  }
+  return synced;
+}

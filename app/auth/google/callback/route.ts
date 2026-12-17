@@ -1,6 +1,9 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextResponse, type NextRequest } from "next/server";
-import { saveGoogleCalendarConnection } from "@/lib/google-calendar";
+import {
+  saveGoogleCalendarConnection,
+  syncUnsyncedPickupsForUser,
+} from "@/lib/google-calendar";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -107,27 +110,65 @@ export async function GET(request: NextRequest) {
   }
 
   const supabase = await supabaseServer();
-  const { data: signedIn, error: signInErr } = await supabase.auth.signInWithIdToken({
-    provider: "google",
-    token: tokenJson.id_token,
-    nonce: parsed.rawNonce,
-  });
-
-  if (signInErr) {
-    return fail(signInErr.message);
-  }
-
   const targetUrl = new URL(safeNext, url.origin);
-  if (parsed.calendar && signedIn?.user?.id) {
-    if (tokenJson.refresh_token) {
-      const saved = await saveGoogleCalendarConnection({
-        userId: signedIn.user.id,
-        email: signedIn.user.email ?? null,
-        refreshToken: tokenJson.refresh_token,
+
+  // When connecting Google Calendar from an already signed-in Flock session,
+  // attach the chosen Google account (even if it uses a different Gmail like
+  // stochasticmatt@gmail.com) to the CURRENT Flock user without switching accounts.
+  if (parsed.calendar) {
+    const { data: currentAuth } = await supabase.auth.getUser();
+    let targetUserId = currentAuth?.user?.id ?? null;
+    let calendarEmail: string | null = null;
+    try {
+      const jwtPart = tokenJson.id_token.split(".")[1];
+      if (jwtPart) {
+        const claims = JSON.parse(Buffer.from(jwtPart, "base64url").toString("utf8")) as {
+          email?: string;
+        };
+        if (typeof claims.email === "string" && claims.email.trim()) {
+          calendarEmail = claims.email.trim().toLowerCase();
+        }
+      }
+    } catch {
+      // fall back to signed-in email below
+    }
+
+    if (!targetUserId) {
+      const { data: signedIn, error: signInErr } = await supabase.auth.signInWithIdToken({
+        provider: "google",
+        token: tokenJson.id_token,
+        nonce: parsed.rawNonce,
       });
-      targetUrl.searchParams.set("calendar", saved.ok ? "connected" : "error");
-    } else {
-      targetUrl.searchParams.set("calendar", "no_refresh_token");
+      if (signInErr) return fail(signInErr.message);
+      targetUserId = signedIn?.user?.id ?? null;
+      if (!calendarEmail) calendarEmail = signedIn?.user?.email ?? null;
+    }
+
+    if (targetUserId) {
+      if (tokenJson.refresh_token) {
+        const saved = await saveGoogleCalendarConnection({
+          userId: targetUserId,
+          email: calendarEmail ?? currentAuth?.user?.email ?? null,
+          refreshToken: tokenJson.refresh_token,
+        });
+        if (saved.ok) {
+          await syncUnsyncedPickupsForUser(targetUserId).catch(() => 0);
+          targetUrl.searchParams.set("calendar", "connected");
+        } else {
+          targetUrl.searchParams.set("calendar", "error");
+        }
+      } else {
+        targetUrl.searchParams.set("calendar", "no_refresh_token");
+      }
+    }
+  } else {
+    const { error: signInErr } = await supabase.auth.signInWithIdToken({
+      provider: "google",
+      token: tokenJson.id_token,
+      nonce: parsed.rawNonce,
+    });
+    if (signInErr) {
+      return fail(signInErr.message);
     }
   }
 
