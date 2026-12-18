@@ -779,6 +779,7 @@ async function runPixelLoop(
     skipNavigate = false,
     detectPublishedUrl = false,
     maxSteps = MAX_STEPS,
+    initialScrollY = 0,
   }
 ) {
   await page.setViewportSize(VIEWPORT);
@@ -811,6 +812,11 @@ async function runPixelLoop(
     }
 
     await page.bringToFront().catch(() => {});
+    if (initialScrollY > 0) {
+      await page.mouse.move(Math.round(VIEWPORT.width / 2), Math.round(VIEWPORT.height / 2)).catch(() => {});
+      await page.mouse.wheel(0, initialScrollY).catch(() => {});
+      await page.waitForTimeout(600);
+    }
     const firstShot = (
       await page.screenshot({ type: "png", animations: "disabled", timeout: 20_000 })
     ).toString("base64");
@@ -1726,6 +1732,7 @@ async function handleNodeTask(context, task) {
         channel: task.channel,
         allowVaultSignIn: true,
         allowAutoPublish: true,
+        initialScrollY: isPriceChange && task.channel === "vinted" && vintedItemId ? 1100 : 0,
       });
 
       if (signal.kind === "done") {
