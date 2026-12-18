@@ -778,6 +778,7 @@ async function runPixelLoop(
     allowAutoDelist = false,
     skipNavigate = false,
     detectPublishedUrl = false,
+    detectEditSave = false,
     maxSteps = MAX_STEPS,
     initialScrollY = 0,
   }
@@ -884,6 +885,25 @@ async function runPixelLoop(
         if (detectPublishedUrl && channel && PUBLISHED_RE[channel]?.test(curUrl)) {
           return {
             signal: { kind: "published", url: curUrl },
+            trace,
+            currentUrl: curUrl,
+            photosAttached,
+          };
+        }
+
+        // Early win for direct /edit reprices (e.g. Vinted /items/<id>/edit):
+        // once Save redirects back to the live listing URL, return immediately
+        // without taking a post-save screenshot of product photos.
+        if (
+          detectEditSave &&
+          startUrl &&
+          /\/edit(?:$|[?#])/i.test(startUrl) &&
+          !/\/edit(?:$|[?#])/i.test(curUrl) &&
+          !isAuthLikeUrl(curUrl) &&
+          (!channel || PUBLISHED_RE[channel]?.test(curUrl))
+        ) {
+          return {
+            signal: { kind: "done", summary: `saved (${curUrl})` },
             trace,
             currentUrl: curUrl,
             photosAttached,
@@ -1703,7 +1723,9 @@ async function handleNodeTask(context, task) {
             `New target price: $${price}`,
             "Steps: open the listing's Edit / Revise form (on eBay Seller Hub click Edit or the inline Buy It Now price cell for the matching row -> update Buy It Now price to $" +
               price +
-              " -> Save/Revise; on Facebook Marketplace click '...' or Edit listing -> update Price -> Update; on Depop Selling Hub open the matching item -> Edit -> update Price -> Save; on Vinted/Poshmark/Mercari/Grailed click Edit -> update Price -> Save).",
+              " -> Save/Revise; on Facebook Marketplace click '...' or Edit listing -> update Price -> Update; on Depop Selling Hub open the matching item -> Edit -> update Price -> Save; on Vinted you are ALREADY on the direct /edit page scrolled to the Pricing section, so do NOT scroll up to the photos: simply replace the Price input with " +
+              price +
+              ", scroll down to the Save button, and click Save; on Poshmark/Mercari/Grailed click Edit -> update Price -> Save).",
             "If the listing is ALREADY priced at $" + price + ", reply immediately: DONE: price updated to $" + price,
             "Do NOT delete the listing or remove photos - only change the price to $" + price + " and save.",
             "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then finish updating the price.",
@@ -1732,7 +1754,8 @@ async function handleNodeTask(context, task) {
         channel: task.channel,
         allowVaultSignIn: true,
         allowAutoPublish: true,
-        initialScrollY: isPriceChange && task.channel === "vinted" && vintedItemId ? 1100 : 0,
+        detectEditSave: isPriceChange && task.channel === "vinted" && Boolean(vintedItemId),
+        initialScrollY: isPriceChange && task.channel === "vinted" && vintedItemId ? 1200 : 0,
       });
 
       if (signal.kind === "done") {
