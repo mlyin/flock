@@ -158,8 +158,8 @@ const INBOX_URL = {
   depop: "https://www.depop.com/messages/",
   facebook: "https://www.facebook.com/messages/t/",
   ebay: "https://www.ebay.com/cnt/ViewMessage",
-  poshmark: "https://poshmark.com/news",
-  mercari: "https://www.mercari.com/mypage/messages/",
+  poshmark: "https://poshmark.com/news/offer",
+  mercari: "https://www.mercari.com/mypage/",
   grailed: "https://www.grailed.com/users/messages",
   vinted: "https://www.vinted.com/inbox",
   vestiaire: "https://us.vestiairecollective.com/my-account/messages/",
@@ -209,6 +209,18 @@ function isInboxWatcherUrl(rawUrl) {
       return true;
     }
     if ((host === "www.ebay.com" || host === "ebay.com") && p.startsWith("/cnt/viewmessage")) {
+      return true;
+    }
+    if ((host === "www.vinted.com" || host === "vinted.com") && p.startsWith("/inbox")) {
+      return true;
+    }
+    if (
+      (host === "www.depop.com" || host === "depop.com") &&
+      (p.startsWith("/messages") || p.startsWith("/sellinghub/offers"))
+    ) {
+      return true;
+    }
+    if ((host === "poshmark.com" || host === "www.poshmark.com") && p.startsWith("/news")) {
       return true;
     }
     return false;
@@ -1124,18 +1136,35 @@ async function handleNodeTask(context, task) {
           depop: "https://www.depop.com/messages/",
           facebook: "https://www.facebook.com/messages/t/",
           ebay: "https://www.ebay.com/cnt/ViewMessage",
-          mercari: "https://www.mercari.com/mypage/messages/",
+          mercari: "https://www.mercari.com/mypage/",
           grailed: "https://www.grailed.com/users/messages",
           vinted: "https://www.vinted.com/inbox",
-          poshmark: "https://poshmark.com/news",
+          poshmark: "https://poshmark.com/news/offer",
         }[task.channel];
+
+      const buyerLabel = task.payload.buyerHandle || "buyer";
+      const itemSuffix = task.payload.itemTitle ? ` (item: "${task.payload.itemTitle}")` : "";
+      const move = typeof task.payload.move === "string" ? task.payload.move : "";
+      const counterAt = Number(task.payload.counterAt);
+      const hasCounterAmount = Number.isFinite(counterAt) && counterAt > 0;
+
+      const vintedReplyHint =
+        move === "accept"
+          ? `On Vinted (vinted.com/inbox/...), open the conversation with "${buyerLabel}"${itemSuffix} if not already open. If there is an active buyer offer with an "Accept" button visible in the thread, click "Accept" first (and confirm if prompted). Then click the message box ("Write a message here"), type the exact reply text below, and click Send (or press Enter).`
+          : move === "counter" && hasCounterAmount
+            ? `On Vinted (vinted.com/inbox/...), open the conversation with "${buyerLabel}"${itemSuffix} if not already open. To send a formal counter-offer of $${Math.round(counterAt)}: look for a "Make an offer", "Counter", or "Offer your price" button in the thread header or offer card; if available, click it, enter ${Math.round(counterAt)}, and submit the offer (if the offer expired or no counter button exists, skip that step). Then click the message box ("Write a message here"), type the exact reply text below, and click Send (or press Enter).`
+            : `On Vinted (vinted.com/inbox/...), open the conversation with "${buyerLabel}"${itemSuffix} if not already open, click the message box ("Write a message here"), type the exact reply text below, and click Send (or press Enter).`;
 
       const channelReplyHint =
         task.channel === "ebay"
-          ? `On eBay Messages (ebay.com/cnt/ViewMessage), click "From members" if needed, open the conversation with "${task.payload.buyerHandle || "buyer"}"${task.payload.itemTitle ? ` (item: "${task.payload.itemTitle}")` : ""}, click the reply text box, type the exact reply text below, and click Send.`
+          ? `On eBay Messages (ebay.com/cnt/ViewMessage), click "From members" if needed, open the conversation with "${buyerLabel}"${itemSuffix}, click the reply text box, type the exact reply text below, and click Send.`
           : task.channel === "facebook"
-            ? `On Facebook Messenger / Marketplace chats, open the conversation with "${task.payload.buyerHandle || "buyer"}"${task.payload.itemTitle ? ` (item: "${task.payload.itemTitle}")` : ""}, click the message box, type the exact reply text below, and press Enter or click Send.`
-            : `Open the message thread with "${task.payload.buyerHandle || "buyer"}"${task.payload.itemTitle ? ` (item: "${task.payload.itemTitle}")` : ""}, type the exact reply text below, and click Send.`;
+            ? `On Facebook Messenger / Marketplace chats, if the thread is not already open directly, click the "Marketplace" folder in the left sidebar first so Marketplace buyer threads are shown, then open the conversation with "${buyerLabel}"${itemSuffix}, click the message box, type the exact reply text below, and press Enter or click Send.`
+            : task.channel === "vinted"
+              ? vintedReplyHint
+              : task.channel === "depop"
+                ? `On Depop Messages / Offers, open the conversation with "${buyerLabel}"${itemSuffix}, ${move === "accept" ? 'click "Accept" on the active offer if visible, then ' : move === "counter" && hasCounterAmount ? `counter at $${Math.round(counterAt)} if a Counter button is visible, then ` : ""}click the message box, type the exact reply text below, and click Send.`
+                : `Open the message thread with "${buyerLabel}"${itemSuffix}, type the exact reply text below, and click Send.`;
 
       const prompt = [
         `Send this EXACT reply to buyer "${task.payload.buyerHandle || "buyer"}" on ${task.channel}:`,
@@ -2047,24 +2076,75 @@ async function handleNodeTask(context, task) {
         return;
       }
 
+      // Fast, 100%-accurate passive JSON capture for Vinted inbox (0 Gemini calls,
+      // catches EVERY unread buyer chat/offer regardless of age in ~3 seconds).
+      if (task.channel === "vinted") {
+        let vintedInboxJson = null;
+        const onVintedResp = async (res) => {
+          try {
+            if (res.status() === 200 && res.url().includes("messaging/main/inbox")) {
+              const json = await res.json().catch(() => null);
+              if (json && Array.isArray(json.conversations)) {
+                vintedInboxJson = json;
+              }
+            }
+          } catch {
+            // ignore response read errors
+          }
+        };
+        page.on("response", onVintedResp);
+        try {
+          await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 20_000 }).catch(() => {});
+          for (let waitMs = 0; waitMs < 6_000 && !vintedInboxJson; waitMs += 250) {
+            await sleep(250);
+          }
+        } finally {
+          page.off("response", onVintedResp);
+        }
+
+        const landedUrl = page.url();
+        if (vintedInboxJson && !isAuthLikeUrl(landedUrl)) {
+          const messages = extractVintedUnreadInquiries(vintedInboxJson);
+          console.log(
+            `[pixel-worker] sync_inbox vinted passive API: ${messages.length} unread buyer inquiries (total threads=${vintedInboxJson.conversations.length})`
+          );
+          await page.close().catch(() => {});
+          await api(`/api/ext/tasks/${task.id}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              ok: true,
+              status: "done",
+              result: { messages, url: landedUrl || startUrl, source: "vinted_passive_api" },
+            }),
+          });
+          notifyWatcherChannelSynced("vinted");
+          return;
+        }
+      }
+
       const channelInboxHint =
         task.channel === "ebay"
-          ? "On eBay Messages, click 'From members' (under Inbox) so you only inspect real buyer messages — skip automated 'From eBay' listing confirmations and promos. Click into the top 1–5 recent buyer threads (both unread AND already-opened threads from the last 48 hours where the buyer asked a question or sent an offer) to read the exact buyer username/handle, item title, and latest buyer message text."
+          ? "On eBay Messages, expand the left sidebar if collapsed and click 'From members' (under Inbox) so you only inspect real buyer messages — skip automated 'From eBay' listing confirmations and promos. Inspect EVERY unread buyer thread (regardless of age) plus the top 1–6 recent already-read buyer threads from the last 14 days where the buyer spoke last."
           : task.channel === "facebook"
-            ? "On Facebook Messenger / Marketplace chats, open the Marketplace inbox folder if shown and read the top 1–5 recent buyer threads (unread or un-replied from the last 48 hours) to capture the buyer's name, item title, and latest message or offer."
-            : "Open the top 1–5 recent buyer threads (unread or un-replied from the last 48 hours) to capture the buyer handle, item title, latest message text, and any offer amount.";
+            ? "On Facebook Messenger, ALWAYS click into the 'Marketplace' folder in the left sidebar first if visible so you inspect Marketplace buyer chats rather than personal chats. Inspect the top 8 Marketplace buyer threads and return EVERY thread where the BUYER sent the latest message (NOT starting with 'You:' and NOT a system notice like 'left the group'), including EVERY unread thread regardless of age and every unanswered buyer thread from the last 14 days. Click into any truncated message (questions or offers) to read the full buyer text, exact listing title, and thread URL."
+            : task.channel === "depop"
+              ? "On Depop, check BOTH Messages (depop.com/messages/ — skip Depop system/welcome messages) AND Selling Hub Offers (depop.com/sellinghub/offers/) for any open buyer offers or unanswered buyer messages (include ALL unread threads/offers regardless of age plus unanswered buyer threads from the last 14 days)."
+              : task.channel === "poshmark"
+                ? "On Poshmark News, inspect BOTH Offers (poshmark.com/news/offer) AND Comments (poshmark.com/news/comment), ignoring Likes, Shares, Follows, and system account notices. Return every open buyer offer or unanswered buyer comment."
+                : "Inspect EVERY unread buyer thread or open buyer offer (regardless of age) plus the top 1–6 already-read threads from the last 14 days where the buyer spoke last, capturing the buyer handle, item title, exact latest message text, and any offer amount.";
 
       const prompt = [
-        `Read recent incoming buyer messages and offers from the seller's inbox on ${task.channel} (${startUrl}).`,
+        `Read unanswered incoming buyer messages and open buyer offers from the seller's inbox on ${task.channel} (${startUrl}).`,
         "STRICT READ-ONLY RULE: NEVER type or send any reply, NEVER accept, decline, or counter any offer, and NEVER delete or archive any thread. Only view and scroll.",
         channelInboxHint,
-        "Include BOTH unread buyer messages AND recent already-read buyer messages from the last 48 hours where the buyer's message is the LATEST message in the thread (unanswered by the seller). SKIP any thread where the seller already sent the most recent message, and skip automated marketplace system notices or marketing emails.",
+        "Include EVERY unread buyer message or open buyer offer REGARDLESS OF AGE, plus any already-read buyer thread from the last 14 days where the buyer's message is the LATEST message in the thread (unanswered by the seller). SKIP any thread where the seller ('You:') already sent the most recent message, skip threads where the buyer left the group, and skip automated marketplace system notices or marketing emails.",
         "Copy the buyer's exact message text verbatim and capture the exact listing title (and item/product URL if visible).",
         "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then read the inbox.",
         "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA, SMS/email 2FA, or missing Vault login blocks you, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
         'Finish by replying strictly with: DONE: {"messages":[{"external_id":null,"thread_id":"optional-thread","buyer_handle":"buyer123","body":"Hi, would you take $40?","kind":"offer","offer_amount":40,"item_title":"Vintage Jacket","product_url":"https://...","received_at":"2026-08-20T12:00:00Z"}]}',
         "Leave external_id as null unless the marketplace shows a unique per-message ID distinct from thread_id (NEVER put the conversation thread_id into external_id).",
-        'Use kind="offer" with numeric offer_amount for buyer price offers, or kind="message" with offer_amount=null for regular buyer questions. Never invent messages; if there are genuinely zero unanswered buyer messages in the last 48 hours, reply strictly with: DONE: {"messages":[]}',
+        'Use kind="offer" with numeric offer_amount for buyer price offers (including text offers like "would you take $350?"), or kind="message" with offer_amount=null for regular buyer questions. Never invent messages; if there are genuinely zero unanswered buyer messages or open offers, reply strictly with: DONE: {"messages":[]}',
       ].join("\n");
 
       const { signal, rawText, currentUrl } = await runPixelLoop(page, {
@@ -2164,9 +2244,10 @@ function sleepMainPoll(ms) {
 }
 
 // ============================================================================
-// Sub-Minute Background Inbox Watcher (Facebook Messenger + eBay Messages)
+// Sub-Minute Multi-Platform Background Inbox Watcher
+// (Facebook Marketplace + Vinted + eBay + Depop + Poshmark)
 // Zero Gemini calls while idle; read-only Playwright title, passive network
-// response listener, and native locator unread counts only (zero DOM evals).
+// response listeners, and native locator unread counts only (zero DOM evals).
 // ============================================================================
 const FB_UNREAD_SELECTOR = [
   '[aria-label*="unread" i]:not([aria-label="Unread" i]):not([aria-label="Unread chats" i]):not([aria-label="Unread messages" i]):not([aria-label*="Mark as unread" i]):not([aria-label*="Filter" i])',
@@ -2186,6 +2267,62 @@ const EBAY_UNREAD_SELECTOR = [
   '[role="row"][class*="unread" i]',
 ].join(", ");
 
+/**
+ * Parse Vinted's passive `api.www.vinted.com/messaging/main/inbox` JSON payload
+ * into normalized unread buyer inquiries/offers (zero Gemini calls, zero age cutoff).
+ *
+ * Uses `vinted-${threadId}-${lastMessageCreatedAt}` instead of `last_message.id`
+ * because Vinted regenerates synthetic UUIDv7 IDs on `legacy_last_message` rows.
+ */
+function extractVintedUnreadInquiries(inboxJson) {
+  const convs = Array.isArray(inboxJson?.conversations) ? inboxJson.conversations : [];
+  const out = [];
+  for (const c of convs) {
+    if (!c || c.conversation_type !== "inquiry") continue;
+    if (c.is_unread_by_current_user !== true) continue;
+    const opp = Array.isArray(c.opposite_users) ? c.opposite_users[0] : null;
+    if (!opp || opp.type !== "member") continue;
+    const lastMsg = c.last_message;
+    if (!lastMsg || lastMsg?.data?.is_thread_event === true) continue;
+    const content = typeof lastMsg?.data?.content === "string" ? lastMsg.data.content.trim() : "";
+    if (!content) continue;
+
+    const invItem = Array.isArray(c?.data?.inventory_items) ? c.data.inventory_items[0] : null;
+    const itemId = invItem?.id ? String(invItem.id) : null;
+    const itemTitle = typeof invItem?.title === "string" ? invItem.title.trim() : null;
+    const productUrl = itemId ? `https://www.vinted.com/items/${itemId}` : null;
+    const createdAt =
+      typeof lastMsg.created_at === "string" && lastMsg.created_at.trim()
+        ? lastMsg.created_at.trim()
+        : typeof c.created_at === "string" && c.created_at.trim()
+          ? c.created_at.trim()
+          : new Date().toISOString();
+
+    const offerMatch = content.match(
+      /(?:sell\s+this\s+for|offer(?:ed|ing)?\s+(?:you\s+)?|would\s+you\s+(?:take|accept)|can\s+you\s+do)\s*\$?\s*(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/i
+    );
+    const parsedOffer = offerMatch ? Number(offerMatch[1].replace(/,/g, "")) : null;
+    const offerAmount =
+      parsedOffer !== null && Number.isFinite(parsedOffer) && parsedOffer > 0 ? parsedOffer : null;
+
+    const threadId = String(c.id || "").trim();
+    if (!threadId) continue;
+
+    out.push({
+      external_id: `vinted-${threadId}-${createdAt}`,
+      thread_id: threadId,
+      buyer_handle: String(opp?.data?.login_name || "buyer").trim(),
+      body: content,
+      kind: offerAmount !== null ? "offer" : "message",
+      offer_amount: offerAmount,
+      item_title: itemTitle,
+      product_url: productUrl,
+      received_at: createdAt,
+    });
+  }
+  return out;
+}
+
 function createWatcherChannelState() {
   return {
     lastCount: 0,
@@ -2200,8 +2337,13 @@ function createWatcherChannelState() {
 
 const inboxWatcherChannels = {
   facebook: createWatcherChannelState(),
+  vinted: createWatcherChannelState(),
   ebay: createWatcherChannelState(),
+  depop: createWatcherChannelState(),
+  poshmark: createWatcherChannelState(),
 };
+
+const SECONDARY_WATCHER_CHANNELS = ["vinted", "ebay", "depop", "poshmark"];
 
 function notifyWatcherChannelSynced(channel) {
   const st = inboxWatcherChannels[channel];
@@ -2255,6 +2397,70 @@ async function readChannelUnreadSignal(page, channel) {
     const normTitle = normalizeWatcherSnippet(title);
     if (normTitle) snippets.push(`title:${normTitle}`);
   }
+
+  let effectiveLocatorCount = locatorCount;
+  if (channel === "ebay") {
+    // Filter out automated "From eBay" system promo/statement unread rows so
+    // only real buyer ("From members") unread messages trigger a nudge.
+    let memberUnreadCount = 0;
+    const fromMembersLoc = page.getByText(/From members\s*\(?\s*(\d+)\s*\)?/i).first();
+    const fmText = await fromMembersLoc.innerText({ timeout: 500 }).catch(() => "");
+    const fmMatch = fmText.match(/From members\s*\(?\s*(\d+)\s*\)?/i);
+    if (fmMatch) {
+      memberUnreadCount = Number(fmMatch[1]) || 0;
+    }
+
+    let nonSystemRows = 0;
+    const sampleLimit = Math.min(locatorCount, 8);
+    for (let i = 0; i < sampleLimit; i++) {
+      try {
+        const el = loc.nth(i);
+        const aria = await el.getAttribute("aria-label", { timeout: 500 }).catch(() => null);
+        const raw = (aria || (await el.innerText({ timeout: 500 }).catch(() => ""))).trim();
+        if (!raw) continue;
+        if (
+          /^(?:from\s+)?ebay\b/i.test(raw) ||
+          /messages?\s+from\s+ebay/i.test(raw) ||
+          /^unread\s*messages?\s*from\s*ebay/i.test(raw)
+        ) {
+          continue;
+        }
+        nonSystemRows += 1;
+        const norm = normalizeWatcherSnippet(raw);
+        if (norm) snippets.push(norm);
+      } catch {
+        // Element detached mid-read; skip cleanly.
+      }
+    }
+
+    effectiveLocatorCount = Math.max(memberUnreadCount, nonSystemRows);
+    const totalCount = effectiveLocatorCount;
+    const signature =
+      totalCount > 0 ? `ebay|m${memberUnreadCount}|r${nonSystemRows}|${snippets.join("||")}` : "";
+    return { title, titleCount, titleAlert: false, locatorCount: effectiveLocatorCount, totalCount, signature };
+  }
+
+  // Facebook Messenger: also inspect the Marketplace folder entry for unread badges.
+  let marketplaceUnread = 0;
+  if (channel === "facebook") {
+    try {
+      const mpRow = page.locator('[aria-label*="Marketplace" i], a:has-text("Marketplace")').first();
+      if ((await mpRow.count().catch(() => 0)) > 0) {
+        const mpAria = (await mpRow.getAttribute("aria-label", { timeout: 400 }).catch(() => "")) || "";
+        const mpText = (await mpRow.innerText({ timeout: 400 }).catch(() => "")) || "";
+        const combined = `${mpAria} ${mpText}`.trim();
+        if (/\b(\d+\s*(?:new|unread)|unread)\b/i.test(combined)) {
+          const m = combined.match(/\b(\d+)\s*(?:new|unread)\b/i);
+          marketplaceUnread = m ? Math.max(1, Number(m[1])) : 1;
+          const normMp = normalizeWatcherSnippet(combined);
+          if (normMp) snippets.push(`mp:${normMp}`);
+        }
+      }
+    } catch {
+      // Ignore transient Marketplace row lookup errors.
+    }
+  }
+
   const sampleLimit = Math.min(locatorCount, 5);
   for (let i = 0; i < sampleLimit; i++) {
     try {
@@ -2268,13 +2474,13 @@ async function readChannelUnreadSignal(page, channel) {
     }
   }
 
-  const totalCount = Math.max(titleCount, locatorCount, titleAlert ? 1 : 0);
+  const totalCount = Math.max(titleCount, effectiveLocatorCount, marketplaceUnread, titleAlert ? 1 : 0);
   const signature =
     totalCount > 0 || titleAlert
-      ? `t${titleCount}|c${locatorCount}|a${titleAlert ? 1 : 0}|${snippets.join("||")}`
+      ? `t${titleCount}|c${effectiveLocatorCount}|mp${marketplaceUnread}|a${titleAlert ? 1 : 0}|${snippets.join("||")}`
       : "";
 
-  return { title, titleCount, titleAlert, locatorCount, totalCount, signature };
+  return { title, titleCount, titleAlert, locatorCount: effectiveLocatorCount, totalCount, signature };
 }
 
 async function evaluateAndMaybeNudge(channel, signal) {
@@ -2310,7 +2516,7 @@ async function evaluateAndMaybeNudge(channel, signal) {
 
   if (now - st.lastNudgeAt < INBOX_WATCHER_COOLDOWN_MS) {
     // Keep prior signature/count intact so a genuinely new unread arriving
-    // during cooldown still fires once the 45s cooldown elapses.
+    // during cooldown still fires once the cooldown elapses.
     return false;
   }
 
@@ -2330,7 +2536,7 @@ async function evaluateAndMaybeNudge(channel, signal) {
       body: JSON.stringify({ channel, reason }),
     });
     console.log(
-      `[pixel-worker] inbox watcher nudged ${channel} (${reason}, count=${signal.totalCount}, title=${JSON.stringify(signal.title.slice(0, 60))}): queued=${Boolean(res?.queued)}${res?.reason ? ` (${res.reason})` : ""}`
+      `[pixel-worker] inbox watcher nudged ${channel} (${reason}, count=${signal.totalCount}, title=${JSON.stringify((signal.title || "").slice(0, 60))}): queued=${Boolean(res?.queued)}${res?.reason ? ` (${res.reason})` : ""}`
     );
     if (res?.queued) {
       wakeMainPoll();
@@ -2348,16 +2554,20 @@ function startInboxWatcher() {
     return;
   }
 
+  const secondaryCycleSec = Math.round(
+    (INBOX_WATCHER_INTERVAL_MS * SECONDARY_WATCHER_CHANNELS.length) / 1000
+  );
   console.log(
-    `[pixel-worker] background inbox watcher started (FB every ${Math.round(INBOX_WATCHER_INTERVAL_MS / 1000)}s, eBay every ${Math.round((INBOX_WATCHER_INTERVAL_MS * INBOX_WATCHER_EBAY_EVERY) / 1000)}s, cooldown ${Math.round(INBOX_WATCHER_COOLDOWN_MS / 1000)}s)`
+    `[pixel-worker] background inbox watcher started (FB every ${Math.round(INBOX_WATCHER_INTERVAL_MS / 1000)}s; ${SECONDARY_WATCHER_CHANNELS.join("/")} full sweep every ${secondaryCycleSec}s, cooldown ${Math.round(INBOX_WATCHER_COOLDOWN_MS / 1000)}s)`
   );
 
   (async () => {
     let watcherBrowser = null;
-    let watcherPage = null;
-    let tickCount = 0;
+    let fbWatcherPage = null;
+    let secondaryWatcherPage = null;
+    let secondaryCursor = 0;
 
-    const onWatcherResponse = async (res) => {
+    const onFbWatcherResponse = async (res) => {
       try {
         if (isInboxWatcherPaused()) return;
         const fbState = inboxWatcherChannels.facebook;
@@ -2385,32 +2595,52 @@ function startInboxWatcher() {
       }
     };
 
-    const onPageGone = () => {
-      watcherPage = null;
+    const onFbPageGone = () => {
+      fbWatcherPage = null;
     };
 
-    const detachWatcherPage = async (closePage) => {
-      const p = watcherPage;
-      watcherPage = null;
+    const onSecondaryPageGone = () => {
+      secondaryWatcherPage = null;
+    };
+
+    const safeCloseTab = async (p) => {
+      if (!p || p.isClosed()) return;
+      try {
+        const ctx = watcherBrowser?.contexts()?.[0];
+        const openCount = ctx ? ctx.pages().filter((pg) => !pg.isClosed()).length : 0;
+        if (openCount > 1) {
+          await p.close().catch(() => {});
+        }
+      } catch {
+        // ignore close errors
+      }
+    };
+
+    const detachFbWatcherPage = async (closePage) => {
+      const p = fbWatcherPage;
+      fbWatcherPage = null;
       if (!p) return;
       try {
-        p.off("response", onWatcherResponse);
-        p.off("close", onPageGone);
-        p.off("crash", onPageGone);
+        p.off("response", onFbWatcherResponse);
+        p.off("close", onFbPageGone);
+        p.off("crash", onFbPageGone);
       } catch {
-        // ignore listener detach errors
+        // ignore
       }
-      if (closePage && !p.isClosed()) {
-        try {
-          const ctx = watcherBrowser?.contexts()?.[0];
-          const openCount = ctx ? ctx.pages().filter((pg) => !pg.isClosed()).length : 0;
-          if (openCount > 1) {
-            await p.close().catch(() => {});
-          }
-        } catch {
-          // ignore close errors
-        }
+      if (closePage) await safeCloseTab(p);
+    };
+
+    const detachSecondaryWatcherPage = async (closePage) => {
+      const p = secondaryWatcherPage;
+      secondaryWatcherPage = null;
+      if (!p) return;
+      try {
+        p.off("close", onSecondaryPageGone);
+        p.off("crash", onSecondaryPageGone);
+      } catch {
+        // ignore
       }
+      if (closePage) await safeCloseTab(p);
     };
 
     const ensureContext = async () => {
@@ -2418,7 +2648,8 @@ function startInboxWatcher() {
         const existing = watcherBrowser.contexts()[0];
         if (existing) return existing;
       }
-      await detachWatcherPage(false);
+      await detachFbWatcherPage(false);
+      await detachSecondaryWatcherPage(false);
       if (watcherBrowser) {
         await watcherBrowser.close().catch(() => {});
         watcherBrowser = null;
@@ -2427,29 +2658,58 @@ function startInboxWatcher() {
       return watcherBrowser.contexts()[0] || null;
     };
 
-    const ensureWatcherPage = async (context) => {
-      if (watcherPage && !watcherPage.isClosed()) {
-        const curUrl = watcherPage.url();
+    const ensureFbWatcherPage = async (context) => {
+      if (fbWatcherPage && !fbWatcherPage.isClosed()) {
+        const curUrl = fbWatcherPage.url();
         if (
           curUrl === "about:blank" ||
-          isInboxWatcherUrl(curUrl) ||
+          /^https:\/\/(www\.)?(facebook\.com\/messages|messenger\.com)/i.test(curUrl) ||
           isAuthLikeUrl(curUrl) ||
           curUrl.startsWith("chrome://")
         ) {
-          return watcherPage;
+          return fbWatcherPage;
         }
-        // User or another workflow navigated this tab elsewhere; release it gently.
-        await detachWatcherPage(false);
+        await detachFbWatcherPage(false);
       }
 
-      const openTabs = context.pages().filter((p) => !p.isClosed());
-      const existingInboxTab = openTabs.find((p) => isInboxWatcherUrl(p.url()));
+      const openTabs = context.pages().filter((p) => !p.isClosed() && p !== secondaryWatcherPage);
+      const existingFbTab = openTabs.find((p) =>
+        /^https:\/\/(www\.)?(facebook\.com\/messages|messenger\.com)/i.test(p.url())
+      );
       const onlyBlank = openTabs.length === 1 && openTabs[0].url() === "about:blank";
-      const page = existingInboxTab || (onlyBlank ? openTabs[0] : await context.newPage());
-      page.on("response", onWatcherResponse);
-      page.on("close", onPageGone);
-      page.on("crash", onPageGone);
-      watcherPage = page;
+      const page = existingFbTab || (onlyBlank ? openTabs[0] : await context.newPage());
+      page.on("response", onFbWatcherResponse);
+      page.on("close", onFbPageGone);
+      page.on("crash", onFbPageGone);
+      fbWatcherPage = page;
+      return page;
+    };
+
+    const ensureSecondaryWatcherPage = async (context) => {
+      if (secondaryWatcherPage && !secondaryWatcherPage.isClosed()) {
+        const curUrl = secondaryWatcherPage.url();
+        if (
+          curUrl === "about:blank" ||
+          (isInboxWatcherUrl(curUrl) &&
+            !/^https:\/\/(www\.)?(facebook\.com\/messages|messenger\.com)/i.test(curUrl)) ||
+          isAuthLikeUrl(curUrl) ||
+          curUrl.startsWith("chrome://")
+        ) {
+          return secondaryWatcherPage;
+        }
+        await detachSecondaryWatcherPage(false);
+      }
+
+      const openTabs = context.pages().filter((p) => !p.isClosed() && p !== fbWatcherPage);
+      const existingSecTab = openTabs.find(
+        (p) =>
+          isInboxWatcherUrl(p.url()) &&
+          !/^https:\/\/(www\.)?(facebook\.com\/messages|messenger\.com)/i.test(p.url())
+      );
+      const page = existingSecTab || (await context.newPage());
+      page.on("close", onSecondaryPageGone);
+      page.on("crash", onSecondaryPageGone);
+      secondaryWatcherPage = page;
       return page;
     };
 
@@ -2471,10 +2731,10 @@ function startInboxWatcher() {
       }
 
       if (isAuthLikeUrl(page.url())) {
-        st.authBackoffUntil = Date.now() + 5 * 60 * 1000;
+        st.authBackoffUntil = Date.now() + 10 * 60 * 1000;
         st.passiveHit = false;
         console.log(
-          "[pixel-worker] inbox watcher: facebook not signed in (auth redirect), backing off 5m"
+          "[pixel-worker] inbox watcher: facebook not signed in (auth redirect), backing off 10m"
         );
         return false;
       }
@@ -2484,13 +2744,65 @@ function startInboxWatcher() {
       return evaluateAndMaybeNudge("facebook", signal);
     };
 
+    const checkVinted = async (page) => {
+      const st = inboxWatcherChannels.vinted;
+      if (Date.now() < st.authBackoffUntil) return false;
+      if (isInboxWatcherPaused()) return false;
+
+      let inboxJson = null;
+      const onResp = async (res) => {
+        try {
+          if (res.status() === 200 && res.url().includes("messaging/main/inbox")) {
+            const json = await res.json().catch(() => null);
+            if (json && Array.isArray(json.conversations)) {
+              inboxJson = json;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      page.on("response", onResp);
+      try {
+        await page.goto(INBOX_URL.vinted, { waitUntil: "domcontentloaded", timeout: 20_000 });
+        for (let ms = 0; ms < 4_500 && !inboxJson && !isInboxWatcherPaused(); ms += 250) {
+          await sleep(250);
+        }
+      } finally {
+        page.off("response", onResp);
+      }
+
+      if (isInboxWatcherPaused()) return false;
+      if (isAuthLikeUrl(page.url())) {
+        st.authBackoffUntil = Date.now() + 10 * 60 * 1000;
+        console.log(
+          "[pixel-worker] inbox watcher: vinted not signed in (auth redirect), backing off 10m"
+        );
+        return false;
+      }
+      if (!inboxJson) return false;
+
+      const unreadItems = extractVintedUnreadInquiries(inboxJson);
+      const sigIds = unreadItems.map((m) => m.external_id).sort().join("|");
+      const signal = {
+        title: `Vinted (${unreadItems.length} unread buyer inquiries)`,
+        titleCount: unreadItems.length,
+        titleAlert: false,
+        locatorCount: unreadItems.length,
+        totalCount: unreadItems.length,
+        signature: unreadItems.length > 0 ? `vinted|${sigIds}` : "",
+      };
+      return evaluateAndMaybeNudge("vinted", signal);
+    };
+
     const checkEbay = async (page) => {
       const st = inboxWatcherChannels.ebay;
       if (Date.now() < st.authBackoffUntil) return false;
       if (isInboxWatcherPaused()) return false;
 
       await page.goto(INBOX_URL.ebay, { waitUntil: "domcontentloaded", timeout: 20_000 });
-      await sleep(1_500);
+      await sleep(1_800);
       if (isInboxWatcherPaused()) return false;
 
       if (isAuthLikeUrl(page.url())) {
@@ -2506,6 +2818,159 @@ function startInboxWatcher() {
       return evaluateAndMaybeNudge("ebay", signal);
     };
 
+    const checkDepop = async (page) => {
+      const st = inboxWatcherChannels.depop;
+      if (Date.now() < st.authBackoffUntil) return false;
+      if (isInboxWatcherPaused()) return false;
+
+      const offerKeys = [];
+      const unreadChatKeys = [];
+      const onResp = async (res) => {
+        try {
+          if (res.status() !== 200) return;
+          const u = res.url();
+          if (!/webapi\.depop\.com/i.test(u)) return;
+          const ct = (res.headers()["content-type"] || "").toLowerCase();
+          if (!ct.includes("json")) return;
+          const json = await res.json().catch(() => null);
+          if (!json) return;
+
+          if (/\/offers\/me\/products/i.test(u) && Array.isArray(json.objects)) {
+            for (const obj of json.objects) {
+              const id = obj?.id || obj?.product_id || obj?.offer_id || "";
+              const price = obj?.offer_price || obj?.price || "";
+              if (id) offerKeys.push(`offer:${id}:${price}`);
+            }
+          } else if (/conversation|thread|inbox|message/i.test(u)) {
+            const list = Array.isArray(json.objects)
+              ? json.objects
+              : Array.isArray(json.conversations)
+                ? json.conversations
+                : Array.isArray(json.threads)
+                  ? json.threads
+                  : Array.isArray(json)
+                    ? json
+                    : [];
+            for (const c of list) {
+              if (!c || typeof c !== "object") continue;
+              const isUnread =
+                c.is_unread === true ||
+                c.unread === true ||
+                Number(c.unread_count || c.unreadCount || 0) > 0;
+              if (!isUnread) continue;
+              const who = String(
+                c.other_user?.username ||
+                  c.participant?.username ||
+                  c.user?.username ||
+                  c.sender?.username ||
+                  c.title ||
+                  ""
+              )
+                .trim()
+                .toLowerCase();
+              if (!who || who === "depop" || who.includes("depop team")) continue;
+              const cid = String(c.id || c.conversation_id || who);
+              const ts = String(c.updated_at || c.last_message_at || c.last_message?.created_at || "");
+              unreadChatKeys.push(`chat:${cid}:${ts}`);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      page.on("response", onResp);
+      try {
+        await page.goto("https://www.depop.com/messages/", {
+          waitUntil: "domcontentloaded",
+          timeout: 20_000,
+        });
+        await sleep(1_800);
+        if (isInboxWatcherPaused()) return false;
+        if (isAuthLikeUrl(page.url())) {
+          st.authBackoffUntil = Date.now() + 10 * 60 * 1000;
+          console.log(
+            "[pixel-worker] inbox watcher: depop not signed in (auth redirect), backing off 10m"
+          );
+          return false;
+        }
+        await page.goto("https://www.depop.com/sellinghub/offers/", {
+          waitUntil: "domcontentloaded",
+          timeout: 20_000,
+        });
+        await sleep(1_800);
+      } finally {
+        page.off("response", onResp);
+      }
+
+      if (isInboxWatcherPaused()) return false;
+      if (isAuthLikeUrl(page.url())) {
+        st.authBackoffUntil = Date.now() + 10 * 60 * 1000;
+        return false;
+      }
+
+      const allKeys = [...new Set([...unreadChatKeys, ...offerKeys])].sort();
+      const signal = {
+        title: `Depop (${unreadChatKeys.length} unread chats, ${offerKeys.length} offers)`,
+        titleCount: allKeys.length,
+        titleAlert: false,
+        locatorCount: allKeys.length,
+        totalCount: allKeys.length,
+        signature: allKeys.length > 0 ? `depop|${allKeys.join("|")}` : "",
+      };
+      return evaluateAndMaybeNudge("depop", signal);
+    };
+
+    const checkPoshmark = async (page) => {
+      const st = inboxWatcherChannels.poshmark;
+      if (Date.now() < st.authBackoffUntil) return false;
+      if (isInboxWatcherPaused()) return false;
+
+      const snippets = [];
+      for (const [label, url] of [
+        ["offer", "https://poshmark.com/news/offer"],
+        ["comment", "https://poshmark.com/news/comment"],
+      ]) {
+        await page.goto(url, { waitUntil: "domcontentloaded", timeout: 20_000 });
+        await sleep(1_500);
+        if (isInboxWatcherPaused()) return false;
+        if (isAuthLikeUrl(page.url())) {
+          st.authBackoffUntil = Date.now() + 10 * 60 * 1000;
+          console.log(
+            "[pixel-worker] inbox watcher: poshmark not signed in (auth redirect), backing off 10m"
+          );
+          return false;
+        }
+        const bodyText = (await page.locator("body").innerText({ timeout: 2_000 }).catch(() => ""))
+          .replace(/\s+/g, " ")
+          .trim();
+        if (!bodyText || /no recent news/i.test(bodyText)) continue;
+        // Extract just the feed slice after "Account News" / "View All Active Offers"
+        const marker = bodyText.match(/(?:View All Active Offers|Account News)\s*(.{10,240})/i);
+        const slice = marker ? marker[1] : bodyText.slice(0, 200);
+        if (/no recent news|like items for exclusive/i.test(slice)) continue;
+        const norm = normalizeWatcherSnippet(slice);
+        if (norm) snippets.push(`${label}:${norm}`);
+      }
+
+      const signal = {
+        title: `Poshmark (${snippets.length} active feed sections)`,
+        titleCount: snippets.length,
+        titleAlert: false,
+        locatorCount: snippets.length,
+        totalCount: snippets.length,
+        signature: snippets.length > 0 ? `poshmark|${snippets.join("||")}` : "",
+      };
+      return evaluateAndMaybeNudge("poshmark", signal);
+    };
+
+    const secondaryCheckers = {
+      vinted: checkVinted,
+      ebay: checkEbay,
+      depop: checkDepop,
+      poshmark: checkPoshmark,
+    };
+
     // Brief initial delay so CDP boot and immediate startup tasks settle first.
     await sleep(5_000);
 
@@ -2513,37 +2978,37 @@ function startInboxWatcher() {
       try {
         const now = Date.now();
         const fbAllowed = now >= inboxWatcherChannels.facebook.authBackoffUntil;
-        const ebayAllowed = now >= inboxWatcherChannels.ebay.authBackoffUntil;
+        const anySecondaryAllowed = SECONDARY_WATCHER_CHANNELS.some(
+          (ch) => now >= inboxWatcherChannels[ch].authBackoffUntil
+        );
 
-        if ((fbAllowed || ebayAllowed) && !isInboxWatcherPaused() && (await isCdpReady())) {
-          tickCount += 1;
+        if ((fbAllowed || anySecondaryAllowed) && !isInboxWatcherPaused() && (await isCdpReady())) {
           const context = await ensureContext();
           if (context && !isInboxWatcherPaused()) {
-            const page = await ensureWatcherPage(context);
-            const fbNudged = fbAllowed ? await checkFacebook(page) : false;
+            let nudged = false;
+            if (fbAllowed) {
+              const fbPage = await ensureFbWatcherPage(context);
+              nudged = await checkFacebook(fbPage);
+            }
 
-            const ebayDue =
-              tickCount % INBOX_WATCHER_EBAY_EVERY === 0 &&
-              Date.now() >= inboxWatcherChannels.ebay.authBackoffUntil;
-
-            if (!fbNudged && ebayDue && !isInboxWatcherPaused()) {
-              await checkEbay(page);
-              // Park back on Facebook Messenger so live push signals stay active between ticks.
-              if (
-                !isInboxWatcherPaused() &&
-                Date.now() >= inboxWatcherChannels.facebook.authBackoffUntil
-              ) {
-                inboxWatcherChannels.facebook.ignorePassiveUntil = Date.now() + 6_000;
-                await page
-                  .goto(INBOX_URL.facebook, { waitUntil: "domcontentloaded", timeout: 20_000 })
-                  .catch(() => {});
+            if (!nudged && anySecondaryAllowed && !isInboxWatcherPaused()) {
+              // Pick the next non-backed-off secondary channel in round-robin order.
+              for (let tries = 0; tries < SECONDARY_WATCHER_CHANNELS.length; tries++) {
+                const ch =
+                  SECONDARY_WATCHER_CHANNELS[secondaryCursor % SECONDARY_WATCHER_CHANNELS.length];
+                secondaryCursor = (secondaryCursor + 1) % SECONDARY_WATCHER_CHANNELS.length;
+                if (Date.now() < inboxWatcherChannels[ch].authBackoffUntil) continue;
+                const secPage = await ensureSecondaryWatcherPage(context);
+                await secondaryCheckers[ch](secPage);
+                break;
               }
             }
           }
         }
       } catch (err) {
         console.warn("[pixel-worker] inbox watcher tick error:", err.message);
-        await detachWatcherPage(true);
+        await detachFbWatcherPage(true);
+        await detachSecondaryWatcherPage(true);
         if (watcherBrowser && !watcherBrowser.isConnected()) {
           await watcherBrowser.close().catch(() => {});
           watcherBrowser = null;

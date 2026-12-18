@@ -2645,7 +2645,9 @@ async function queueReplyTask(input: {
       ? `https://www.depop.com/messages/${input.threadId}/`
       : input.channel === "facebook" && input.threadId && /^\d+$/.test(input.threadId)
         ? `https://www.facebook.com/messages/t/${input.threadId}`
-        : null;
+        : input.channel === "vinted" && input.threadId
+          ? `https://www.vinted.com/inbox/${input.threadId}`
+          : null;
 
   await admin.from("node_tasks").insert({
     user_id: input.userId,
@@ -3083,6 +3085,7 @@ export async function processIncomingMessagesForSms(
     ),
   ];
   const listingDetailsByItemId = new Map<string, string[]>();
+  const listingPriceByItemChannel = new Map<string, number>();
   if (matchedItemIds.length > 0) {
     const { data: itemListings } = await admin
       .from("listings")
@@ -3096,6 +3099,10 @@ export async function processIncomingMessagesForSms(
       description: string | null;
       price: number | string | null;
     }>) {
+      const lp = num(l.price);
+      if (lp && lp > 0) {
+        listingPriceByItemChannel.set(`${l.item_id}:${l.channel}`, lp);
+      }
       const parts = [
         `[${CHANNEL_LABEL[l.channel] ?? l.channel}${l.price ? ` $${Number(l.price)}` : ""}]`,
         l.title?.trim() || null,
@@ -3319,7 +3326,8 @@ export async function processIncomingMessagesForSms(
 
     if (scored && scored.status === "open") {
       const verdict = judgeOffer(scored);
-      const askPrice = num(item.list_price);
+      const askPrice =
+        listingPriceByItemChannel.get(`${item.id}:${channel}`) ?? num(item.list_price);
       const streetAddr = pickupAddress ? stripApartmentNumber(pickupAddress) : null;
 
       // Autonomous offer handling: counter or accept cleanly even when seller removed floors.

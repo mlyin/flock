@@ -174,7 +174,7 @@ const MARKETPLACE_INBOX_URLS: Partial<Record<Channel, string>> = {
   depop: "https://www.depop.com/messages/",
   ebay: "https://www.ebay.com/cnt/ViewMessage",
   poshmark: "https://poshmark.com/news",
-  mercari: "https://www.mercari.com/mypage/messages/",
+  mercari: "https://www.mercari.com/mypage/",
   vinted: "https://www.vinted.com/inbox",
   grailed: "https://www.grailed.com/users/messages",
   facebook: "https://www.facebook.com/messages/t/",
@@ -722,7 +722,15 @@ export function normalizeSyncedMessages(
     const body = cleanText(raw.body, 4000);
     const itemTitle = cleanText(raw.item_title, 280);
     const productUrl = sanitizeHttpUrl(raw.product_url) ?? sanitizeHttpUrl(raw.listing_url);
-    const offerAmount = parseMarketplacePrice(raw.offer_amount);
+    let offerAmount = parseMarketplacePrice(raw.offer_amount);
+    if (offerAmount === null && body) {
+      const offerPhrase = body.match(
+        /(?:would\s+you\s+(?:take|accept|sell\s+(?:this|it)\s+for)|can\s+you\s+do|will\s+you\s+take|offer(?:ing)?\s+(?:you\s+)?)\s*\$\s*(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/i
+      );
+      if (offerPhrase) {
+        offerAmount = parseMarketplacePrice(offerPhrase[1]);
+      }
+    }
     const rawKind = typeof raw.kind === "string" ? raw.kind.toLowerCase().trim() : "";
     const kind: "message" | "offer" =
       offerAmount !== null || rawKind === "offer" ? "offer" : "message";

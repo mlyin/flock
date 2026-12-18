@@ -607,7 +607,13 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             if (row.url) {
               byUrl.set(row.url as string, ref);
               const derived = deriveExternalIdFromUrl(row.url as string, ch);
-              if (derived) byExternalId.set(derived, ref);
+              if (derived) {
+                byExternalId.set(derived, ref);
+                if (ch === "vinted") {
+                  const numMatch = derived.match(/^(\d{6,20})(?:-|$)/);
+                  if (numMatch) byExternalId.set(numMatch[1], ref);
+                }
+              }
             }
             if (row.external_id) {
               byExternalId.set(String(row.external_id), ref);

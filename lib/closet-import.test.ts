@@ -79,7 +79,7 @@ describe("channel metadata & URL builders", () => {
     expect(getMarketplaceInboxUrl("ebay")).toBe("https://www.ebay.com/cnt/ViewMessage");
     expect(getMarketplaceInboxUrl("facebook")).toBe("https://www.facebook.com/messages/t/");
     expect(getMarketplaceInboxUrl("poshmark")).toBe("https://poshmark.com/news");
-    expect(getMarketplaceInboxUrl("mercari")).toBe("https://www.mercari.com/mypage/messages/");
+    expect(getMarketplaceInboxUrl("mercari")).toBe("https://www.mercari.com/mypage/");
     expect(getMarketplaceInboxUrl("vinted")).toBe("https://www.vinted.com/inbox");
     expect(getMarketplaceInboxUrl("grailed")).toBe("https://www.grailed.com/users/messages");
     expect(getMarketplaceInboxUrl("stockx")).toBeNull();
@@ -420,6 +420,30 @@ describe("normalizeSyncedMessages", () => {
       offer_amount: null,
       received_at: NOW,
     });
+  });
+
+  it("extracts explicit buyer price offers from message text when offer_amount is omitted", () => {
+    const result = normalizeSyncedMessages(
+      [
+        {
+          buyer_handle: "Taylor",
+          body: "Hi, would you take $350.",
+          kind: "message",
+          item_title: "Trek FX 1 Hybrid Bike",
+        },
+        {
+          buyer_handle: "lerroyjakers",
+          body: "Hi! Would you sell this for $100.00?",
+          item_title: "HUK Pro Series Jacket",
+        },
+      ],
+      "facebook",
+      NOW
+    );
+
+    expect(result).toHaveLength(2);
+    expect(result[0]).toMatchObject({ kind: "offer", offer_amount: 350 });
+    expect(result[1]).toMatchObject({ kind: "offer", offer_amount: 100 });
   });
 
   it("generates deterministic fallback external_id independent of fallback timestamp and deduplicates", () => {

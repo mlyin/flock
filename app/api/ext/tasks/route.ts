@@ -9,15 +9,20 @@ export function OPTIONS() {
 }
 
 const PER_POLL = 1;
-const AUTO_INBOX_SYNC_INTERVAL_MS = 2 * 60 * 1000;
+// Fallback full-inbox poll cadence (10 minutes). The lightweight zero-token
+// background watcher on the VPS checks Facebook, Vinted, eBay, Depop, and
+// Poshmark every ~15-60 seconds and immediately nudges /api/ext/inbox-nudge
+// whenever an unread buyer message or offer arrives, so this fallback stays
+// out of the watcher's way instead of starving it with back-to-back Gemini runs.
+const AUTO_INBOX_SYNC_INTERVAL_MS = 10 * 60 * 1000;
 const AUTO_INBOX_PRIORITY: Channel[] = [
-  "ebay",
   "facebook",
+  "vinted",
+  "ebay",
   "depop",
   "poshmark",
   "mercari",
   "grailed",
-  "vinted",
   "vestiaire",
 ];
 
