@@ -905,6 +905,38 @@ async function runPixelLoop(
       });
     }
 
+    if (detectPublishedUrl && channel) {
+      await page.waitForTimeout(3500).catch(() => {});
+      const finalUrl = page.url();
+      if (PUBLISHED_RE[channel]?.test(finalUrl)) {
+        return {
+          signal: { kind: "published", url: finalUrl },
+          trace,
+          currentUrl: finalUrl,
+          photosAttached,
+        };
+      }
+      if (channel === "ebay") {
+        // eBay's confirmation screen sometimes stays on /lstng with an /itm/<12-digit> link on page.
+        const liveHref = await page
+          .locator('a[href*="/itm/"]')
+          .first()
+          .getAttribute("href")
+          .catch(() => null);
+        if (liveHref && /\/itm\/(?:[^/]+\/)?\d{6,20}/.test(liveHref)) {
+          const normalized = liveHref.startsWith("http")
+            ? liveHref
+            : `https://www.ebay.com${liveHref}`;
+          return {
+            signal: { kind: "published", url: normalized },
+            trace,
+            currentUrl: normalized,
+            photosAttached,
+          };
+        }
+      }
+    }
+
     return {
       signal: { kind: "ready_for_review", summary: `Reached step limit (${maxSteps}). Check the browser tab.` },
       trace,
@@ -982,6 +1014,7 @@ async function handleFillJob(context, job) {
       // human confirmation that acknowledges Gemini's publish safety gate.
       allowAutoPublish: Boolean(job.autoSubmit),
       detectPublishedUrl: true,
+      maxSteps: Math.max(MAX_STEPS, 60),
     });
 
     if (signal.kind === "published" && signal.url) {
