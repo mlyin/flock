@@ -1650,14 +1650,23 @@ async function handleNodeTask(context, task) {
 
       // On eBay, Seller Hub Active Listings has direct Edit / inline Buy It Now price editing
       // whereas public /itm/ pages often hide or redirect seller controls.
+      // On Vinted, opening /items/<id>/edit directly skips the public "Similar items" feed.
+      const vintedItemId =
+        task.channel === "vinted"
+          ? (externalId.match(/^(\d{6,20})$/)?.[1] ||
+              listingUrl.match(/\/items\/(\d{6,20})(?:[-/]|$)/)?.[1] ||
+              "")
+          : "";
       const startUrl =
         isPriceChange && task.channel === "ebay"
           ? "https://www.ebay.com/sh/lst/active"
-          : isPriceChange && task.channel === "facebook" && !listingUrl
-            ? "https://www.facebook.com/marketplace/you/selling"
-            : isPriceChange && task.channel === "depop" && !listingUrl
-              ? "https://www.depop.com/sellinghub/selling/"
-              : listingUrl || CLOSET_URL[task.channel];
+          : isPriceChange && task.channel === "vinted" && vintedItemId
+            ? `https://www.vinted.com/items/${vintedItemId}/edit`
+            : isPriceChange && task.channel === "facebook" && !listingUrl
+              ? "https://www.facebook.com/marketplace/you/selling"
+              : isPriceChange && task.channel === "depop" && !listingUrl
+                ? "https://www.depop.com/sellinghub/selling/"
+                : listingUrl || CLOSET_URL[task.channel];
 
       if (!startUrl) {
         await page.close().catch(() => {});
