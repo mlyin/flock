@@ -135,8 +135,17 @@ describe("SMS formatting", () => {
         title: "Alo Pullover",
         status: "needs_seller",
         nodeUrl: "https://nodes.sellonflock.com/n/house/",
+        detail: "Account verification required",
       })
-    ).toContain("Finish in 1 click: https://nodes.sellonflock.com/n/house/");
+    ).toContain("Facebook Marketplace blocked Alo Pullover: Account verification required");
+    expect(
+      formatJobNotification({
+        channel: "facebook",
+        title: "Alo Pullover",
+        status: "needs_seller",
+        nodeUrl: "https://nodes.sellonflock.com/n/house/",
+      })
+    ).toContain("Open cloud browser: https://nodes.sellonflock.com/n/house/");
   });
 
   it("formats buyer offer escalations with net math", () => {

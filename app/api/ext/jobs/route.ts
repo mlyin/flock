@@ -63,9 +63,9 @@ export async function GET(request: Request) {
   // so the evidence of what the node was told cannot disagree with what it
   // was told.
   // In pixel-clicking mode (Gemini Computer Use driving a real headed Chromium),
-  // any non-consignment marketplace except HUMAN_PUBLISH_CHANNELS (Mercari —
-  // never auto-submit Mercari) can auto-submit when node.auto_submit is on,
-  // including eBay and Facebook Marketplace.
+  // any non-consignment marketplace can auto-submit when node.auto_submit is on
+  // (including eBay, Facebook Marketplace, Poshmark, and Mercari — stopping only
+  // if a real CAPTCHA, 2FA, or account-verification screen appears).
   const autoChannels =
     process.env.FLOCK_PIXEL_MODE === "on"
       ? CHANNELS.filter((c) => !isConsignment(c) && !HUMAN_PUBLISH_CHANNELS.includes(c))

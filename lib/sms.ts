@@ -411,9 +411,13 @@ export function formatJobNotification(input: {
       : `Live on ${label}: ${input.title}.`;
   }
   if (input.status === "needs_seller") {
-    const link = input.nodeUrl ? ` Finish in 1 click: ${input.nodeUrl}` : "";
-    const note = input.detail ? ` (${input.detail})` : "";
-    return `Form filled on ${label} for ${input.title}${note}.${link}`;
+    const detail = input.detail?.trim() || "";
+    if (detail) {
+      const link = input.nodeUrl ? `\nOpen cloud browser: ${input.nodeUrl}` : "";
+      return `${label} blocked ${input.title}: ${detail}${link}`;
+    }
+    const link = input.nodeUrl ? ` Open cloud browser: ${input.nodeUrl}` : "";
+    return `${label} needs your attention for ${input.title}.${link}`;
   }
   if (input.status === "failed") {
     return `Couldn't fill ${label} for ${input.title}${input.detail ? `: ${input.detail}` : ""}.`;

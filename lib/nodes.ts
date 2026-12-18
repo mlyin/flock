@@ -37,19 +37,26 @@ export const OPEN_JOB_STATUSES: FillJobStatus[] = [
 
 /**
  * Channels whose fillers press the marketplace's own submit when auto-submit
- * is on: Depop, Vinted, Grailed, eBay, and Facebook Marketplace (driven by the
- * pixel-clicking cloud browser when `auto_submit` is enabled on the node).
+ * is on: all fillable non-consignment marketplaces driven by the cloud browser
+ * when `auto_submit` is enabled on the node.
  */
-export const AUTO_SUBMIT_CHANNELS: Channel[] = ["depop", "vinted", "grailed", "ebay", "facebook"];
+export const AUTO_SUBMIT_CHANNELS: Channel[] = [
+  "depop",
+  "vinted",
+  "grailed",
+  "ebay",
+  "facebook",
+  "poshmark",
+  "mercari",
+];
 
 /**
- * Channels where a person presses the final button, whatever the setting.
- *
- * Mercari's form carries invisible reCAPTCHA v3, which scores an automated
- * final click against the seller's real account; Mercari stays human-publish
- * by design so no setting on a node can reach past it.
+ * Channels forced to stop before submit regardless of node `auto_submit`.
+ * Empty now that the cloud browser handles all fillable marketplaces end-to-end
+ * when `auto_submit` is enabled (still stopping honestly if a marketplace shows
+ * a CAPTCHA, 2FA, or account-verification wall).
  */
-export const HUMAN_PUBLISH_CHANNELS: Channel[] = ["mercari"];
+export const HUMAN_PUBLISH_CHANNELS: Channel[] = [];
 
 /**
  * A failed fill is retried by the seller, not by the node, and a job's

@@ -44,10 +44,11 @@ describe("jobAutoSubmit", () => {
     }
   });
 
-  it("enables auto-submit on Facebook Marketplace and eBay when node auto-submit is on", () => {
-    expect(jobAutoSubmit(true, "facebook")).toBe(true);
-    expect(jobAutoSubmit(true, "ebay")).toBe(true);
-    expect(jobAutoSubmit(false, "facebook")).toBe(false);
+  it("enables auto-submit across all fillable marketplaces (including Mercari, Facebook, eBay, Poshmark) when node auto-submit is on", () => {
+    for (const channel of ["facebook", "ebay", "mercari", "poshmark", "depop", "vinted", "grailed"] as Channel[]) {
+      expect(jobAutoSubmit(true, channel)).toBe(true);
+      expect(jobAutoSubmit(false, channel)).toBe(false);
+    }
   });
 
   it("applies only to AUTO_SUBMIT_CHANNELS when node auto-submit is on", () => {
