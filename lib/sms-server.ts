@@ -4083,6 +4083,56 @@ async function runAgentTurn(
         if (Object.keys(updates).length > 0) {
           await admin.from("items").update(updates).eq("id", item.id).eq("user_id", contact.user_id);
         }
+
+        // If the seller explicitly changed the ask price, update draft/live listings AND
+        // queue cloud-browser reprice tasks on every live marketplace so prices stay in sync.
+        const livePriceSyncChannels: string[] = [];
+        if (patch.askPrice !== undefined && patch.askPrice > 0) {
+          const { data: liveBefore } = await admin
+            .from("listings")
+            .select("id, channel, url, external_id, title, price")
+            .eq("user_id", contact.user_id)
+            .eq("item_id", item.id)
+            .eq("status", "live");
+
+          await admin
+            .from("listings")
+            .update({ price: nextAsk })
+            .eq("user_id", contact.user_id)
+            .eq("item_id", item.id)
+            .in("status", ["draft", "live"]);
+
+          for (const row of (liveBefore ?? []) as Array<{
+            id: string;
+            channel: Channel;
+            url: string | null;
+            external_id: string | null;
+            title: string | null;
+            price: number | string | null;
+          }>) {
+            if (row.channel === "therealreal") continue;
+            const prevPrice = num(row.price);
+            const { error: taskErr } = await admin.from("node_tasks").insert({
+              user_id: contact.user_id,
+              kind: "refresh_listing",
+              channel: row.channel,
+              item_id: item.id,
+              listing_id: row.id,
+              payload: {
+                url: row.url ?? null,
+                externalId: row.external_id ?? null,
+                title: row.title ?? item.title,
+                price: nextAsk,
+                priceDropFrom: prevPrice && prevPrice > 0 ? prevPrice : undefined,
+                reprice: true,
+              },
+              status: "queued",
+            });
+            if (!taskErr) {
+              livePriceSyncChannels.push(CHANNEL_LABEL[row.channel] ?? row.channel);
+            }
+          }
+        }
         if (isSessionItem && activeSession?.id) {
           await admin
             .from("sms_sessions")
@@ -4114,6 +4164,7 @@ async function runAgentTurn(
           notes: refreshed.notes,
           askPrice: nextAsk,
           floorPrice: nextFloor,
+          livePriceSyncQueued: livePriceSyncChannels,
           channels: net.marketplaceList,
           bestChannel: net.bestChannelLabel,
           bestNet: net.bestNet,

@@ -1575,7 +1575,28 @@ async function handleNodeTask(context, task) {
         typeof task.payload?.url === "string" && /^https?:\/\//i.test(task.payload.url.trim())
           ? task.payload.url.trim()
           : "";
-      const startUrl = listingUrl || CLOSET_URL[task.channel];
+      const title = typeof task.payload?.title === "string" ? task.payload.title.trim() : "";
+      const externalId =
+        typeof task.payload?.externalId === "string" ? task.payload.externalId.trim() : "";
+      const price = Number(task.payload?.price);
+      const priceDropFrom = Number(task.payload?.priceDropFrom);
+      const isPriceChange =
+        Number.isFinite(price) &&
+        price > 0 &&
+        (Boolean(task.payload?.reprice) ||
+          (Number.isFinite(priceDropFrom) && price !== priceDropFrom));
+
+      // On eBay, Seller Hub Active Listings has direct Edit / inline Buy It Now price editing
+      // whereas public /itm/ pages often hide or redirect seller controls.
+      const startUrl =
+        isPriceChange && task.channel === "ebay"
+          ? "https://www.ebay.com/sh/lst/active"
+          : isPriceChange && task.channel === "facebook" && !listingUrl
+            ? "https://www.facebook.com/marketplace/you/selling"
+            : isPriceChange && task.channel === "depop" && !listingUrl
+              ? "https://www.depop.com/sellinghub/selling/"
+              : listingUrl || CLOSET_URL[task.channel];
+
       if (!startUrl) {
         await page.close().catch(() => {});
         await api(`/api/ext/tasks/${task.id}`, {
@@ -1586,26 +1607,28 @@ async function handleNodeTask(context, task) {
         return;
       }
 
-      const title = typeof task.payload?.title === "string" ? task.payload.title.trim() : "";
-      const price = Number(task.payload?.price);
-      const priceDropFrom = Number(task.payload?.priceDropFrom);
-      const isPriceDrop =
-        Number.isFinite(priceDropFrom) &&
-        Number.isFinite(price) &&
-        price > 0 &&
-        price < priceDropFrom;
+      const directionVerb =
+        Number.isFinite(priceDropFrom) && priceDropFrom > 0 && price > priceDropFrom
+          ? "Raise"
+          : Number.isFinite(priceDropFrom) && priceDropFrom > 0 && price < priceDropFrom
+            ? "Lower"
+            : "Update";
 
-      const prompt = isPriceDrop
+      const prompt = isPriceChange
         ? [
-            `Lower the price on this active listing on ${task.channel} from $${priceDropFrom} to $${price} using visual pixel clicks.`,
-            listingUrl
+            `${directionVerb} the asking price on this active listing on ${task.channel} to $${price} using visual pixel clicks.`,
+            listingUrl && task.channel !== "ebay"
               ? `Listing URL: ${listingUrl}`
-              : `Starting from your seller listings (${startUrl}), locate this active listing first.`,
+              : `Starting from your seller active listings (${startUrl}), locate this active listing first.`,
             title ? `Listing title: ${title}` : null,
-            `Old price: $${priceDropFrom}`,
+            externalId ? `Listing ID: ${externalId}` : null,
+            Number.isFinite(priceDropFrom) && priceDropFrom > 0 ? `Previous price: $${priceDropFrom}` : null,
             `New target price: $${price}`,
-            "Steps: open the listing's Edit / Revise form (on eBay click Revise your item -> update Buy It Now price -> Revise it; on Facebook Marketplace click the '...' menu or Edit listing -> update Price -> Update; on Depop/Poshmark/Mercari/Grailed/Vinted click Edit -> update Price -> Save).",
-            "Do NOT delete the listing or remove photos — only change the price to $" + price + " and save.",
+            "Steps: open the listing's Edit / Revise form (on eBay Seller Hub click Edit or the inline Buy It Now price cell for the matching row -> update Buy It Now price to $" +
+              price +
+              " -> Save/Revise; on Facebook Marketplace click '...' or Edit listing -> update Price -> Update; on Depop Selling Hub open the matching item -> Edit -> update Price -> Save; on Vinted/Poshmark/Mercari/Grailed click Edit -> update Price -> Save).",
+            "If the listing is ALREADY priced at $" + price + ", reply immediately: DONE: price updated to $" + price,
+            "Do NOT delete the listing or remove photos - only change the price to $" + price + " and save.",
             "If redirected to a sign-in screen, sign in once using {{VAULT_USERNAME}} and {{VAULT_PASSWORD}} (and {{VAULT_TOTP}} if asked for an authenticator code), then finish updating the price.",
             "STRICT COMPLIANCE RULE: NEVER attempt to solve, click through, or bypass any CAPTCHA, Cloudflare Turnstile, or anti-bot challenge. If CAPTCHA, SMS/email 2FA, or a sold/missing listing blocks you, STOP IMMEDIATELY and reply: BLOCKED: <exact reason>.",
             `Once the new price ($${price}) is saved and confirmed on screen, reply: DONE: price updated to $${price}`,

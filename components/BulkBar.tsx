@@ -7,12 +7,13 @@ import {
   bulkDeleteItems,
   bulkDropPrices,
   bulkMarkSold,
+  bulkSetPrice,
   categorizeAndListItems,
   mergeAndListItems,
 } from "@/app/actions";
 import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
 
-type BusyAction = "merge-list" | "merge-only" | "list-all" | "drop" | "sold" | "delete" | null;
+type BusyAction = "merge-list" | "merge-only" | "list-all" | "set-price" | "drop" | "sold" | "delete" | null;
 
 const SOLD_CHANNEL_OPTIONS: Channel[] = [
   "facebook",
@@ -45,6 +46,8 @@ export default function BulkBar({
   hasNode?: boolean;
 }) {
   const [percent, setPercent] = useState("10");
+  const [confirmingSetPrice, setConfirmingSetPrice] = useState(false);
+  const [targetPrice, setTargetPrice] = useState("");
   const [confirmingDrop, setConfirmingDrop] = useState(false);
   const [confirmingSold, setConfirmingSold] = useState(false);
   const [soldChannel, setSoldChannel] = useState<Channel>("facebook");
@@ -60,6 +63,7 @@ export default function BulkBar({
 
   // Reset pending confirmation whenever selection or percent changes.
   useEffect(() => {
+    setConfirmingSetPrice(false);
     setConfirmingDrop(false);
     setConfirmingSold(false);
     setConfirmingDelete(false);
@@ -155,6 +159,36 @@ export default function BulkBar({
     });
   };
 
+  const executeSetPrice = () => {
+    const parsed = Number(targetPrice.trim());
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 100_000) {
+      setNote({ tone: "bad", text: "Enter a valid asking price ($1 to $100,000)." });
+      return;
+    }
+    setNote(null);
+    setConfirmingSetPrice(false);
+    setBusyAction("set-price");
+    start(async () => {
+      const outcome = await bulkSetPrice(selected, parsed);
+      setBusyAction(null);
+      if (!outcome.ok) {
+        setNote({ tone: "bad", text: outcome.error });
+        return;
+      }
+      setTargetPrice("");
+      const syncMsg =
+        outcome.syncedQueued > 0
+          ? ` and updating live on ${outcome.syncedChannels.join(", ")} in your cloud browser.`
+          : ".";
+      setNote({
+        tone: "ok",
+        text: `Updated ${outcome.changed} ${outcome.changed === 1 ? "item" : "items"} to $${parsed}${syncMsg}`,
+      });
+      onClear();
+      router.refresh();
+    });
+  };
+
   const executeDrop = () => {
     if (!pctValid) {
       setNote({ tone: "bad", text: "Enter a drop percentage between 1% and 89%." });
@@ -171,6 +205,9 @@ export default function BulkBar({
         return;
       }
       const parts = [`${outcome.changed} repriced`];
+      if (outcome.syncedQueued > 0) {
+        parts.push(`updating live on ${outcome.syncedChannels.join(", ")}`);
+      }
       if (outcome.floored > 0) parts.push(`${outcome.floored} stopped at their floor`);
       if (outcome.skipped > 0) parts.push(`${outcome.skipped} left alone`);
       setNote({ tone: "ok", text: parts.join(" · ") });
@@ -251,8 +288,12 @@ export default function BulkBar({
       role="region"
       aria-label="Bulk actions"
       onKeyDown={(e) => {
-        if (e.key === "Escape" && (confirmingDrop || confirmingSold || confirmingDelete)) {
+        if (
+          e.key === "Escape" &&
+          (confirmingSetPrice || confirmingDrop || confirmingSold || confirmingDelete)
+        ) {
           e.preventDefault();
+          setConfirmingSetPrice(false);
           setConfirmingDrop(false);
           setConfirmingSold(false);
           setConfirmingDelete(false);
@@ -261,7 +302,52 @@ export default function BulkBar({
     >
       <strong className="bulkbar-count">{selected.length} selected</strong>
 
-      {confirmingDrop ? (
+      {confirmingSetPrice ? (
+        <div className="bulkbar-confirm" role="group" aria-label="Set asking price across all platforms">
+          <span>
+            Set ask price for <strong>{selected.length}</strong>{" "}
+            {selected.length === 1 ? "item" : "items"} to
+          </span>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: "4px", fontSize: "13px" }}>
+            <span>$</span>
+            <input
+              type="number"
+              min="1"
+              step="0.01"
+              placeholder="e.g. 55"
+              value={targetPrice}
+              aria-label="New asking price"
+              onChange={(e) => setTargetPrice(e.target.value)}
+              style={{
+                width: "90px",
+                height: "30px",
+                padding: "0 8px",
+                borderRadius: "8px",
+                border: "1px solid var(--rule)",
+                background: "var(--raised)",
+                color: "var(--ink)",
+                fontSize: "13px",
+              }}
+            />
+          </label>
+          <button
+            type="button"
+            className="button button-sm"
+            disabled={pending || !targetPrice.trim()}
+            onClick={executeSetPrice}
+          >
+            {busyAction === "set-price" ? "Updating…" : "Update & sync all platforms"}
+          </button>
+          <button
+            type="button"
+            className="button button-sm button-quiet"
+            disabled={pending}
+            onClick={() => setConfirmingSetPrice(false)}
+          >
+            Cancel
+          </button>
+        </div>
+      ) : confirmingDrop ? (
         <div className="bulkbar-confirm" role="group" aria-label="Confirm bulk price drop">
           <span>
             Confirm: drop <strong>{selected.length}</strong>{" "}
@@ -433,6 +519,21 @@ export default function BulkBar({
             </button>
           )}
 
+          <button
+            type="button"
+            className="pill"
+            disabled={pending}
+            onClick={() => {
+              setNote(null);
+              setConfirmingDrop(false);
+              setConfirmingSold(false);
+              setConfirmingDelete(false);
+              setConfirmingSetPrice(true);
+            }}
+          >
+            {busyAction === "set-price" ? "Updating…" : "Set price…"}
+          </button>
+
           <label className="bulkbar-drop">
             <span>Drop</span>
             <input
@@ -451,6 +552,7 @@ export default function BulkBar({
             className="pill"
             disabled={pending || !pctValid}
             onClick={() => {
+              setConfirmingSetPrice(false);
               setConfirmingSold(false);
               setConfirmingDelete(false);
               setConfirmingDrop(true);
@@ -465,6 +567,7 @@ export default function BulkBar({
             disabled={pending}
             onClick={() => {
               setNote(null);
+              setConfirmingSetPrice(false);
               setConfirmingDrop(false);
               setConfirmingDelete(false);
               setConfirmingSold(true);
@@ -479,6 +582,7 @@ export default function BulkBar({
             disabled={pending}
             onClick={() => {
               setNote(null);
+              setConfirmingSetPrice(false);
               setConfirmingDrop(false);
               setConfirmingSold(false);
               setConfirmingDelete(true);

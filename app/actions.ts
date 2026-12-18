@@ -442,21 +442,41 @@ export async function confirmItem(formData: FormData) {
 
   if (error) throw new Error(`Saving failed: ${error.message}`);
 
-  // Push the new asking price onto every listing that hasn't gone live yet.
-  // Without this the drafts keep whatever price they were created with — which
-  // is 0, because they're generated at identification time, before pricing.
   const listPrice = Number(formData.get("list_price") ?? 0) || null;
-  if (listPrice) {
-    // Draft AND live. Filtering to draft meant a price drop on something
-    // already listed changed the number on Flock's dashboard and nothing on
-    // the marketplace form — and price drops on live stock are most of what a
-    // seller does after the first week. Sold and ended listings keep the price
-    // they actually went for; rewriting those would corrupt the books.
+  if (listPrice && listPrice > 0) {
+    const {
+      data: { user: priceUser },
+    } = await supabase.auth.getUser();
+    const { data: liveBefore } = await supabase
+      .from("listings")
+      .select("id, channel, url, external_id, title, price")
+      .eq("item_id", id)
+      .eq("status", "live");
+
     await supabase
       .from("listings")
       .update({ price: listPrice })
       .eq("item_id", id)
       .in("status", ["draft", "live"]);
+
+    if (priceUser && liveBefore && liveBefore.length > 0) {
+      const itemTitle = text("title") ?? "Untitled";
+      await queueLivePriceSyncTasks(
+        priceUser.id,
+        id,
+        itemTitle,
+        listPrice,
+        liveBefore as Array<{
+          id: string;
+          channel: Channel;
+          url: string | null;
+          external_id: string | null;
+          title: string | null;
+          price: number | string | null;
+        }>,
+        { onlyIfDifferent: true }
+      );
+    }
   }
 
   revalidatePath(`/items/${id}`);
@@ -2026,11 +2046,166 @@ export async function resolveDelistTask(
  * they would accept has already made this decision once; a bulk action that
  * quietly walks past it would be the app overruling them at scale.
  */
+async function queueLivePriceSyncTasks(
+  userId: string,
+  itemId: string,
+  itemTitle: string,
+  newPrice: number,
+  liveListings: Array<{
+    id: string;
+    channel: Channel;
+    url: string | null;
+    external_id: string | null;
+    title: string | null;
+    price: number | string | null;
+  }>,
+  opts?: { onlyIfDifferent?: boolean }
+): Promise<{ queued: number; channels: string[] }> {
+  const admin = supabaseAdmin();
+  let queued = 0;
+  const channels = new Set<string>();
+
+  for (const row of liveListings) {
+    if (isConsignment(row.channel)) continue;
+    const prevPrice =
+      row.price !== null && row.price !== undefined ? Number(row.price) : null;
+    if (
+      opts?.onlyIfDifferent &&
+      prevPrice !== null &&
+      Number.isFinite(prevPrice) &&
+      Math.abs(prevPrice - newPrice) < 0.005
+    ) {
+      continue;
+    }
+    const { error } = await admin.from("node_tasks").insert({
+      user_id: userId,
+      kind: "refresh_listing",
+      channel: row.channel,
+      item_id: itemId,
+      listing_id: row.id,
+      payload: {
+        url: row.url ?? null,
+        externalId: row.external_id ?? null,
+        title: row.title ?? itemTitle,
+        price: newPrice,
+        priceDropFrom: prevPrice && Number.isFinite(prevPrice) && prevPrice > 0 ? prevPrice : undefined,
+        reprice: true,
+      },
+      status: "queued",
+    });
+    if (!error) {
+      queued += 1;
+      channels.add(CHANNEL_LABEL[row.channel] ?? row.channel);
+    }
+  }
+
+  return { queued, channels: [...channels] };
+}
+
+/**
+ * Set an exact asking price across one or more selected items and automatically
+ * queue cloud-browser price updates on every live marketplace listing.
+ */
+export async function bulkSetPrice(
+  itemIdsRaw: string[],
+  newPriceRaw: number
+): Promise<
+  | { ok: true; changed: number; skipped: number; syncedQueued: number; syncedChannels: string[] }
+  | { ok: false; error: string }
+> {
+  const itemIds = Array.from(
+    new Set(itemIdsRaw.filter((id) => typeof id === "string" && id.trim()))
+  );
+  if (itemIds.length === 0) return { ok: false, error: "Nothing selected." };
+
+  const newPrice = Math.round(Number(newPriceRaw) * 100) / 100;
+  if (!Number.isFinite(newPrice) || newPrice < 1 || newPrice > 100_000) {
+    return { ok: false, error: "Enter a valid price ($1 to $100,000)." };
+  }
+
+  const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "You're signed out." };
+
+  const { data: items } = await supabase
+    .from("items")
+    .select("id, title, status")
+    .in("id", itemIds);
+
+  if (!items?.length) return { ok: false, error: "Those items are gone." };
+
+  let changed = 0;
+  let skipped = 0;
+  let syncedQueued = 0;
+  const syncedChannelSet = new Set<string>();
+
+  for (const item of items) {
+    if (item.status === "sold" || item.status === "donated") {
+      skipped += 1;
+      continue;
+    }
+
+    const { data: liveBefore } = await supabase
+      .from("listings")
+      .select("id, channel, url, external_id, title, price")
+      .eq("item_id", item.id)
+      .eq("status", "live");
+
+    await supabase.from("items").update({ list_price: newPrice }).eq("id", item.id);
+    await supabase
+      .from("listings")
+      .update({ price: newPrice })
+      .eq("item_id", item.id)
+      .in("status", ["draft", "live"]);
+
+    if (liveBefore && liveBefore.length > 0) {
+      const synced = await queueLivePriceSyncTasks(
+        user.id,
+        item.id,
+        item.title,
+        newPrice,
+        liveBefore as Array<{
+          id: string;
+          channel: Channel;
+          url: string | null;
+          external_id: string | null;
+          title: string | null;
+          price: number | string | null;
+        }>
+      );
+      syncedQueued += synced.queued;
+      for (const ch of synced.channels) syncedChannelSet.add(ch);
+    }
+
+    changed += 1;
+    revalidatePath(`/items/${item.id}`);
+  }
+
+  revalidatePath("/");
+  return {
+    ok: true,
+    changed,
+    skipped,
+    syncedQueued,
+    syncedChannels: [...syncedChannelSet],
+  };
+}
+
 export async function bulkDropPrices(
   itemIds: string[],
   percent: number
 ): Promise<
-  { ok: true; changed: number; floored: number; skipped: number } | { ok: false; error: string }
+  | {
+      ok: true;
+      changed: number;
+      floored: number;
+      skipped: number;
+      syncedQueued: number;
+      syncedChannels: string[];
+    }
+  | { ok: false; error: string }
 > {
   if (itemIds.length === 0) return { ok: false, error: "Nothing selected." };
   if (!Number.isFinite(percent) || percent <= 0 || percent >= 90) {
@@ -2045,7 +2220,7 @@ export async function bulkDropPrices(
 
   const { data: items } = await supabase
     .from("items")
-    .select("id, list_price, floor_price, status")
+    .select("id, title, list_price, floor_price, status")
     .in("id", itemIds);
 
   if (!items?.length) return { ok: false, error: "Those items are gone." };
@@ -2053,6 +2228,8 @@ export async function bulkDropPrices(
   let changed = 0;
   let floored = 0;
   let skipped = 0;
+  let syncedQueued = 0;
+  const syncedChannelSet = new Set<string>();
 
   for (const item of items) {
     // Nothing to drop from, or already gone.
@@ -2074,16 +2251,17 @@ export async function bulkDropPrices(
     }
 
     if (next >= current) {
-      // Already at or below where the drop would land — most often a garment
-      // already sitting on its floor. Counted once, as skipped. It used to be
-      // counted as floored AND skipped, so one selected item reported "0
-      // repriced · 1 stopped at floor · 1 skipped" and the seller was told
-      // about two garments when they had chosen one.
       skipped += 1;
       continue;
     }
 
     if (hitFloor) floored += 1;
+
+    const { data: liveBefore } = await supabase
+      .from("listings")
+      .select("id, channel, url, external_id, title, price")
+      .eq("item_id", item.id)
+      .eq("status", "live");
 
     await supabase.from("items").update({ list_price: next }).eq("id", item.id);
     await supabase
@@ -2092,11 +2270,37 @@ export async function bulkDropPrices(
       .eq("item_id", item.id)
       .in("status", ["draft", "live"]);
 
+    if (liveBefore && liveBefore.length > 0) {
+      const synced = await queueLivePriceSyncTasks(
+        user.id,
+        item.id,
+        item.title,
+        next,
+        liveBefore as Array<{
+          id: string;
+          channel: Channel;
+          url: string | null;
+          external_id: string | null;
+          title: string | null;
+          price: number | string | null;
+        }>
+      );
+      syncedQueued += synced.queued;
+      for (const ch of synced.channels) syncedChannelSet.add(ch);
+    }
+
     changed += 1;
   }
 
   revalidatePath("/");
-  return { ok: true, changed, floored, skipped };
+  return {
+    ok: true,
+    changed,
+    floored,
+    skipped,
+    syncedQueued,
+    syncedChannels: [...syncedChannelSet],
+  };
 }
 
 /**
