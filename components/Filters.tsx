@@ -26,8 +26,8 @@ const STATUS_LABEL: Record<string, string> = Object.fromEntries(
 const SORTS = [
   { value: "sku", label: "SKU" },
   { value: "aging", label: "Oldest listed" },
-  { value: "profit", label: "Best profit" },
-  { value: "price", label: "Highest ask" },
+  { value: "profit", label: "Best net" },
+  { value: "price", label: "Highest payout" },
 ];
 
 function href(current: FilterParams, patch: Partial<FilterParams>) {

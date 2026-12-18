@@ -196,8 +196,54 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     }
 
     if (task.kind === "delist") {
+      const delistPayload = (task.payload ?? {}) as {
+        url?: string;
+        title?: string;
+        relistAfter?: boolean;
+        relistListingId?: string;
+      };
       if (nextStatus === "done") {
-        if (task.listing_id) {
+        const targetListingId = delistPayload.relistListingId || task.listing_id;
+        if (delistPayload.relistAfter && targetListingId && task.item_id && task.channel) {
+          // Stale relist step 2: old listing is now ended on the marketplace.
+          // Reset the listing row to draft with a fresh clock and immediately
+          // queue an auto-submit fill_job to repost it brand-new (age -> 0d).
+          await admin
+            .from("listings")
+            .update({
+              status: "draft",
+              url: null,
+              external_id: null,
+              posted_at: null,
+            })
+            .eq("id", targetListingId)
+            .eq("user_id", who.userId)
+            .neq("status", "sold");
+
+          const { error: jobInsErr } = await admin.from("fill_jobs").insert({
+            user_id: who.userId,
+            listing_id: targetListingId,
+            channel: task.channel,
+            auto_submit: true,
+          });
+          if (jobInsErr && jobInsErr.code === "23505") {
+            await admin
+              .from("fill_jobs")
+              .update({
+                status: "queued",
+                auto_submit: true,
+                node_id: null,
+                error: null,
+                outcome: null,
+                report_id: null,
+                claimed_at: null,
+                finished_at: null,
+              })
+              .eq("listing_id", targetListingId)
+              .eq("user_id", who.userId)
+              .in("status", ["needs_seller", "failed", "filled"]);
+          }
+        } else if (task.listing_id) {
           await admin
             .from("delist_tasks")
             .update({ state: "gone", resolved_at: now })
@@ -211,7 +257,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
             .neq("status", "sold");
         }
       } else if (nextStatus === "needs_seller" || nextStatus === "failed") {
-        const payload = (task.payload ?? {}) as { url?: string; title?: string };
+        const payload = delistPayload;
         const { data: item } = task.item_id
           ? await admin
               .from("items")

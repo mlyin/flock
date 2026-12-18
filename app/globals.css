@@ -1362,6 +1362,39 @@ button.mchip:disabled { cursor: default; opacity: .5; }
 .grid-lean th { padding: 11px 14px; background: var(--surface); }
 .grid-lean td { padding: 12px 14px; }
 .grid-lean tbody tr:last-child td { border-bottom: none; }
+.status-cell-stack {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.relist-inline-btn {
+  appearance: none;
+  border: 1px solid var(--rule);
+  background: var(--raised);
+  color: var(--ink-2);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: border-color .12s ease, color .12s ease, background .12s ease;
+}
+.relist-inline-btn:hover:not(:disabled) {
+  border-color: var(--brand);
+  color: var(--ink);
+  background: var(--brand-soft);
+}
+.relist-inline-btn:disabled {
+  opacity: .55;
+  cursor: wait;
+}
+.relist-inline-done {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--sage);
+}
 
 .cell-sub {
   font-family: var(--mono);
@@ -1433,6 +1466,7 @@ button.mchip:disabled { cursor: default; opacity: .5; }
   .grid-lean td[data-cell="channels"] { margin-top: 10px; }
 
   /* Money and age sit on one labelled line. */
+  .grid-lean td[data-cell="payout"],
   .grid-lean td[data-cell="ask"],
   .grid-lean td[data-cell="net"],
   .grid-lean td[data-cell="age"] {

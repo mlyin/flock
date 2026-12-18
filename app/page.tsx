@@ -33,6 +33,7 @@ import { getOnboardingPreferences, getVaultCredentials } from "@/app/vault-actio
 import BulkController from "@/components/BulkController";
 import OnboardingPicker from "@/components/OnboardingPicker";
 import PendingFills from "@/components/PendingFills";
+import RelistStaleButton from "@/components/RelistStaleButton";
 import SyncAllPlatformsButton from "@/components/SyncAllPlatformsButton";
 import VaultPanel from "@/components/VaultPanel";
 import { isImportableChannel } from "@/lib/closet-import";
@@ -338,8 +339,7 @@ export default async function Inventory({
                 </th>
                 <th scope="col">Item</th>
                 <th scope="col">Channels</th>
-                <th scope="col" className="num">Ask</th>
-                <th scope="col" className="num">Net</th>
+                <th scope="col" className="num">Payout</th>
                 <th scope="col" className="num">Age</th>
                 <th scope="col">Status</th>
               </tr>
@@ -408,40 +408,59 @@ export default async function Inventory({
                       />
                     </td>
 
-                    <td className="num" data-cell="ask" data-label="Ask">
-                      {item.askingPrice ? usd(item.askingPrice) : <span className="muted">—</span>}
-                      <div className="cell-sub">{usd(item.cost_basis)} cost</div>
-                    </td>
-
-                    <td className="num" data-cell="net" data-label="Net">
-                      {net === null ? (
-                        <span className="muted">—</span>
-                      ) : (
+                    <td className="num" data-cell="payout" data-label="Payout">
+                      {net !== null ? (
                         <>
                           <span
                             title={
                               projection
-                                ? `Best of the channels it's live on: ${CHANNEL_LABEL[projection.channel]}`
-                                : `Actual, on ${CHANNEL_LABEL[item.sale!.channel]}`
+                                ? `Estimated payout after fees on ${CHANNEL_LABEL[projection.channel]}${item.askingPrice ? ` (listed at ${usd(item.askingPrice)})` : ""}`
+                                : `Actual payout received on ${CHANNEL_LABEL[item.sale!.channel]}`
                             }
                           >
                             {projection ? "~" : ""}
                             {usd(net)}
                             {projection && <ChannelIcon channel={projection.channel} size={13} />}
                           </span>
-                          {profit !== null && (
-                            <div className={`cell-sub ${profit >= 0 ? "num-pos" : "num-neg"}`}>
-                              {profit >= 0 ? "+" : ""}
-                              {usd(profit)} profit
-                            </div>
-                          )}
+                          <div className="cell-sub">
+                            {item.sale ? (
+                              <>
+                                {usd(item.sale.sold_price)} sold
+                                {item.cost_basis > 0 && profit !== null && (
+                                  <span className={profit >= 0 ? "num-pos" : "num-neg"}>
+                                    {" · "}
+                                    {profit >= 0 ? "+" : ""}
+                                    {usd(profit)}
+                                  </span>
+                                )}
+                              </>
+                            ) : item.askingPrice ? (
+                              <>
+                                {usd(item.askingPrice)} ask
+                                {item.cost_basis > 0 && profit !== null && (
+                                  <span className={profit >= 0 ? "num-pos" : "num-neg"}>
+                                    {" · "}
+                                    {profit >= 0 ? "+" : ""}
+                                    {usd(profit)}
+                                  </span>
+                                )}
+                              </>
+                            ) : null}
+                          </div>
                         </>
+                      ) : item.askingPrice ? (
+                        <>
+                          <span>{usd(item.askingPrice)}</span>
+                          <div className="cell-sub">ask</div>
+                        </>
+                      ) : (
+                        <span className="muted">-</span>
                       )}
                     </td>
 
                     <td className="num" data-cell="age" data-label="Age">
                       {shelf === null ? (
-                        <span className="muted">—</span>
+                        <span className="muted">-</span>
                       ) : (
                         <span
                           className={shelf.kind === "to-sell" ? "muted" : undefined}
@@ -453,9 +472,12 @@ export default async function Inventory({
                     </td>
 
                     <td data-cell="status">
-                      <span className={badge.cls}>
-                        <span aria-hidden="true">{badge.symbol}</span> {badge.label}
-                      </span>
+                      <div className="status-cell-stack">
+                        <span className={badge.cls}>
+                          <span aria-hidden="true">{badge.symbol}</span> {badge.label}
+                        </span>
+                        {aging && <RelistStaleButton itemId={item.id} />}
+                      </div>
                     </td>
                   </tr>
                 );

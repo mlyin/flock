@@ -7,13 +7,23 @@ import {
   bulkDeleteItems,
   bulkDropPrices,
   bulkMarkSold,
+  bulkRelistFresh,
   bulkSetPrice,
   categorizeAndListItems,
   mergeAndListItems,
 } from "@/app/actions";
 import { CHANNEL_LABEL, type Channel } from "@/lib/fees";
 
-type BusyAction = "merge-list" | "merge-only" | "list-all" | "set-price" | "drop" | "sold" | "delete" | null;
+type BusyAction =
+  | "merge-list"
+  | "merge-only"
+  | "list-all"
+  | "set-price"
+  | "drop"
+  | "relist"
+  | "sold"
+  | "delete"
+  | null;
 
 const SOLD_CHANNEL_OPTIONS: Channel[] = [
   "facebook",
@@ -49,6 +59,7 @@ export default function BulkBar({
   const [confirmingSetPrice, setConfirmingSetPrice] = useState(false);
   const [targetPrice, setTargetPrice] = useState("");
   const [confirmingDrop, setConfirmingDrop] = useState(false);
+  const [confirmingRelist, setConfirmingRelist] = useState(false);
   const [confirmingSold, setConfirmingSold] = useState(false);
   const [soldChannel, setSoldChannel] = useState<Channel>("facebook");
   const [soldPrice, setSoldPrice] = useState("");
@@ -65,6 +76,7 @@ export default function BulkBar({
   useEffect(() => {
     setConfirmingSetPrice(false);
     setConfirmingDrop(false);
+    setConfirmingRelist(false);
     setConfirmingSold(false);
     setConfirmingDelete(false);
   }, [selected.length, percent]);
@@ -215,6 +227,27 @@ export default function BulkBar({
     });
   };
 
+  const executeRelistFresh = () => {
+    if (selected.length === 0) return;
+    setNote(null);
+    setConfirmingRelist(false);
+    setBusyAction("relist");
+    start(async () => {
+      const outcome = await bulkRelistFresh(selected);
+      setBusyAction(null);
+      if (!outcome.ok) {
+        setNote({ tone: "bad", text: outcome.error });
+        return;
+      }
+      setNote({
+        tone: "ok",
+        text: `Queued delete & fresh repost for ${outcome.items} ${outcome.items === 1 ? "item" : "items"} across ${outcome.channels.join(", ")} (${outcome.queued} ${outcome.queued === 1 ? "listing" : "listings"}).`,
+      });
+      onClear();
+      router.refresh();
+    });
+  };
+
   const executeMarkSold = () => {
     if (selected.length === 0) return;
     const trimmedPrice = soldPrice.trim();
@@ -290,11 +323,12 @@ export default function BulkBar({
       onKeyDown={(e) => {
         if (
           e.key === "Escape" &&
-          (confirmingSetPrice || confirmingDrop || confirmingSold || confirmingDelete)
+          (confirmingSetPrice || confirmingDrop || confirmingRelist || confirmingSold || confirmingDelete)
         ) {
           e.preventDefault();
           setConfirmingSetPrice(false);
           setConfirmingDrop(false);
+          setConfirmingRelist(false);
           setConfirmingSold(false);
           setConfirmingDelete(false);
         }
@@ -361,6 +395,30 @@ export default function BulkBar({
             className="button button-sm button-quiet"
             disabled={pending}
             onClick={() => setConfirmingDrop(false)}
+          >
+            Cancel
+          </button>
+        </div>
+      ) : confirmingRelist ? (
+        <div className="bulkbar-confirm" role="group" aria-label="Confirm delete and fresh repost">
+          <span>
+            Delete &amp; repost <strong>{selected.length}</strong>{" "}
+            {selected.length === 1 ? "item" : "items"} fresh across live platforms? Resets listing age
+            to 0d.
+          </span>
+          <button
+            type="button"
+            className="button button-sm"
+            disabled={pending}
+            onClick={executeRelistFresh}
+          >
+            {busyAction === "relist" ? "Relisting..." : "Delete & repost fresh"}
+          </button>
+          <button
+            type="button"
+            className="button button-sm button-quiet"
+            disabled={pending}
+            onClick={() => setConfirmingRelist(false)}
           >
             Cancel
           </button>
@@ -569,6 +627,23 @@ export default function BulkBar({
               setNote(null);
               setConfirmingSetPrice(false);
               setConfirmingDrop(false);
+              setConfirmingSold(false);
+              setConfirmingDelete(false);
+              setConfirmingRelist(true);
+            }}
+          >
+            {busyAction === "relist" ? "Relisting..." : "Relist fresh…"}
+          </button>
+
+          <button
+            type="button"
+            className="pill"
+            disabled={pending}
+            onClick={() => {
+              setNote(null);
+              setConfirmingSetPrice(false);
+              setConfirmingDrop(false);
+              setConfirmingRelist(false);
               setConfirmingDelete(false);
               setConfirmingSold(true);
             }}

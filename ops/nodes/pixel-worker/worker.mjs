@@ -1243,12 +1243,22 @@ async function handleNodeTask(context, task) {
       // On eBay, Seller Hub Active Listings has direct "Actions -> End listing"
       // controls whereas public /itm/ pages do not. On Facebook Marketplace,
       // "Your Listings" also exposes direct "... -> Delete listing".
+      // On Vinted, opening /items/<id> directly scrolled down ~600px puts the
+      // Delete button directly in view below the photo gallery.
+      const vintedDelistId =
+        task.channel === "vinted"
+          ? (externalId.match(/^(\d{6,20})$/)?.[1] ||
+              payloadUrl.match(/\/items\/(\d{6,20})(?:[-/]|$)/)?.[1] ||
+              "")
+          : "";
       const startUrl =
         task.channel === "ebay"
           ? "https://www.ebay.com/sh/lst/active"
           : task.channel === "facebook"
             ? "https://www.facebook.com/marketplace/you/selling"
-            : payloadUrl || CLOSET_URL[task.channel];
+            : task.channel === "vinted" && vintedDelistId
+              ? `https://www.vinted.com/items/${vintedDelistId}`
+              : payloadUrl || CLOSET_URL[task.channel];
 
       if (!startUrl) {
         await page.close().catch(() => {});
@@ -1293,6 +1303,7 @@ async function handleNodeTask(context, task) {
         allowVaultSignIn: true,
         allowAutoPublish: true,
         allowAutoDelist: true,
+        initialScrollY: vintedDelistId ? 600 : 0,
       });
       if (signal.kind === "done") {
         await page.close().catch(() => {});
@@ -3200,13 +3211,19 @@ async function pollOnce() {
 
     const signInTasks = tasks.filter((t) => t.kind === "sign_in");
     const createAccountTasks = tasks.filter((t) => t.kind === "create_account");
-    const otherTasks = tasks.filter((t) => t.kind !== "sign_in" && t.kind !== "create_account");
+    const delistTasks = tasks.filter((t) => t.kind === "delist");
+    const otherTasks = tasks.filter(
+      (t) => t.kind !== "sign_in" && t.kind !== "create_account" && t.kind !== "delist"
+    );
 
-    // Sign in and create accounts first so queued listings inherit fresh sessions immediately.
+    // Sign in, create accounts, and delist stale/sold listings BEFORE posting fresh fill jobs.
     for (const task of signInTasks) {
       await handleNodeTask(context, task);
     }
     for (const task of createAccountTasks) {
+      await handleNodeTask(context, task);
+    }
+    for (const task of delistTasks) {
       await handleNodeTask(context, task);
     }
     for (const job of jobs) {

@@ -2193,6 +2193,145 @@ export async function bulkSetPrice(
   };
 }
 
+/**
+ * Delete old/stale live marketplace listings and immediately repost them fresh
+ * once each delist finishes, resetting shelf age to 0d for fresh search placement.
+ */
+export async function bulkRelistFresh(
+  itemIdsRaw: string[]
+): Promise<
+  | { ok: true; items: number; queued: number; channels: string[] }
+  | { ok: false; error: string }
+> {
+  const itemIds = Array.from(
+    new Set(itemIdsRaw.filter((id) => typeof id === "string" && id.trim()))
+  );
+  if (itemIds.length === 0) return { ok: false, error: "Nothing selected." };
+  if (itemIds.length > 50) return { ok: false, error: "Relist at most 50 items at a time." };
+
+  const supabase = await supabaseServer();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "You're signed out." };
+
+  const admin = supabaseAdmin();
+  const [{ data: items }, { data: liveListings }, { data: openDelists }] = await Promise.all([
+    admin
+      .from("items")
+      .select("id, title, brand, size, color, material, condition, notes, status, list_price")
+      .eq("user_id", user.id)
+      .in("id", itemIds),
+    admin
+      .from("listings")
+      .select("id, item_id, channel, status, price, url, external_id, title, description")
+      .eq("user_id", user.id)
+      .in("item_id", itemIds)
+      .eq("status", "live"),
+    admin
+      .from("node_tasks")
+      .select("listing_id, item_id, channel")
+      .eq("user_id", user.id)
+      .eq("kind", "delist")
+      .in("status", ["queued", "running"]),
+  ]);
+
+  if (!items?.length) return { ok: false, error: "Could not find the selected items." };
+
+  const itemMap = new Map(items.map((it) => [it.id as string, it]));
+  const openKeys = new Set(
+    (openDelists ?? []).map((t) => `${t.listing_id ?? t.item_id}:${t.channel}`)
+  );
+
+  // Pick a fallback description from any sibling listing or item facts if a live
+  // imported listing has a blank description, so reposting is always complete.
+  const descByItem = new Map<string, string>();
+  for (const l of liveListings ?? []) {
+    if (typeof l.description === "string" && l.description.trim() && !descByItem.has(l.item_id as string)) {
+      descByItem.set(l.item_id as string, l.description.trim());
+    }
+  }
+
+  let queued = 0;
+  const touchedItems = new Set<string>();
+  const channelLabels = new Set<string>();
+
+  for (const l of liveListings ?? []) {
+    const ch = l.channel as Channel;
+    if (isConsignment(ch)) continue;
+    const item = itemMap.get(l.item_id as string);
+    if (!item || item.status === "sold" || item.status === "donated") continue;
+    if (openKeys.has(`${l.id}:${ch}`) || openKeys.has(`${item.id}:${ch}`)) continue;
+
+    const title = (typeof l.title === "string" && l.title.trim()) || (item.title as string) || "Item";
+    const price = Number(l.price) > 0 ? Number(l.price) : Number(item.list_price) > 0 ? Number(item.list_price) : null;
+    if (!l.description || !String(l.description).trim()) {
+      const fallbackDesc =
+        descByItem.get(item.id as string) ||
+        [
+          `${title} - ${(item.condition as string) || "good"} condition.`,
+          item.brand ? `Brand: ${item.brand}` : null,
+          item.size ? `Size: ${item.size}` : null,
+          item.color ? `Color: ${item.color}` : null,
+          item.material ? `Material: ${item.material}` : null,
+          item.notes ? String(item.notes) : null,
+        ]
+          .filter(Boolean)
+          .join("\n");
+      await admin
+        .from("listings")
+        .update({ title, description: fallbackDesc, ...(price ? { price } : {}) })
+        .eq("id", l.id)
+        .eq("user_id", user.id);
+    }
+
+    const { error: insErr } = await admin.from("node_tasks").insert({
+      user_id: user.id,
+      kind: "delist",
+      channel: ch,
+      item_id: item.id,
+      listing_id: l.id,
+      status: "queued",
+      payload: {
+        url: (l.url as string | null) ?? null,
+        title,
+        externalId: (l.external_id as string | null) ?? null,
+        price,
+        reason: "stale_relist",
+        allowAutoDelist: true,
+        relistAfter: true,
+        relistListingId: l.id,
+      },
+    });
+
+    if (!insErr) {
+      queued += 1;
+      touchedItems.add(item.id as string);
+      channelLabels.add(CHANNEL_LABEL[ch] ?? ch);
+      openKeys.add(`${l.id}:${ch}`);
+    }
+  }
+
+  if (queued === 0) {
+    return {
+      ok: false,
+      error: "No active live listings to relist (or relist is already queued).",
+    };
+  }
+
+  for (const id of touchedItems) {
+    revalidatePath(`/items/${id}`);
+  }
+  revalidatePath("/");
+
+  return {
+    ok: true,
+    items: touchedItems.size,
+    queued,
+    channels: [...channelLabels],
+  };
+}
+
 export async function bulkDropPrices(
   itemIds: string[],
   percent: number

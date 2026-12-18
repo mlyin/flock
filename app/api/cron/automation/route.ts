@@ -15,6 +15,7 @@ import {
   type AutomationRunStatus,
 } from "@/lib/automation";
 import { CHANNEL_LABEL, isConsignment, type Channel } from "@/lib/fees";
+import { AGING_DAYS } from "@/lib/inventory";
 import { notify } from "@/lib/push";
 import {
   DEFAULT_APP_URL,
@@ -413,20 +414,43 @@ async function runScheduledAutomation(request: NextRequest) {
         const item = unwrapItem(listing);
         const title = listing.title ?? item?.title ?? "Untitled listing";
         const price = toNum(listing.price) ?? 0;
+        const postedMs = listing.posted_at ? Date.parse(listing.posted_at) : Number.NaN;
+        const isAgingStale =
+          Number.isFinite(postedMs) && nowMs - postedMs >= AGING_DAYS * 86_400_000;
 
-        const { error: insErr } = await admin.from("node_tasks").insert({
-          user_id: userId,
-          kind: "refresh_listing",
-          channel: listing.channel,
-          item_id: listing.item_id,
-          listing_id: listing.id,
-          payload: {
-            url: listing.url ?? null,
-            title,
-            price,
-          },
-          status: "queued",
-        });
+        const { error: insErr } = await admin.from("node_tasks").insert(
+          isAgingStale
+            ? {
+                user_id: userId,
+                kind: "delist",
+                channel: listing.channel,
+                item_id: listing.item_id,
+                listing_id: listing.id,
+                payload: {
+                  url: listing.url ?? null,
+                  title,
+                  price,
+                  reason: "stale_relist",
+                  allowAutoDelist: true,
+                  relistAfter: true,
+                  relistListingId: listing.id,
+                },
+                status: "queued",
+              }
+            : {
+                user_id: userId,
+                kind: "refresh_listing",
+                channel: listing.channel,
+                item_id: listing.item_id,
+                listing_id: listing.id,
+                payload: {
+                  url: listing.url ?? null,
+                  title,
+                  price,
+                },
+                status: "queued",
+              }
+        );
 
         if (insErr) {
           totals.skipped++;
@@ -449,7 +473,9 @@ async function runScheduledAutomation(request: NextRequest) {
           item_id: listing.item_id,
           listing_id: listing.id,
           status: "queued",
-          summary: `Scheduled refresh on ${CHANNEL_LABEL[listing.channel]} for "${title}" ($${price.toFixed(2)}).`,
+          summary: isAgingStale
+            ? `Scheduled stale delete & fresh repost on ${CHANNEL_LABEL[listing.channel]} for "${title}" ($${price.toFixed(2)}).`
+            : `Scheduled refresh on ${CHANNEL_LABEL[listing.channel]} for "${title}" ($${price.toFixed(2)}).`,
         });
       }
     }
