@@ -26,11 +26,14 @@ export async function POST(request: Request) {
   const body = (await request.json().catch(() => null)) as {
     channel?: unknown;
     reason?: unknown;
+    heartbeatOnly?: unknown;
+    unreadCount?: unknown;
   } | null;
 
   const rawChannel =
     typeof body?.channel === "string" ? body.channel.trim().toLowerCase() : "";
   const channel = rawChannel as Channel;
+  const heartbeatOnly = body?.heartbeatOnly === true;
 
   if (!rawChannel || !CHANNELS.includes(channel) || isConsignment(channel)) {
     return json({ error: "Valid non-consignment marketplace channel is required." }, 400);
@@ -51,6 +54,24 @@ export async function POST(request: Request) {
 
   if (!node || node.status !== "ready") {
     return json({ error: "Only a ready cloud browser node may nudge inbox syncs." }, 403);
+  }
+
+  // Zero-token liveness heartbeat from the Playwright tab watcher: updates
+  // channel_syncs.last_sync_at without queueing any Gemini sync_inbox task.
+  if (heartbeatOnly) {
+    const now = new Date().toISOString();
+    const found =
+      typeof body?.unreadCount === "number" && Number.isFinite(body.unreadCount)
+        ? Math.max(0, Math.floor(body.unreadCount))
+        : 0;
+    await admin.from("channel_syncs").upsert({
+      user_id: who.userId,
+      channel,
+      last_sync_at: now,
+      found,
+      error: null,
+    });
+    return json({ ok: true, queued: false, heartbeat: true });
   }
 
   const freshCutoffIso = new Date(Date.now() - FRESH_SYNC_DEDUP_MS).toISOString();

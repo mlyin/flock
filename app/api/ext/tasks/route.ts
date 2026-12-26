@@ -9,11 +9,13 @@ export function OPTIONS() {
 }
 
 const PER_POLL = 1;
-// Fallback full-inbox poll cadence (default 3 hours, env-overridable).
-// The zero-token Playwright background watcher on the VPS handles real-time
-// unread nudges via /api/ext/inbox-nudge, so this periodic Gemini vision sweep
-// stays infrequent (still well under the 6-hour SyncHealth silence threshold)
-// instead of burning hundreds of idle vision calls per day.
+// Periodic Gemini auto-polling is OFF by default so idle Gemini spend is $0/day.
+// Real-time inbox detection runs via two $0-idle triggers:
+//   1. Marketplace email routing (/api/inbound/email)
+//   2. Zero-token Playwright background tab watcher (worker.mjs -> /api/ext/inbox-nudge)
+// Set FLOCK_AUTO_INBOX_SYNC=on only if you explicitly want timer-based fallback sweeps.
+const AUTO_INBOX_SYNC_ENABLED =
+  process.env.FLOCK_AUTO_INBOX_SYNC === "on" || process.env.FLOCK_AUTO_INBOX_SYNC === "true";
 const AUTO_INBOX_SYNC_INTERVAL_MS = Math.max(
   10 * 60 * 1000,
   Number(process.env.FLOCK_AUTO_INBOX_SYNC_MS || 3 * 60 * 60 * 1000)
@@ -176,7 +178,7 @@ export async function GET(request: Request) {
   });
   if (error) return json({ error: error.message }, 500);
 
-  if (!data || (Array.isArray(data) && data.length === 0)) {
+  if (AUTO_INBOX_SYNC_ENABLED && (!data || (Array.isArray(data) && data.length === 0))) {
     // Only run background inbox sync if there are no open fill jobs waiting.
     const { data: openFills } = await admin
       .from("fill_jobs")

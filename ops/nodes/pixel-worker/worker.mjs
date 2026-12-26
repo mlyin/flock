@@ -31,8 +31,22 @@ const API_BASE = (process.env.FLOCK_API_BASE || "https://www.sellonflock.com").r
 const NODE_TOKEN = (process.env.FLOCK_NODE_TOKEN || "").trim();
 const GEMINI_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
 const MODEL = process.env.GEMINI_COMPUTER_USE_MODEL || "gemini-4-neon";
+const INBOX_READ_MODEL = process.env.GEMINI_INBOX_READ_MODEL || "gemini-2.5-flash";
+const USE_COMPUTER_USE_INBOX =
+  process.env.FLOCK_INBOX_COMPUTER_USE === "on" || process.env.FLOCK_INBOX_COMPUTER_USE === "true";
 const THINKING_LEVEL = process.env.GEMINI_COMPUTER_USE_THINKING || "low";
 const CDP_URL = process.env.CDP_URL || "http://127.0.0.1:9222";
+const CDP_PORT = (() => {
+  try {
+    return new URL(CDP_URL).port || "9222";
+  } catch {
+    return "9222";
+  }
+})();
+const WATCHER_STATE_FILE =
+  process.env.FLOCK_WATCHER_STATE_FILE ||
+  path.join("/var/tmp", `flock-watcher-state-${CDP_PORT}.json`);
+const WATCHER_HEARTBEAT_MS = 30 * 60 * 1000;
 const POLL_MS = Math.max(2000, Number(process.env.POLL_MS || 5000));
 const IDLE_POLL_MS = Math.max(POLL_MS, Number(process.env.IDLE_POLL_MS || 12000));
 const MAX_ERROR_BACKOFF_MS = 60_000;
@@ -2182,6 +2196,126 @@ async function handleNodeTask(context, task) {
         }
       }
 
+      if (!USE_COMPUTER_USE_INBOX) {
+        const pagesToRead =
+          task.channel === "depop"
+            ? [
+                { label: "messages", url: "https://www.depop.com/messages/" },
+                { label: "offers", url: "https://www.depop.com/sellinghub/offers/" },
+              ]
+            : task.channel === "poshmark"
+              ? [
+                  { label: "offers", url: "https://poshmark.com/news/offer" },
+                  { label: "comments", url: "https://poshmark.com/news/comment" },
+                ]
+              : [{ label: "inbox", url: startUrl }];
+
+        const sections = [];
+        let landedUrl = startUrl;
+        for (const target of pagesToRead) {
+          await page.goto(target.url, { waitUntil: "domcontentloaded", timeout: 20_000 }).catch(() => {});
+          await sleep(2_000);
+          landedUrl = page.url();
+          if (isAuthLikeUrl(landedUrl)) {
+            const openTabs = context.pages().filter((p) => !p.isClosed());
+            if (!page.isClosed() && openTabs.length > 1) {
+              await page.close().catch(() => {});
+            }
+            await api(`/api/ext/tasks/${task.id}`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                ok: false,
+                status: "needs_seller",
+                error: `${task.channel} session expired (redirected to login). Re-sign in on /vault.`,
+              }),
+            });
+            return;
+          }
+
+          if (task.channel === "facebook") {
+            const mpBtn = page.getByText(/^Marketplace$/i).first();
+            if (await mpBtn.isVisible({ timeout: 1_500 }).catch(() => false)) {
+              await mpBtn.click({ timeout: 2_000 }).catch(() => {});
+              await sleep(1_500);
+            }
+          } else if (task.channel === "ebay") {
+            const fromMembers = page.getByText(/From members/i).first();
+            if (await fromMembers.isVisible({ timeout: 1_500 }).catch(() => false)) {
+              await fromMembers.click({ timeout: 2_000 }).catch(() => {});
+              await sleep(1_500);
+            }
+          }
+
+          const bodyText = (
+            await page.locator("body").innerText({ timeout: 4_000 }).catch(() => "")
+          )
+            .replace(/\s+\n/g, "\n")
+            .replace(/\n{3,}/g, "\n\n")
+            .trim()
+            .slice(0, 12_000);
+
+          const links = await page
+            .locator("a[href]")
+            .evaluateAll((els) =>
+              els
+                .map((el) => ({
+                  text: (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 100),
+                  href: el.href || "",
+                }))
+                .filter((x) => x.href && /^https?:\/\//i.test(x.href) && x.text.length > 1)
+                .slice(0, 40)
+            )
+            .catch(() => []);
+
+          sections.push(
+            `=== ${target.label.toUpperCase()} (${page.url()}) ===\n${bodyText}\n\nLINKS:\n${links
+              .map((l) => `- ${l.text} -> ${l.href}`)
+              .join("\n")}`
+          );
+        }
+
+        const combinedText = sections.join("\n\n").slice(0, 20_000);
+        const flashPrompt = [
+          `Extract ONLY genuine unanswered incoming buyer messages and open buyer offers from this ${task.channel} inbox text dump.`,
+          "SKIP automated system notices, promotions, likes/shares/follows, threads where the seller ('You:') spoke last, and threads where the buyer left.",
+          "Never invent messages. If there are zero unanswered buyer messages or open offers, return {\"messages\":[]}.",
+          'Return strict JSON only: {"messages":[{"external_id":null,"thread_id":"optional-thread","buyer_handle":"buyer123","body":"exact message text","kind":"offer|message","offer_amount":null,"item_title":"optional item title","product_url":"https://...","received_at":"ISO-8601 or null"}]}',
+          "",
+          combinedText,
+        ].join("\n");
+
+        const flashResp = await ai.models.generateContent({
+          model: INBOX_READ_MODEL,
+          contents: flashPrompt,
+          config: { responseMimeType: "application/json" },
+        });
+        const flashText =
+          typeof flashResp?.text === "string"
+            ? flashResp.text
+            : flashResp?.candidates?.[0]?.content?.parts?.map((p) => p?.text || "").join("") || "";
+        const parsed = parseJsonPayload(flashText, { messages: [] });
+        const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+        console.log(
+          `[pixel-worker] sync_inbox ${task.channel} (${INBOX_READ_MODEL} text): ${messages.length} buyer messages`
+        );
+        const openTabs = context.pages().filter((p) => !p.isClosed());
+        if (!page.isClosed() && openTabs.length > 1) {
+          await page.close().catch(() => {});
+        }
+        await api(`/api/ext/tasks/${task.id}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ok: true,
+            status: "done",
+            result: { messages, url: landedUrl || startUrl, source: "playwright_flash" },
+          }),
+        });
+        notifyWatcherChannelSynced(task.channel);
+        return;
+      }
+
       const channelInboxHint =
         task.channel === "ebay"
           ? "On eBay Messages, expand the left sidebar if collapsed and click 'From members' (under Inbox) so you only inspect real buyer messages — skip automated 'From eBay' listing confirmations and promos. Inspect EVERY unread buyer thread (regardless of age) plus the top 1–6 recent already-read buyer threads from the last 14 days where the buyer spoke last."
@@ -2413,6 +2547,7 @@ function createWatcherChannelState() {
     lastCount: 0,
     lastSignature: "",
     lastNudgeAt: 0,
+    lastHeartbeatAt: 0,
     authBackoffUntil: 0,
     passiveHit: false,
     passiveHitAt: 0,
@@ -2427,6 +2562,39 @@ const inboxWatcherChannels = {
   depop: createWatcherChannelState(),
   poshmark: createWatcherChannelState(),
 };
+
+async function loadWatcherState() {
+  try {
+    const raw = await fs.readFile(WATCHER_STATE_FILE, "utf8");
+    const saved = JSON.parse(raw);
+    for (const [ch, st] of Object.entries(inboxWatcherChannels)) {
+      const prev = saved?.[ch];
+      if (!prev || typeof prev !== "object") continue;
+      if (typeof prev.lastCount === "number") st.lastCount = prev.lastCount;
+      if (typeof prev.lastSignature === "string") st.lastSignature = prev.lastSignature;
+      if (typeof prev.lastNudgeAt === "number") st.lastNudgeAt = prev.lastNudgeAt;
+    }
+    console.log(`[pixel-worker] restored watcher state from ${WATCHER_STATE_FILE}`);
+  } catch {
+    // First boot or no state file yet.
+  }
+}
+
+async function saveWatcherState() {
+  try {
+    const payload = {};
+    for (const [ch, st] of Object.entries(inboxWatcherChannels)) {
+      payload[ch] = {
+        lastCount: st.lastCount,
+        lastSignature: st.lastSignature,
+        lastNudgeAt: st.lastNudgeAt,
+      };
+    }
+    await fs.writeFile(WATCHER_STATE_FILE, JSON.stringify(payload), "utf8");
+  } catch {
+    // Best-effort state persistence.
+  }
+}
 
 const SECONDARY_WATCHER_CHANNELS = ["vinted", "ebay", "depop", "poshmark"];
 
@@ -2445,7 +2613,7 @@ function notifyWatcherAuthUpdated(channel) {
 }
 
 function isInboxWatcherPaused() {
-  return busy || fastSignInActive || Boolean(activeLoginWatch) || Date.now() < geminiBillingPausedUntil;
+  return busy || fastSignInActive || Boolean(activeLoginWatch);
 }
 
 function parseTitleUnreadCount(title) {
@@ -2571,14 +2739,34 @@ async function readChannelUnreadSignal(page, channel) {
 async function evaluateAndMaybeNudge(channel, signal) {
   const st = inboxWatcherChannels[channel];
   const now = Date.now();
+
+  // Zero-token liveness heartbeat: keeps channel_syncs fresh on the dashboard
+  // for $0.00/day whenever the Playwright tab watcher confirms a channel is alive.
+  if (now - st.lastHeartbeatAt >= WATCHER_HEARTBEAT_MS) {
+    st.lastHeartbeatAt = now;
+    void api("/api/ext/inbox-nudge", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        channel,
+        heartbeatOnly: true,
+        unreadCount: signal.totalCount || 0,
+      }),
+    }).catch(() => {
+      st.lastHeartbeatAt = 0;
+    });
+  }
+
   const hasPassive = st.passiveHit && now - st.passiveHitAt < 60_000;
   const hasUnread = signal.totalCount > 0 || signal.titleAlert || hasPassive;
 
   if (!hasUnread) {
+    const changed = st.lastCount !== 0 || st.lastSignature !== "";
     st.lastCount = 0;
     st.lastSignature = "";
     st.passiveHit = false;
     st.passiveHitAt = 0;
+    if (changed) void saveWatcherState();
     return false;
   }
 
@@ -2587,6 +2775,7 @@ async function evaluateAndMaybeNudge(channel, signal) {
   if (signal.totalCount < st.lastCount && !hasPassive && !signal.titleAlert) {
     st.lastCount = signal.totalCount;
     st.lastSignature = signal.signature;
+    void saveWatcherState();
     return false;
   }
 
@@ -2596,6 +2785,11 @@ async function evaluateAndMaybeNudge(channel, signal) {
     hasPassive;
 
   if (!isNewSignal) {
+    return false;
+  }
+
+  if (now < geminiBillingPausedUntil) {
+    // Still send zero-token heartbeats above, but suppress Gemini sync nudges during billing backoff.
     return false;
   }
 
@@ -2613,6 +2807,7 @@ async function evaluateAndMaybeNudge(channel, signal) {
   st.lastNudgeAt = now;
   st.passiveHit = false;
   st.passiveHitAt = 0;
+  void saveWatcherState();
 
   try {
     const res = await api("/api/ext/inbox-nudge", {
@@ -3085,6 +3280,8 @@ function startInboxWatcher() {
       poshmark: checkPoshmark,
     };
 
+    // Restore persisted unread baselines so worker restarts don't re-trigger old unread chats.
+    await loadWatcherState();
     // Brief initial delay so CDP boot and immediate startup tasks settle first.
     await sleep(5_000);
 
