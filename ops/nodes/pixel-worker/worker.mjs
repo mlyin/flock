@@ -31,7 +31,7 @@ const API_BASE = (process.env.FLOCK_API_BASE || "https://www.sellonflock.com").r
 const NODE_TOKEN = (process.env.FLOCK_NODE_TOKEN || "").trim();
 const GEMINI_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
 const MODEL = process.env.GEMINI_COMPUTER_USE_MODEL || "gemini-4-neon";
-const INBOX_READ_MODEL = process.env.GEMINI_INBOX_READ_MODEL || "gemini-flash-latest";
+const INBOX_READ_MODEL = process.env.GEMINI_INBOX_READ_MODEL || "gemini-4-hydrogen";
 const USE_COMPUTER_USE_INBOX =
   process.env.FLOCK_INBOX_COMPUTER_USE === "on" || process.env.FLOCK_INBOX_COMPUTER_USE === "true";
 const THINKING_LEVEL = process.env.GEMINI_COMPUTER_USE_THINKING || "low";
