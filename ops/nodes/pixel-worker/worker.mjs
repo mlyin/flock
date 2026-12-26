@@ -33,7 +33,9 @@ const GEMINI_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || 
 const MODEL = process.env.GEMINI_COMPUTER_USE_MODEL || "gemini-4-neon";
 const THINKING_LEVEL = process.env.GEMINI_COMPUTER_USE_THINKING || "low";
 const CDP_URL = process.env.CDP_URL || "http://127.0.0.1:9222";
-const POLL_MS = Math.max(2000, Number(process.env.POLL_MS || 2500));
+const POLL_MS = Math.max(2000, Number(process.env.POLL_MS || 5000));
+const IDLE_POLL_MS = Math.max(POLL_MS, Number(process.env.IDLE_POLL_MS || 12000));
+const MAX_ERROR_BACKOFF_MS = 60_000;
 const MAX_STEPS = Math.max(5, Math.min(60, Number(process.env.MAX_PIXEL_STEPS || 35)));
 const INBOX_WATCHER_DISABLED =
   process.env.FLOCK_INBOX_WATCHER_DISABLED === "1" ||
@@ -2266,10 +2268,11 @@ async function isCdpReady() {
   }
 }
 
-const FAST_SIGNIN_POLL_MS = Number(process.env.FLOCK_FAST_SIGNIN_POLL_MS || 1500);
+const FAST_SIGNIN_POLL_MS = Math.max(2000, Number(process.env.FLOCK_FAST_SIGNIN_POLL_MS || 3000));
 let activeMainPage = null;
 let busy = false;
 let wakeMainLoop = null;
+let consecutivePollErrors = 0;
 
 function wakeMainPoll() {
   if (wakeMainLoop) {
@@ -3160,7 +3163,9 @@ async function handleOpenLoginTask(context, task, existingPage = null) {
 let fastSignInBusy = false;
 let fastSignInActive = false;
 async function pollFastSignInOnce() {
-  if (fastSignInBusy) return;
+  // Only poll the fast sign-in lane while the main loop is actively busy on a
+  // long-running task; when idle, pollOnce() already claims sign_in tasks first.
+  if (!busy || fastSignInBusy || consecutivePollErrors > 0) return;
   fastSignInBusy = true;
   let browser;
   try {
@@ -3197,13 +3202,14 @@ async function pollOnce() {
   try {
     // Wait until Chromium's CDP port is actually listening before claiming jobs
     // or tasks so a freshly booted container never strands its first task.
-    if (!(await isCdpReady())) return;
+    if (!(await isCdpReady())) return "idle";
 
     const [{ jobs = [] }, { tasks = [] }] = await Promise.all([
       api("/api/ext/jobs"),
       api("/api/ext/tasks"),
     ]);
-    if (jobs.length === 0 && tasks.length === 0) return;
+    consecutivePollErrors = 0;
+    if (jobs.length === 0 && tasks.length === 0) return "idle";
 
     busy = true;
     browser = await chromium.connectOverCDP(CDP_URL, { timeout: 15_000 });
@@ -3232,8 +3238,11 @@ async function pollOnce() {
     for (const task of otherTasks) {
       await handleNodeTask(context, task);
     }
+    return "work";
   } catch (err) {
-    console.warn("[pixel-worker] poll error:", err.message);
+    consecutivePollErrors += 1;
+    console.warn(`[pixel-worker] poll error (#${consecutivePollErrors}):`, err.message);
+    return "error";
   } finally {
     if (busy) {
       for (const ch of Object.keys(inboxWatcherChannels)) {
@@ -3247,14 +3256,29 @@ async function pollOnce() {
 }
 
 console.log(
-  `[pixel-worker] polling ${API_BASE} using Gemini model ${MODEL} over CDP ${CDP_URL} (poll every ${POLL_MS}ms, fast sign_in every ${FAST_SIGNIN_POLL_MS}ms)`
+  `[pixel-worker] polling ${API_BASE} using Gemini model ${MODEL} over CDP ${CDP_URL} (active ${POLL_MS}ms, idle ${IDLE_POLL_MS}ms, busy fast-signin ${FAST_SIGNIN_POLL_MS}ms)`
 );
 setInterval(() => {
   void pollFastSignInOnce();
 }, FAST_SIGNIN_POLL_MS);
 startInboxWatcher();
 
+let consecutiveIdlePolls = 0;
 for (;;) {
-  await pollOnce();
-  await sleepMainPoll(POLL_MS);
+  const outcome = await pollOnce();
+  if (outcome === "work") {
+    consecutiveIdlePolls = 0;
+    await sleepMainPoll(POLL_MS);
+  } else if (outcome === "error") {
+    const backoff = Math.min(
+      MAX_ERROR_BACKOFF_MS,
+      POLL_MS * 2 ** Math.min(consecutivePollErrors, 4)
+    );
+    await sleepMainPoll(backoff);
+  } else {
+    consecutiveIdlePolls += 1;
+    // Stay responsive for ~1 minute after activity, then relax to IDLE_POLL_MS.
+    const delay = consecutiveIdlePolls >= 12 ? IDLE_POLL_MS : POLL_MS;
+    await sleepMainPoll(delay);
+  }
 }
