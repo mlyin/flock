@@ -317,9 +317,19 @@ export async function priceDrift(): Promise<PriceDriftView[]> {
  */
 export async function syncHealth(): Promise<ChannelHealth[]> {
   const supabase = await supabaseServer();
-  const { data } = await supabase
-    .from("channel_syncs")
-    .select("channel, last_sync_at, found, error");
+  const [{ data: syncRows }, { data: liveListings }] = await Promise.all([
+    supabase.from("channel_syncs").select("channel, last_sync_at, found, error"),
+    supabase.from("listings").select("channel").eq("status", "live"),
+  ]);
 
-  return assessAll((data ?? []) as SyncRow[], new Date());
+  const liveChannels = new Set(
+    ((liveListings ?? []) as Array<{ channel: string }>).map((r) => r.channel)
+  );
+  // Only alert on channels that currently have live listings (or reported an explicit error),
+  // so draft-only channels that auto-sync intentionally skips don't permanently show as silent.
+  const relevant = ((syncRows ?? []) as SyncRow[]).filter(
+    (row) => liveChannels.has(row.channel) || Boolean(row.error)
+  );
+
+  return assessAll(relevant, new Date());
 }

@@ -9,12 +9,15 @@ export function OPTIONS() {
 }
 
 const PER_POLL = 1;
-// Fallback full-inbox poll cadence (10 minutes). The lightweight zero-token
-// background watcher on the VPS checks Facebook, Vinted, eBay, Depop, and
-// Poshmark every ~15-60 seconds and immediately nudges /api/ext/inbox-nudge
-// whenever an unread buyer message or offer arrives, so this fallback stays
-// out of the watcher's way instead of starving it with back-to-back Gemini runs.
-const AUTO_INBOX_SYNC_INTERVAL_MS = 10 * 60 * 1000;
+// Fallback full-inbox poll cadence (default 3 hours, env-overridable).
+// The zero-token Playwright background watcher on the VPS handles real-time
+// unread nudges via /api/ext/inbox-nudge, so this periodic Gemini vision sweep
+// stays infrequent (still well under the 6-hour SyncHealth silence threshold)
+// instead of burning hundreds of idle vision calls per day.
+const AUTO_INBOX_SYNC_INTERVAL_MS = Math.max(
+  10 * 60 * 1000,
+  Number(process.env.FLOCK_AUTO_INBOX_SYNC_MS || 3 * 60 * 60 * 1000)
+);
 const AUTO_INBOX_PRIORITY: Channel[] = [
   "facebook",
   "vinted",

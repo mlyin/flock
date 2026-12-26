@@ -4,7 +4,8 @@ import { CHANNELS, isConsignment, type Channel } from "@/lib/fees";
 
 export const dynamic = "force-dynamic";
 
-const FRESH_SYNC_DEDUP_MS = 20 * 1000;
+const FRESH_SYNC_DEDUP_MS = 3 * 60 * 1000;
+const BILLING_ERROR_COOLDOWN_MS = 15 * 60 * 1000;
 
 export function OPTIONS() {
   return new Response(null, { status: 204, headers: CORS });
@@ -53,9 +54,14 @@ export async function POST(request: Request) {
   }
 
   const freshCutoffIso = new Date(Date.now() - FRESH_SYNC_DEDUP_MS).toISOString();
+  const billingCutoffIso = new Date(Date.now() - BILLING_ERROR_COOLDOWN_MS).toISOString();
 
-  const [{ data: activeSync }, { data: recentFinishedSync }, { data: blockingSignIn }] =
-    await Promise.all([
+  const [
+    { data: activeSync },
+    { data: recentFinishedSync },
+    { data: recentBillingFail },
+    { data: blockingSignIn },
+  ] = await Promise.all([
       admin
         .from("node_tasks")
         .select("id")
@@ -74,6 +80,15 @@ export async function POST(request: Request) {
         .limit(1),
       admin
         .from("node_tasks")
+        .select("id, error")
+        .eq("user_id", who.userId)
+        .eq("kind", "sync_inbox")
+        .eq("status", "failed")
+        .gte("finished_at", billingCutoffIso)
+        .ilike("error", "%402%")
+        .limit(1),
+      admin
+        .from("node_tasks")
         .select("id")
         .eq("user_id", who.userId)
         .in("kind", ["sign_in", "create_account"])
@@ -83,6 +98,10 @@ export async function POST(request: Request) {
 
   if ((activeSync && activeSync.length > 0) || (recentFinishedSync && recentFinishedSync.length > 0)) {
     return json({ ok: true, queued: false, reason: "already_active" });
+  }
+
+  if (recentBillingFail && recentBillingFail.length > 0) {
+    return json({ ok: true, queued: false, reason: "billing_backoff" });
   }
 
   if (blockingSignIn && blockingSignIn.length > 0) {

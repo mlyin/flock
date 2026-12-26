@@ -41,12 +41,12 @@ const INBOX_WATCHER_DISABLED =
   process.env.FLOCK_INBOX_WATCHER_DISABLED === "1" ||
   process.env.FLOCK_INBOX_WATCHER_DISABLED === "true";
 const INBOX_WATCHER_INTERVAL_MS = Math.max(
-  5_000,
-  Number(process.env.FLOCK_INBOX_WATCHER_INTERVAL_MS || 15_000)
+  15_000,
+  Number(process.env.FLOCK_INBOX_WATCHER_INTERVAL_MS || 60_000)
 );
 const INBOX_WATCHER_COOLDOWN_MS = Math.max(
-  15_000,
-  Number(process.env.FLOCK_INBOX_WATCHER_COOLDOWN_MS || 45_000)
+  30_000,
+  Number(process.env.FLOCK_INBOX_WATCHER_COOLDOWN_MS || 300_000)
 );
 const INBOX_WATCHER_EBAY_EVERY = Math.max(
   1,
@@ -2229,7 +2229,14 @@ async function handleNodeTask(context, task) {
         });
         notifyWatcherChannelSynced(task.channel);
       } else {
-        await page.bringToFront().catch(() => {});
+        if (signal.kind === "blocked") {
+          await page.bringToFront().catch(() => {});
+        } else if (!page.isClosed()) {
+          const openTabs = context.pages().filter((p) => !p.isClosed());
+          if (openTabs.length > 1) {
+            await page.close().catch(() => {});
+          }
+        }
         await api(`/api/ext/tasks/${task.id}`, {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -2736,6 +2743,26 @@ function startInboxWatcher() {
       return watcherBrowser.contexts()[0] || null;
     };
 
+    const pruneZombieTabs = async (context) => {
+      try {
+        const keep = new Set([fbWatcherPage, secondaryWatcherPage, activeMainPage].filter(Boolean));
+        const openTabs = context.pages().filter((p) => !p.isClosed());
+        if (openTabs.length <= 6) return;
+        let remaining = openTabs.length;
+        for (const p of openTabs) {
+          if (remaining <= 4) break;
+          if (keep.has(p)) continue;
+          const u = p.url();
+          if (u === "about:blank" || isInboxWatcherUrl(u) || isAuthLikeUrl(u)) {
+            await p.close().catch(() => {});
+            remaining -= 1;
+          }
+        }
+      } catch {
+        // ignore tab pruning errors
+      }
+    };
+
     const ensureFbWatcherPage = async (context) => {
       if (fbWatcherPage && !fbWatcherPage.isClosed()) {
         const curUrl = fbWatcherPage.url();
@@ -2750,12 +2777,14 @@ function startInboxWatcher() {
         await detachFbWatcherPage(false);
       }
 
-      const openTabs = context.pages().filter((p) => !p.isClosed() && p !== secondaryWatcherPage);
-      const existingFbTab = openTabs.find((p) =>
-        /^https:\/\/(www\.)?(facebook\.com\/messages|messenger\.com)/i.test(p.url())
-      );
-      const onlyBlank = openTabs.length === 1 && openTabs[0].url() === "about:blank";
-      const page = existingFbTab || (onlyBlank ? openTabs[0] : await context.newPage());
+      const openTabs = context.pages().filter((p) => !p.isClosed() && p !== secondaryWatcherPage && p !== activeMainPage);
+      const existingFbTab =
+        openTabs.find((p) =>
+          /^https:\/\/(www\.)?(facebook\.com\/messages|messenger\.com)/i.test(p.url())
+        ) ||
+        openTabs.find((p) => /^https:\/\/(www\.)?(facebook\.com|messenger\.com)\//i.test(p.url()) && isAuthLikeUrl(p.url())) ||
+        openTabs.find((p) => p.url() === "about:blank");
+      const page = existingFbTab || (await context.newPage());
       page.on("response", onFbWatcherResponse);
       page.on("close", onFbPageGone);
       page.on("crash", onFbPageGone);
@@ -2778,12 +2807,19 @@ function startInboxWatcher() {
         await detachSecondaryWatcherPage(false);
       }
 
-      const openTabs = context.pages().filter((p) => !p.isClosed() && p !== fbWatcherPage);
-      const existingSecTab = openTabs.find(
-        (p) =>
-          isInboxWatcherUrl(p.url()) &&
-          !/^https:\/\/(www\.)?(facebook\.com\/messages|messenger\.com)/i.test(p.url())
-      );
+      const openTabs = context.pages().filter((p) => !p.isClosed() && p !== fbWatcherPage && p !== activeMainPage);
+      const existingSecTab =
+        openTabs.find(
+          (p) =>
+            isInboxWatcherUrl(p.url()) &&
+            !/^https:\/\/(www\.)?(facebook\.com\/messages|messenger\.com)/i.test(p.url())
+        ) ||
+        openTabs.find(
+          (p) =>
+            isAuthLikeUrl(p.url()) &&
+            !/^https:\/\/(www\.)?(facebook\.com|messenger\.com)\//i.test(p.url())
+        ) ||
+        openTabs.find((p) => p.url() === "about:blank");
       const page = existingSecTab || (await context.newPage());
       page.on("close", onSecondaryPageGone);
       page.on("crash", onSecondaryPageGone);
@@ -3063,6 +3099,7 @@ function startInboxWatcher() {
         if ((fbAllowed || anySecondaryAllowed) && !isInboxWatcherPaused() && (await isCdpReady())) {
           const context = await ensureContext();
           if (context && !isInboxWatcherPaused()) {
+            await pruneZombieTabs(context);
             let nudged = false;
             if (fbAllowed) {
               const fbPage = await ensureFbWatcherPage(context);

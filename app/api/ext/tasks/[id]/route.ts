@@ -822,6 +822,23 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         }
       }
     }
+
+    if (
+      task.kind === "sync_inbox" &&
+      nextStatus === "failed" &&
+      task.channel &&
+      CHANNELS.includes(task.channel as Channel) &&
+      typeof body.error === "string" &&
+      body.error.trim().length > 0
+    ) {
+      await admin.from("channel_syncs").upsert({
+        user_id: who.userId,
+        channel: task.channel as Channel,
+        last_sync_at: now,
+        found: 0,
+        error: body.error.trim().slice(0, 240),
+      });
+    }
   } catch (err) {
     console.warn("[flock/tasks] post-update hook failed:", err);
   }
