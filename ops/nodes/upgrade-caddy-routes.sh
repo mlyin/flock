@@ -27,6 +27,8 @@ handle /n/$base/* {
 		forward_auth $api_base {
 			uri /api/nodes/verify
 			header_up Host {upstream_hostport}
+			header_up -Upgrade
+			header_up -Connection
 			copy_headers X-Flock-Node-Auth
 		}
 		reverse_proxy 127.0.0.1:$port {
