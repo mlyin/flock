@@ -75,7 +75,11 @@ import { normalizeImageUpload } from "./heic";
 import { attachReferencePhotosForItem } from "./reference-photos-server";
 import { recordFinalizedPickup, stripAptFromAddress } from "./google-calendar";
 import { flockContactCardUrl, sendSendblueMessage, sendblueConfigured } from "./sendblue";
-import { sanitizeOutboundText, type SellerNotifyMode } from "./seller-notify";
+import {
+  sanitizeMarketplaceReplyText,
+  sanitizeOutboundText,
+  type SellerNotifyMode,
+} from "./seller-notify";
 
 /**
  * Server-side Rid.me-style SMS/MMS orchestrator.
@@ -2639,7 +2643,7 @@ async function queueReplyTask(input: {
   auto?: boolean;
 }) {
   const admin = supabaseAdmin();
-  const safeReplyText = sanitizeOutboundText(input.replyText);
+  const safeReplyText = sanitizeMarketplaceReplyText(input.replyText, input.channel);
   const threadUrl =
     input.channel === "depop" && input.threadId
       ? `https://www.depop.com/messages/${input.threadId}/`
@@ -2885,9 +2889,13 @@ async function tryAnswerBuyerQuestion(
     };
   }
 
-  const pickupAddress = opts?.pickupAddress ? stripApartmentNumber(opts.pickupAddress) : null;
+  const isEbay = opts?.channel === "ebay";
+  const pickupAddress =
+    !isEbay && opts?.pickupAddress ? stripApartmentNumber(opts.pickupAddress) : null;
   const etNow = currentEasternContext();
-  const cleanedRules = (opts?.savedRules ?? []).map((r) => r.trim()).filter(Boolean);
+  const cleanedRules = (opts?.savedRules ?? [])
+    .map((r) => (isEbay ? sanitizeMarketplaceReplyText(r, "ebay") : r).trim())
+    .filter(Boolean);
   const savedRulesBlock =
     cleanedRules.length > 0
       ? `\nSAVED SELLER RULES (ALWAYS FOLLOW):\n${cleanedRules.map((r) => `- ${r}`).join("\n")}`
@@ -2938,7 +2946,9 @@ async function tryAnswerBuyerQuestion(
     `Current local time: ${etNow.label}`,
     opts?.channel ? `Marketplace: ${CHANNEL_LABEL[opts.channel] ?? opts.channel}` : null,
     opts?.buyerHandle ? `Buyer: ${opts.buyerHandle}` : null,
-    `Pickup address (building entrance only, NEVER add any apt/unit/floor): ${pickupAddress ?? "not set"}`,
+    isEbay
+      ? "Pickup location (eBay pre-purchase policy: NEVER share a street address or off-platform payment/contact info before checkout): general area only (near Court Sq, Long Island City); exact address is shared only after eBay checkout"
+      : `Pickup address (building entrance only, NEVER add any apt/unit/floor): ${pickupAddress ?? "not set"}`,
     item
       ? [
           `Status: ${item.status === "sold" ? "sold" : "available (active listing)"}`,
@@ -2989,8 +2999,9 @@ async function tryAnswerBuyerQuestion(
         "1. ALWAYS answer buyer questions directly (`canAnswer=true`). Only set `canAnswer=false` if the buyer sent a pure closing remark that needs no response (like 'Thanks!', 'Ok see you then' after a confirmed pickup).\n" +
         "2. PRODUCT, SIZING & FIT QUESTIONS (e.g. 'Will this fit 5'3?', 'How does it run?', 'What specs does it have?'): Answer using the recorded item facts, listing details, AND real manufacturer/product knowledge (e.g. step-through bike standover & adjustable seatpost, standard sizing/specs). NEVER invent fake unit-specific claims (never make up a receipt, purchase date, fake original box/accessories not listed, or fake unrecorded size tag). If a unit-specific measurement or size sticker is not recorded in the listing, still reply right away warmly and honestly: share what IS true about the model/fit, and for local pickup invite them to come test/try it at the street-only Pickup address (or for shipped items, share what's listed and offer to grab an extra measurement if they'd like).\n" +
         "3. LOCAL PICKUP RULES:\n" +
-        "   - If Pickup address is set and the buyer asks for pickup location/address or wants to come grab it WITHOUT a specific clock time yet: share ONLY the street address (outside the building entrance) and ask what time works for them (`pickupConfirmed=false`).\n" +
-        "   - If the buyer states or confirms a concrete pickup date AND clock time (e.g. '7pm tonight', 'Tomorrow at 6:30'): set `pickupConfirmed=true`, compute exact `pickupStartIso` in Eastern Time using Current local time and offset, and reply warmly confirming the time and street-only address.\n" +
+        "   - On eBay (STRICT, overrides any saved pickup/payment rule): eBay automatically blocks messages that include street addresses, phone numbers, emails, external links, or off-platform payment words (NEVER mention cash, Venmo, Zelle, Cash App, PayPal, or Apple Pay). Before checkout on eBay, share ONLY the general neighborhood/area (e.g. 'near Court Sq in Long Island City') and invite them to send an offer or check out on eBay so exact pickup details can be shared right after purchase.\n" +
+        "   - On other marketplaces (like Facebook Marketplace): if Pickup address is set and the buyer asks for pickup location/address or wants to come grab it WITHOUT a specific clock time yet, share ONLY the street address (outside the building entrance) and ask what time works for them (`pickupConfirmed=false`).\n" +
+        "   - If the buyer states or confirms a concrete pickup date AND clock time (e.g. '7pm tonight', 'Tomorrow at 6:30'): set `pickupConfirmed=true`, compute exact `pickupStartIso` in Eastern Time using Current local time and offset, and reply warmly confirming the time (and on non-eBay channels, the street-only address).\n" +
         "4. PRICE QUESTIONS WITHOUT AN OFFER: If a buyer asks 'lowest price?' or 'is price negotiable?', reply warmly inviting them to make an offer or quoting a light friendly nudge close to the listed price.\n" +
         "5. PENDING / RESERVE INTENT: Set `wantsPending=true` whenever the buyer asks to mark the listing pending, asks to hold/reserve it, or explicitly commits to buying or picking it up." +
         savedRulesBlock,
@@ -3000,7 +3011,9 @@ async function tryAnswerBuyerQuestion(
       temperature: 0.2,
     });
     const parsed = out.data;
-    const cleanReply = parsed.reply ? sanitizeOutboundText(parsed.reply).trim() : "";
+    const cleanReply = parsed.reply
+      ? sanitizeMarketplaceReplyText(parsed.reply, opts?.channel).trim()
+      : "";
     const parsedIso =
       parsed.pickupConfirmed && parsed.pickupStartIso
         ? (() => {

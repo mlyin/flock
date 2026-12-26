@@ -91,6 +91,55 @@ export function sanitizeOutboundText(text: string): string {
     .trim();
 }
 
+// Street address with house number (e.g. "at 2244 Jackson Ave (outside the building entrance)").
+// Preserves neighborhood-only references like "near Court Sq" or "Long Island City".
+const EBAY_STREET_ADDR_RE =
+  /(?:(?:at|outside|near|by)\s+)?\b\d{1,6}\s+[A-Za-z0-9.'-]+(?:\s+[A-Za-z0-9.'-]+){0,4}\s+(?:ave(?:nue)?|st(?:reet)?|rd|road|blvd|boulevard|dr(?:ive)?|ln|lane|ct|court|pl(?:ace)?|way|pkwy|parkway|ter(?:race)?|cir(?:cle)?|sq(?:uare)?|plaza|broadway|hwy|highway)\.?(?:\s*\([^)]*(?:entrance|lobby|door|building|outside)[^)]*\))?/gi;
+
+const EBAY_PAYMENT_TOKEN =
+  "(?:cash\\s+only|cash\\s*app|cashapp|apple\\s*pay|venmo|zelle|paypal|cash)";
+
+const EBAY_OFF_PLATFORM_PAYMENT_RE = new RegExp(
+  `(?:(?:[,;]\\s*|\\s+)(?:with|via|by|using|for|in|paid\\s+with|accept(?:ing)?)\\s+)?\\b${EBAY_PAYMENT_TOKEN}(?:(?:\\s*,\\s*|\\s+(?:or|and|\\/|&)\\s+|\\s*\\/\\s*)${EBAY_PAYMENT_TOKEN})*\\b(?:\\s+(?:at|on|upon)\\s+pickup)?`,
+  "gi"
+);
+
+const EBAY_EMAIL_RE = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
+const EBAY_PHONE_RE =
+  /(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]\d{3}[-.\s]\d{4}\b/g;
+const EBAY_EXTERNAL_URL_RE =
+  /\bhttps?:\/\/(?!(?:www\.)?ebay\.com(?:\/|$))\S+/gi;
+
+/**
+ * Sanitize outbound marketplace buyer replies.
+ * Always applies `sanitizeOutboundText`, and on eBay also enforces eBay's
+ * Member-to-member contact policy by removing pre-purchase street addresses,
+ * off-platform payment terms (cash, Venmo, Zelle, Cash App, PayPal, Apple Pay),
+ * phone numbers, email addresses, and non-eBay URLs.
+ */
+export function sanitizeMarketplaceReplyText(
+  text: string,
+  channel?: Channel | null
+): string {
+  let out = sanitizeOutboundText(text);
+  if (!out || channel !== "ebay") return out;
+
+  out = out
+    .replace(EBAY_STREET_ADDR_RE, "in the area")
+    .replace(EBAY_OFF_PLATFORM_PAYMENT_RE, "")
+    .replace(EBAY_EMAIL_RE, "")
+    .replace(EBAY_PHONE_RE, "")
+    .replace(EBAY_EXTERNAL_URL_RE, "")
+    .replace(/\(\s*\)/g, "")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+([,.;!?])/g, "$1")
+    .replace(/,\s*([.;!?])/g, "$1")
+    .replace(/,\s*,+/g, ",")
+    .trim();
+
+  return out;
+}
+
 /**
  * Central notification gate for outbound seller SMS/iMessage.
  * Suppresses `reply_receipt` whenever `notifyMode === "deals_only"` or

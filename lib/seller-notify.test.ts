@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   formatBatchedSessionAlert,
+  sanitizeMarketplaceReplyText,
   sanitizeOutboundText,
   sendSellerNotification,
   shouldDeliverSellerNotification,
@@ -133,6 +134,42 @@ describe("sanitizeOutboundText", () => {
     ].join("\n");
 
     expect(sanitizeOutboundText(msg)).toBe(msg);
+  });
+});
+
+describe("sanitizeMarketplaceReplyText", () => {
+  it("strips street addresses and off-platform payment terms on eBay", () => {
+    const raw1 =
+      "Sorry for the wait! Feel free to send over an offer and we can go from there, and local pickup works great at 2244 Jackson Ave (outside the building entrance) any afternoon after 12pm with cash or Venmo.";
+    const clean1 = sanitizeMarketplaceReplyText(raw1, "ebay");
+    expect(clean1).not.toMatch(/2244/i);
+    expect(clean1).not.toMatch(/jackson/i);
+    expect(clean1).not.toMatch(/cash|venmo/i);
+    expect(clean1).toContain("in the area");
+    expect(clean1).toContain("any afternoon after 12pm.");
+
+    const raw2 =
+      "Sorry for the delayed reply! I am open to a reasonable offer for local pickup outside 2244 Jackson Ave, and afternoons after 12pm work best.";
+    const clean2 = sanitizeMarketplaceReplyText(raw2, "ebay");
+    expect(clean2).toBe(
+      "Sorry for the delayed reply! I am open to a reasonable offer for local pickup in the area, and afternoons after 12pm work best."
+    );
+  });
+
+  it("preserves neighborhood names and Cashmere on eBay while stripping phone/email/off-platform apps", () => {
+    const raw =
+      "This Cashmere sweater is available for pickup near Court Sq, Long Island City after checkout on eBay — pay via Zelle or Cash App, text 912-513-8999 or email seller@example.com.";
+    const clean = sanitizeMarketplaceReplyText(raw, "ebay");
+    expect(clean).toContain("Cashmere");
+    expect(clean).toContain("Court Sq, Long Island City");
+    expect(clean).not.toMatch(/zelle|cash app|912-513-8999|seller@example\.com|—/i);
+  });
+
+  it("preserves street address on Facebook Marketplace while still stripping apt/em dashes", () => {
+    const raw = "Pickup works great at 2244 Jackson Ave, Apt 4B — afternoons after 12pm!";
+    expect(sanitizeMarketplaceReplyText(raw, "facebook")).toBe(
+      "Pickup works great at 2244 Jackson Ave - afternoons after 12pm!"
+    );
   });
 });
 
