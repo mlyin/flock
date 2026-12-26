@@ -1107,6 +1107,13 @@ async function handleFillJob(context, job) {
       }),
     });
   } catch (err) {
+    if (isGeminiBillingError(err)) {
+      geminiBillingPausedUntil = Date.now() + GEMINI_BILLING_BACKOFF_MS;
+      const openTabs = context.pages().filter((p) => !p.isClosed());
+      if (!page.isClosed() && openTabs.length > 1) {
+        await page.close().catch(() => {});
+      }
+    }
     await api(`/api/ext/jobs/${job.id}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -2246,8 +2253,19 @@ async function handleNodeTask(context, task) {
       body: JSON.stringify({ ok: false, status: "failed", error: `Unsupported task kind: ${task.kind}` }),
     });
   } catch (err) {
-    if (page.url() === "about:blank") {
-      await page.close().catch(() => {});
+    const billingErr = isGeminiBillingError(err);
+    if (billingErr) {
+      geminiBillingPausedUntil = Date.now() + GEMINI_BILLING_BACKOFF_MS;
+    }
+    const shouldCloseTab =
+      page.url() === "about:blank" ||
+      billingErr ||
+      ["sync_inbox", "comps", "verify_session", "import_closet"].includes(task.kind);
+    if (shouldCloseTab && !page.isClosed()) {
+      const openTabs = context.pages().filter((p) => !p.isClosed());
+      if (openTabs.length > 1) {
+        await page.close().catch(() => {});
+      }
     }
     await api(`/api/ext/tasks/${task.id}`, {
       method: "POST",
@@ -2269,10 +2287,17 @@ async function isCdpReady() {
 }
 
 const FAST_SIGNIN_POLL_MS = Math.max(2000, Number(process.env.FLOCK_FAST_SIGNIN_POLL_MS || 3000));
+const GEMINI_BILLING_BACKOFF_MS = 15 * 60 * 1000;
 let activeMainPage = null;
 let busy = false;
 let wakeMainLoop = null;
 let consecutivePollErrors = 0;
+let geminiBillingPausedUntil = 0;
+
+function isGeminiBillingError(err) {
+  const msg = String(err?.message || err || "");
+  return /\b402\b|payment_required|prepayment credits are depleted/i.test(msg);
+}
 
 function wakeMainPoll() {
   if (wakeMainLoop) {
@@ -2413,7 +2438,7 @@ function notifyWatcherAuthUpdated(channel) {
 }
 
 function isInboxWatcherPaused() {
-  return busy || fastSignInActive || Boolean(activeLoginWatch);
+  return busy || fastSignInActive || Boolean(activeLoginWatch) || Date.now() < geminiBillingPausedUntil;
 }
 
 function parseTitleUnreadCount(title) {
