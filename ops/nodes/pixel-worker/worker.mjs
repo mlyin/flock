@@ -31,7 +31,7 @@ const API_BASE = (process.env.FLOCK_API_BASE || "https://www.sellonflock.com").r
 const NODE_TOKEN = (process.env.FLOCK_NODE_TOKEN || "").trim();
 const GEMINI_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim();
 const MODEL = process.env.GEMINI_COMPUTER_USE_MODEL || "gemini-4-neon";
-const INBOX_READ_MODEL = process.env.GEMINI_INBOX_READ_MODEL || "gemini-2.5-flash";
+const INBOX_READ_MODEL = process.env.GEMINI_INBOX_READ_MODEL || "gemini-flash-latest";
 const USE_COMPUTER_USE_INBOX =
   process.env.FLOCK_INBOX_COMPUTER_USE === "on" || process.env.FLOCK_INBOX_COMPUTER_USE === "true";
 const THINKING_LEVEL = process.env.GEMINI_COMPUTER_USE_THINKING || "low";
@@ -2469,7 +2469,7 @@ function sleepMainPoll(ms) {
 // response listeners, and native locator unread counts only (zero DOM evals).
 // ============================================================================
 const FB_UNREAD_SELECTOR = [
-  '[aria-label*="unread" i]:not([aria-label="Unread" i]):not([aria-label="Unread chats" i]):not([aria-label="Unread messages" i]):not([aria-label*="Mark as unread" i]):not([aria-label*="Filter" i])',
+  '[aria-label*="unread" i]:not([aria-label="Unread" i]):not([aria-label="Unread chats" i]):not([aria-label="Unread messages" i]):not([aria-label*="Mark as unread" i]):not([aria-label*="Filter" i]):not([aria-label*="notifications" i])',
   '[aria-label*="Mark as read" i]:not([aria-label*="Mark all as read" i])',
   '[data-testid*="unread" i]',
 ].join(", ");
