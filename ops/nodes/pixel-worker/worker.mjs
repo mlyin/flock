@@ -175,7 +175,7 @@ const INBOX_URL = {
   facebook: "https://www.facebook.com/messages/t/",
   ebay: "https://www.ebay.com/cnt/ViewMessage",
   poshmark: "https://poshmark.com/news/offer",
-  mercari: "https://www.mercari.com/mypage/",
+  mercari: "https://www.mercari.com/mypage/chat/",
   grailed: "https://www.grailed.com/users/messages",
   vinted: "https://www.vinted.com/inbox",
   vestiaire: "https://us.vestiairecollective.com/my-account/messages/",
@@ -237,6 +237,9 @@ function isInboxWatcherUrl(rawUrl) {
       return true;
     }
     if ((host === "poshmark.com" || host === "www.poshmark.com") && p.startsWith("/news")) {
+      return true;
+    }
+    if ((host === "www.mercari.com" || host === "mercari.com") && p.startsWith("/mypage/chat")) {
       return true;
     }
     return false;
@@ -466,11 +469,34 @@ const PUBLISHED_RE = {
   facebook: /^https:\/\/(www\.)?facebook\.com\/marketplace\/item\/\d+/i,
   ebay: /^https:\/\/(www\.)?ebay\.com\/itm\/\d+/i,
   poshmark: /^https:\/\/(www\.)?poshmark\.com\/listing\/[^/?#]+/i,
-  mercari: /^https:\/\/(www\.)?mercari\.com\/(us\/)?item\/[^/?#]+/i,
+  mercari: /^https:\/\/(www\.)?mercari\.com\/(?:(?:us\/)?item\/[^/?#]+|sell\/confirmation\/m\d+)/i,
   grailed: /^https:\/\/(www\.)?grailed\.com\/listings\/\d+/i,
   vinted: /^https:\/\/(www\.)?vinted\.com\/items\/\d+/i,
   vestiaire: /^https:\/\/(www\.|us\.)?vestiairecollective\.com\/[^/]+\/[^/]+\/[^/?#]+-\d+\.shtml/i,
 };
+
+function normalizePublishedUrl(channel, rawUrl) {
+  if (channel === "mercari" && typeof rawUrl === "string") {
+    const m = rawUrl.match(/\/sell\/confirmation\/(m\d+)/i);
+    if (m) return `https://www.mercari.com/us/item/${m[1]}/`;
+  }
+  return rawUrl;
+}
+
+async function tryAttachPhotosDirectly(page, stagedFiles) {
+  if (!Array.isArray(stagedFiles) || stagedFiles.length === 0) return false;
+  try {
+    const input = page.locator('input[type="file"]').first();
+    if ((await input.count()) === 0) return false;
+    const isMultiple = await input.evaluate((el) => Boolean(el.multiple)).catch(() => true);
+    await input.setInputFiles(isMultiple ? stagedFiles : [stagedFiles[0]]);
+    await page.waitForTimeout(2500);
+    return true;
+  } catch (err) {
+    console.warn("[pixel-worker] direct input[type=file] attach error:", err.message);
+    return false;
+  }
+}
 
 async function api(route, opts = {}) {
   const res = await fetch(`${API_BASE}${route}`, {
@@ -829,6 +855,12 @@ async function runPixelLoop(
     }
 
     await page.bringToFront().catch(() => {});
+    if (channel === "mercari" && stagedFiles.length > 0 && !photosAttached && /\/sell\/?/i.test(page.url())) {
+      if (await tryAttachPhotosDirectly(page, stagedFiles)) {
+        photosAttached = true;
+        console.log(`[pixel-worker] pre-attached ${stagedFiles.length} photo(s) via Mercari input[type=file]`);
+      }
+    }
     if (initialScrollY > 0) {
       await page.mouse.move(Math.round(VIEWPORT.width / 2), Math.round(VIEWPORT.height / 2)).catch(() => {});
       await page.mouse.wheel(0, initialScrollY).catch(() => {});
@@ -858,7 +890,8 @@ async function runPixelLoop(
         const signal = parseTerminal(texts);
         const curUrl = page.url();
         if (detectPublishedUrl && channel && PUBLISHED_RE[channel]?.test(curUrl)) {
-          return { signal: { kind: "published", url: curUrl }, trace, currentUrl: curUrl, photosAttached };
+          const pubUrl = normalizePublishedUrl(channel, curUrl);
+          return { signal: { kind: "published", url: pubUrl }, trace, currentUrl: pubUrl, photosAttached };
         }
         return {
           signal: signal.kind === "continue" ? { kind: "ready_for_review", summary: texts.slice(0, 280) } : signal,
@@ -896,13 +929,30 @@ async function runPixelLoop(
           trace.push(`error:${err.message}`);
         }
 
+        // Fallback for marketplaces (like Mercari) whose upload zone uses a
+        // hidden <input type="file"> that doesn't always fire Playwright's
+        // native `filechooser` event on pixel clicks.
+        if (
+          stagedFiles.length > 0 &&
+          !photosAttached &&
+          /click/i.test(call.name) &&
+          /photo|upload|image|picture|drag|drop/i.test(String(args.intent || ""))
+        ) {
+          await page.waitForTimeout(350);
+          if (!photosAttached && (await tryAttachPhotosDirectly(page, stagedFiles))) {
+            photosAttached = true;
+            console.log(`[pixel-worker] attached ${stagedFiles.length} photo(s) via direct input[type=file] fallback`);
+          }
+        }
+
         const curUrl = page.url();
         // Early win: if we just published and landed on the live listing URL, return immediately.
         if (detectPublishedUrl && channel && PUBLISHED_RE[channel]?.test(curUrl)) {
+          const pubUrl = normalizePublishedUrl(channel, curUrl);
           return {
-            signal: { kind: "published", url: curUrl },
+            signal: { kind: "published", url: pubUrl },
             trace,
-            currentUrl: curUrl,
+            currentUrl: pubUrl,
             photosAttached,
           };
         }
@@ -963,10 +1013,11 @@ async function runPixelLoop(
       await page.waitForTimeout(3500).catch(() => {});
       const finalUrl = page.url();
       if (PUBLISHED_RE[channel]?.test(finalUrl)) {
+        const pubUrl = normalizePublishedUrl(channel, finalUrl);
         return {
-          signal: { kind: "published", url: finalUrl },
+          signal: { kind: "published", url: pubUrl },
           trace,
-          currentUrl: finalUrl,
+          currentUrl: pubUrl,
           photosAttached,
         };
       }
@@ -2561,6 +2612,7 @@ const inboxWatcherChannels = {
   ebay: createWatcherChannelState(),
   depop: createWatcherChannelState(),
   poshmark: createWatcherChannelState(),
+  mercari: createWatcherChannelState(),
 };
 
 async function loadWatcherState() {
@@ -2596,7 +2648,7 @@ async function saveWatcherState() {
   }
 }
 
-const SECONDARY_WATCHER_CHANNELS = ["vinted", "ebay", "depop", "poshmark"];
+const SECONDARY_WATCHER_CHANNELS = ["vinted", "ebay", "depop", "mercari", "poshmark"];
 
 function notifyWatcherChannelSynced(channel) {
   const st = inboxWatcherChannels[channel];
@@ -3273,10 +3325,66 @@ function startInboxWatcher() {
       return evaluateAndMaybeNudge("poshmark", signal);
     };
 
+    const checkMercari = async (page) => {
+      const st = inboxWatcherChannels.mercari;
+      if (Date.now() < st.authBackoffUntil) return false;
+      if (isInboxWatcherPaused()) return false;
+
+      let unreadChats = 0;
+      let sawUnreadApi = false;
+      const onResp = async (res) => {
+        try {
+          if (res.status() !== 200 || !res.url().includes("mercari.com/v1/api")) return;
+          const json = await res.json().catch(() => null);
+          if (!json) return;
+          const items = Array.isArray(json) ? json : [json];
+          for (const entry of items) {
+            const n = entry?.data?.chat?.unread?.numUnread;
+            if (typeof n === "number" && Number.isFinite(n)) {
+              sawUnreadApi = true;
+              unreadChats = Math.max(unreadChats, Math.floor(n));
+            }
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      page.on("response", onResp);
+      try {
+        await page.goto(INBOX_URL.mercari, { waitUntil: "domcontentloaded", timeout: 20_000 });
+        for (let ms = 0; ms < 4_000 && !sawUnreadApi && !isInboxWatcherPaused(); ms += 250) {
+          await sleep(250);
+        }
+      } finally {
+        page.off("response", onResp);
+      }
+
+      if (isInboxWatcherPaused()) return false;
+      if (isAuthLikeUrl(page.url())) {
+        st.authBackoffUntil = Date.now() + 10 * 60 * 1000;
+        console.log(
+          "[pixel-worker] inbox watcher: mercari not signed in (auth redirect), backing off 10m"
+        );
+        return false;
+      }
+
+      const signal = {
+        title: `Mercari (${unreadChats} unread chats)`,
+        titleCount: unreadChats,
+        titleAlert: false,
+        locatorCount: unreadChats,
+        totalCount: unreadChats,
+        signature: unreadChats > 0 ? `mercari|unread:${unreadChats}` : "",
+      };
+      return evaluateAndMaybeNudge("mercari", signal);
+    };
+
     const secondaryCheckers = {
       vinted: checkVinted,
       ebay: checkEbay,
       depop: checkDepop,
+      mercari: checkMercari,
       poshmark: checkPoshmark,
     };
 
